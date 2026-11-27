@@ -1,0 +1,216 @@
+"""Persistent shop inventory, size facts and a fair, restart-safe bid queue."""
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+
+from .models import Product, RetailSize
+from .retail import same_identity
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS inventory_state (
+ retailer TEXT NOT NULL, url TEXT NOT NULL, product_key TEXT NOT NULL,
+ revision INTEGER NOT NULL DEFAULT 1, priced_revision INTEGER NOT NULL DEFAULT 0,
+ catalog_hash TEXT, stock_hash TEXT, catalog_seen_at TEXT, stock_checked_at TEXT,
+ next_stock_at TEXT NOT NULL DEFAULT '', stock_error TEXT,
+ bid_checked_at TEXT, next_bid_at TEXT NOT NULL DEFAULT '', bid_error TEXT,
+ goat_status TEXT NOT NULL DEFAULT 'pending', backfill_pending INTEGER NOT NULL DEFAULT 1,
+ bid_attempts INTEGER NOT NULL DEFAULT 0,profitable INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(retailer,url)
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_stock ON inventory_state(retailer,next_stock_at,stock_checked_at);
+CREATE INDEX IF NOT EXISTS idx_inventory_bid ON inventory_state(retailer,next_bid_at,backfill_pending);
+CREATE INDEX IF NOT EXISTS idx_inventory_key ON inventory_state(product_key);
+CREATE TABLE IF NOT EXISTS inventory_sizes (
+ retailer TEXT NOT NULL,url TEXT NOT NULL,system TEXT NOT NULL,label TEXT NOT NULL,
+ in_stock INTEGER,us_size TEXT,price REAL,currency TEXT,ean TEXT,
+ observed_at TEXT NOT NULL,source TEXT NOT NULL,
+ PRIMARY KEY(retailer,url,system,label)
+);
+CREATE TABLE IF NOT EXISTS inventory_events (
+ id INTEGER PRIMARY KEY,retailer TEXT NOT NULL,url TEXT NOT NULL,
+ observed_at TEXT NOT NULL,source TEXT NOT NULL,before_json TEXT,after_json TEXT
+);
+"""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def later(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
+def product_key(p):
+    return (p.style_code or p.ean or p.url).strip().upper().replace('_', '-')
+
+
+def facts(p):
+    return {'code': p.style_code, 'price': p.price, 'currency': p.currency,
+            'in_stock': p.in_stock, 'sizes': sorted(
+                [s.model_dump() for s in p.sizes], key=lambda s: (s['system'], s['label']))}
+
+
+def digest(p):
+    return hashlib.sha256(json.dumps(facts(p), sort_keys=True).encode()).hexdigest()
+
+
+class InventoryStore:
+    def __init__(self, db):
+        self.db = db
+        db.conn.executescript(SCHEMA)
+
+    def seed(self, retailers):
+        """Existing observations enter the first-pass queue, not fresh-stock claims."""
+        with self.db.conn:
+            self.db.conn.execute("""INSERT OR IGNORE INTO inventory_state(retailer,url,product_key)
+                SELECT retailer,url,upper(replace(coalesce(style_code,url),'_','-'))
+                FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))""",
+                (json.dumps(list(retailers)),))
+
+    def state(self, retailer, url):
+        return self.db.conn.execute('SELECT * FROM inventory_state WHERE retailer=? AND url=?',
+                                    (retailer, url)).fetchone()
+
+    def product(self, retailer, url):
+        from .scanner import _product_from_row
+        row = self.db.conn.execute('SELECT * FROM retail_products WHERE retailer=? AND url=?',
+                                   (retailer, url)).fetchone()
+        return _product_from_row(dict(row)) if row else None
+
+    def _event(self, p, source, before):
+        self.db.conn.execute('INSERT INTO inventory_events(retailer,url,observed_at,source,before_json,after_json) '
+                             'VALUES (?,?,?,?,?,?)', (p.retailer, p.url, now(), source,
+                              json.dumps(facts(before)) if before else None, json.dumps(facts(p))))
+
+    def _sizes(self, p, source, complete):
+        old = self.db.conn.execute('SELECT * FROM inventory_sizes WHERE retailer=? AND url=?',
+                                   (p.retailer, p.url)).fetchall()
+        sizes = {(s.system.upper(), s.label): s for s in p.sizes}
+        for row in old:
+            key = row['system'], row['label']
+            if key not in sizes:
+                sizes[key] = RetailSize(label=row['label'], system=row['system'],
+                    us_size=row['us_size'], in_stock=False if complete else None)
+        for (system, label), s in sizes.items():
+            self.db.conn.execute('INSERT OR REPLACE INTO inventory_sizes VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                (p.retailer, p.url, system, label, s.in_stock, s.us_size, s.price,
+                 s.currency or p.currency, s.ean, now(), source))
+
+    def catalog(self, p):
+        old = self.product(p.retailer, p.url)
+        state = self.state(p.retailer, p.url)
+        changed = state is None or state['catalog_hash'] != digest(p)
+        merged = p.model_copy(deep=True)
+        identity = old is not None and same_identity(old, p)
+        if identity:
+            if not p.sizes:
+                merged.sizes = old.sizes
+            else:
+                previous = {(s.system.upper(), s.label): s for s in old.sizes}
+                for size in merged.sizes:
+                    known = previous.get((size.system.upper(), size.label))
+                    if known:
+                        size.us_size, size.ean = known.us_size, known.ean
+                current = {(s.system.upper(), s.label) for s in merged.sizes}
+                merged.sizes.extend(s.model_copy(update={'in_stock': False, 'price': None})
+                    for key, s in previous.items() if key not in current)
+            if state and state['stock_checked_at']:
+                if not changed:
+                    merged = old.model_copy(deep=True)
+            if not p.in_stock:
+                merged.in_stock = False
+                merged.sizes = [s.model_copy(update={'in_stock': False}) for s in merged.sizes]
+        elif old:
+            with self.db.conn:
+                self.db.conn.execute('DELETE FROM inventory_sizes WHERE retailer=? AND url=?',
+                                     (p.retailer, p.url))
+            # The previous item at this URL no longer has stock at this listing.
+            self.db.sync_alert_stock(old.model_copy(update={'in_stock': False}))
+        self.db.upsert_retail_product(merged)
+        with self.db.conn:
+            self.db.conn.execute("""INSERT OR IGNORE INTO inventory_state
+                (retailer,url,product_key,backfill_pending) VALUES (?,?,?,0)""",
+                (p.retailer, p.url, product_key(p)))
+            self.db.conn.execute("""UPDATE inventory_state SET catalog_seen_at=?,catalog_hash=?,product_key=?,
+                revision=revision+?,next_stock_at=CASE WHEN ? THEN '' ELSE next_stock_at END,
+                next_bid_at=CASE WHEN ? THEN '' ELSE next_bid_at END WHERE retailer=? AND url=?""",
+                (now(), digest(p), product_key(p), int(changed), changed, changed, p.retailer, p.url))
+            if changed:
+                self._event(p, 'catalog', old)
+            if p.sizes or not p.in_stock:
+                self._sizes(merged, 'catalog', True)
+        self.db.sync_alert_stock(merged)
+        return changed
+
+    def detail(self, p, refresh_seconds):
+        old, state = self.product(p.retailer, p.url), self.state(p.retailer, p.url)
+        if old is not None and not same_identity(old, p):
+            raise ValueError('Inventory detail changed product identity')
+        if old:
+            present = {(s.system.upper(), s.label) for s in p.sizes}
+            p.sizes.extend(s.model_copy(update={
+                'in_stock': None if p.size_stock_unverified else False, 'price': None})
+                for s in old.sizes if (s.system.upper(), s.label) not in present)
+        if state is None:
+            self.catalog(p)
+            state = self.state(p.retailer, p.url)
+        changed = state['stock_hash'] != digest(p)
+        self.db.upsert_retail_product(p)
+        with self.db.conn:
+            self.db.conn.execute("""UPDATE inventory_state SET stock_checked_at=?,stock_hash=?,stock_error=NULL,
+                next_stock_at=?,revision=revision+?,next_bid_at=CASE WHEN ? THEN '' ELSE next_bid_at END
+                WHERE retailer=? AND url=?""", (now(), digest(p), later(refresh_seconds),
+                    int(changed), changed, p.retailer, p.url))
+            self._sizes(p, 'product_page', not p.size_stock_unverified)
+            if changed:
+                self._event(p, 'product_page', old)
+        self.db.sync_alert_stock(p)
+        return changed
+
+    def stock_failed(self, retailer, url, error, retry_seconds):
+        with self.db.conn:
+            self.db.conn.execute('UPDATE inventory_state SET stock_error=?,next_stock_at=? '
+                'WHERE retailer=? AND url=?', (str(error)[:300], later(retry_seconds), retailer, url))
+
+    def due_stock(self, retailer, limit):
+        return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
+            ORDER BY (stock_error IS NOT NULL),coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?""",
+            (retailer, now(), limit)).fetchall()
+
+    def due_bids(self, retailer, limit):
+        return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_bid_at<=?
+            AND (backfill_pending=1 OR bid_checked_at IS NOT NULL
+                 OR NOT EXISTS (SELECT 1 FROM inventory_state WHERE backfill_pending=1))
+            ORDER BY profitable DESC,backfill_pending DESC,(revision!=priced_revision) DESC,next_bid_at,url LIMIT ?""",
+            (retailer, now(), limit)).fetchall()
+
+    def priced(self, item, status, error, refresh_seconds, profitable=False):
+        """A concurrent stock revision remains dirty for an immediate recheck."""
+        error = str(error)[:300] if error else None
+        with self.db.conn:
+            self.db.conn.execute("""UPDATE inventory_state SET bid_checked_at=?,goat_status=?,bid_error=?,
+                bid_attempts=bid_attempts+1,profitable=CASE WHEN ? IS NULL THEN ? ELSE profitable END,
+                backfill_pending=CASE WHEN ? IS NULL OR bid_attempts>=1 THEN 0 ELSE backfill_pending END,
+                priced_revision=CASE WHEN revision=? AND ? IS NULL THEN ? ELSE priced_revision END,
+                next_bid_at=CASE WHEN revision=? THEN ? ELSE '' END WHERE retailer=? AND url=?""",
+                (now(), status, error, error, int(profitable), error,
+                 item['revision'], error, item['revision'], item['revision'],
+                 later(refresh_seconds), item['retailer'], item['url']))
+
+    def prune(self, days=30):
+        with self.db.conn:
+            self.db.conn.execute('DELETE FROM inventory_events WHERE observed_at<?',
+                ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),))
+
+
+def inventory_summary(conn):
+    return [dict(r) for r in conn.execute("""SELECT s.retailer,count(*) listings,
+        count(DISTINCT s.product_key) products,sum(r.in_stock) in_stock,
+        sum(s.stock_checked_at IS NOT NULL) stock_checked,sum(s.backfill_pending) initial_bid_checks_left,
+        max(s.catalog_seen_at) last_catalog_update,max(s.stock_checked_at) last_stock_check,
+        max(s.bid_checked_at) last_bid_check,sum(s.stock_error IS NOT NULL) stock_errors,
+        sum(s.bid_error IS NOT NULL) bid_errors FROM inventory_state s JOIN retail_products r
+        ON r.retailer=s.retailer AND r.url=s.url GROUP BY s.retailer""")]

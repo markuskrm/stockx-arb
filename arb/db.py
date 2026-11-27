@@ -3,18 +3,23 @@ opportunity dedup, review queue, API request budget, scan history."""
 from __future__ import annotations
 
 import json
+import asyncio
 import sqlite3
+from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
-from .models import MarketData, Product, StockXProduct, StockXVariant
+from .models import (GoatProduct, GoatSizeQuote, MarketData, Product,
+                     StockXProduct, StockXVariant)
 
 # Columns added after the first deployments; SQLite has no "ADD COLUMN IF NOT
 # EXISTS", so they are applied defensively at open time.
 _MIGRATIONS = [
     "ALTER TABLE retail_products ADD COLUMN on_sale INTEGER DEFAULT 0",
     "ALTER TABLE retail_products ADD COLUMN list_price REAL",
+    "ALTER TABLE retail_products ADD COLUMN product_json TEXT",
+    "ALTER TABLE sales ADD COLUMN venue TEXT DEFAULT 'stockx'",
 ]
 
 SCHEMA = """
@@ -32,6 +37,7 @@ CREATE TABLE IF NOT EXISTS retail_products (
     list_price   REAL,                -- pre-markdown price, when the shop states it
     first_seen   TEXT,
     last_seen    TEXT,
+    product_json TEXT,
     PRIMARY KEY (retailer, url)
 );
 CREATE TABLE IF NOT EXISTS stockx_products (
@@ -55,6 +61,14 @@ CREATE TABLE IF NOT EXISTS sku_watch (
     product_id  TEXT PRIMARY KEY,
     best_profit REAL,          -- best sell-now profit at last evaluation
     checked_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS retail_watch (
+    product_id TEXT NOT NULL,
+    retailer TEXT NOT NULL,
+    url TEXT NOT NULL,
+    best_profit REAL,
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (product_id, retailer, url)
 );
 CREATE TABLE IF NOT EXISTS stockx_gtins (
     gtin         TEXT PRIMARY KEY,          -- EAN/UPC printed on the shoe box
@@ -126,6 +140,26 @@ CREATE TABLE IF NOT EXISTS kv (
     k TEXT PRIMARY KEY,
     v TEXT
 );
+-- GOAT (via Packet / pckt.sh). Keyed on the StockX product, because that is what the
+-- retail listing already resolved to: one StockX product -> one GOAT template.
+CREATE TABLE IF NOT EXISTS goat_products (
+    stockx_product_id TEXT PRIMARY KEY,
+    found             INTEGER NOT NULL,     -- 0 = negative cache
+    product_json      TEXT,
+    resolved_at       TEXT
+);
+CREATE TABLE IF NOT EXISTS goat_snapshots (
+    goat_product_id TEXT PRIMARY KEY,
+    fetched_at      TEXT,
+    quotes_json     TEXT,                   -- parsed: [GoatSizeQuote]
+    raw_json        TEXT                    -- Packet's body, for debugging the parser
+);
+-- Packet bills weighted credits per request (Alias prices 1, FX rate 0.5),
+-- so this records credits spent, not just timestamps.
+CREATE TABLE IF NOT EXISTS goat_api_requests (
+    ts   TEXT NOT NULL,
+    cost REAL NOT NULL DEFAULT 1
+);
 """
 
 
@@ -138,16 +172,83 @@ class Database:
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        # A server-only pre-Packet release used a different GOAT cache schema.
+        # Retain it intact for rollback, then let SCHEMA create the new cache.
+        old_goat = {r[1] for r in self.conn.execute("PRAGMA table_info(goat_products)")}
+        if old_goat and "stockx_product_id" not in old_goat:
+            if old_goat != {"cache_key", "found", "goat_id", "slug", "sku", "resolved_at"}:
+                raise RuntimeError("Unrecognized legacy GOAT cache schema; migration refused")
+            suffix = 0
+            while True:
+                archive = "goat_products_legacy" + (f"_{suffix}" if suffix else "")
+                if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (archive,)).fetchone():
+                    break
+                suffix += 1
+            self.conn.execute(f"ALTER TABLE goat_products RENAME TO {archive}")
         self.conn.executescript(SCHEMA)
+        retail_payload_added = False
         for statement in _MIGRATIONS:
             try:
                 self.conn.execute(statement)
-            except sqlite3.OperationalError:
-                pass          # column already present
+                if "ADD COLUMN product_json" in statement:
+                    retail_payload_added = True
+            except sqlite3.OperationalError as e:
+                if "duplicate column name" not in str(e).lower():
+                    raise
         self.conn.commit()
+        if retail_payload_added:
+            # Earlier retail rows omitted metadata that alert payloads kept.
+            # Recover known identities only; current price/stock columns remain
+            # authoritative and every replay still requires page confirmation.
+            self.conn.execute("""UPDATE retail_products SET product_json=(
+                SELECT json_extract(o.payload_json, '$.retail') FROM opportunities o
+                WHERE json_valid(o.payload_json)
+                  AND json_extract(o.payload_json, '$.retail.retailer')=retail_products.retailer
+                  AND json_extract(o.payload_json, '$.retail.url')=retail_products.url
+                ORDER BY o.last_alerted DESC LIMIT 1)
+                WHERE product_json IS NULL""")
+            self.conn.commit()
+        self._alert_locks = WeakValueDictionary()
+        self.conn.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_api_ts ON api_requests(ts);
+            CREATE INDEX IF NOT EXISTS idx_scan_retailer_time ON scan_log(retailer, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_market_history_time ON market_history(fetched_at);
+            CREATE INDEX IF NOT EXISTS idx_scan_time ON scan_log(started_at);
+            CREATE INDEX IF NOT EXISTS idx_retail_style ON retail_products(style_code, retailer);
+            CREATE INDEX IF NOT EXISTS idx_snapshot_time ON market_snapshots(fetched_at);
+            CREATE INDEX IF NOT EXISTS idx_review_open ON review_queue(resolved, url, reason);
+            CREATE INDEX IF NOT EXISTS idx_resolution_product ON stockx_products(
+                json_extract(product_json, '$.product_id')) WHERE found=1;
+            CREATE INDEX IF NOT EXISTS idx_gtin_product ON stockx_gtins(
+                json_extract(variant_json, '$.product_id')) WHERE found=1;
+            CREATE INDEX IF NOT EXISTS idx_retail_normalized_style ON retail_products(
+                upper(trim(style_code)));
+            CREATE INDEX IF NOT EXISTS idx_retail_ean ON retail_products(
+                json_extract(product_json, '$.ean'));
+        """)
 
     def close(self) -> None:
         self.conn.close()
+
+    def alert_lock(self, key: str) -> asyncio.Lock:
+        lock = self._alert_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._alert_locks[key] = lock
+        return lock
+
+    def prune_history(self, market_days: int, scan_days: int) -> None:
+        """Bound diagnostic history. Sales, alerts and current state are retained."""
+        if market_days < 1 or scan_days < 1:
+            raise ValueError("history retention must be at least one day")
+        now = datetime.now(timezone.utc)
+        with self.conn:
+            self.conn.execute("DELETE FROM market_history WHERE fetched_at < ?",
+                              ((now - timedelta(days=market_days)).isoformat(),))
+            self.conn.execute("DELETE FROM scan_log WHERE started_at < ?",
+                              ((now - timedelta(days=scan_days)).isoformat(),))
+            self.conn.execute("DELETE FROM retail_watch WHERE checked_at < ?",
+                              ((now - timedelta(hours=48)).isoformat(),))
 
     # -- kv ------------------------------------------------------------------
     def kv_get(self, key: str) -> Optional[str]:
@@ -177,17 +278,20 @@ class Database:
         self.conn.execute(
             """INSERT INTO retail_products
                (retailer, url, style_code, name, brand, price, currency, sizes_json,
-                in_stock, on_sale, list_price, first_seen, last_seen)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                in_stock, on_sale, list_price, first_seen, last_seen, product_json)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(retailer, url) DO UPDATE SET
                  style_code=excluded.style_code, name=excluded.name, brand=excluded.brand,
                  price=excluded.price, currency=excluded.currency,
                  sizes_json=excluded.sizes_json, in_stock=excluded.in_stock,
                  on_sale=excluded.on_sale, list_price=excluded.list_price,
-                 last_seen=excluded.last_seen""",
+                 last_seen=excluded.last_seen, product_json=excluded.product_json""",
             (p.retailer, p.url, p.style_code, p.name, p.brand, p.price, p.currency,
              sizes_json, int(p.in_stock), int(p.on_sale), p.list_price,
-             _now(), _now()))
+             _now(), _now(), p.model_dump_json()))
+        if not p.in_stock:
+            self.conn.execute("DELETE FROM retail_watch WHERE retailer=? AND url=?",
+                              (p.retailer, p.url))
         self.conn.commit()
         return flags
 
@@ -220,15 +324,15 @@ class Database:
                     variant_id: Optional[str], paid_eur: float,
                     bid_eur: Optional[float], payout_eur: float,
                     predicted_payout: Optional[float],
-                    note: str = "") -> int:
+                    note: str = "", venue: str = "stockx") -> int:
         """Log a completed sale. Returns the new row id."""
         cur = self.conn.execute(
             """INSERT INTO sales (sold_at, retailer, style_code, title,
                                   size_label, variant_id, paid_eur, bid_eur,
-                                  payout_eur, predicted_payout, note)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                                  payout_eur, predicted_payout, note, venue)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (_now(), retailer, style_code, title, size_label, variant_id,
-             paid_eur, bid_eur, payout_eur, predicted_payout, note))
+             paid_eur, bid_eur, payout_eur, predicted_payout, note, venue))
         self.conn.commit()
         return int(cur.lastrowid or 0)
 
@@ -258,9 +362,27 @@ class Database:
             (product_id,)).fetchone()
         return dict(row) if row else None
 
-    def put_watch(self, product_id: str, best_profit: Optional[float]) -> None:
+    def stockx_product_by_id(self, product_id: str) -> Optional[StockXProduct]:
+        row = self.conn.execute("SELECT product_json FROM stockx_products WHERE found=1 "
+                                "AND json_extract(product_json, '$.product_id')=? LIMIT 1",
+                                (product_id,)).fetchone()
+        return StockXProduct.model_validate_json(row[0]) if row else None
+
+    def put_watch(self, product_id: str, best_profit: Optional[float],
+                  retailer: Optional[str] = None, url: Optional[str] = None,
+                  checked_at: Optional[str] = None) -> None:
+        stamp = checked_at or _now()
+        if retailer is not None and url is not None:
+            self.conn.execute("INSERT OR REPLACE INTO retail_watch VALUES (?,?,?,?,?)",
+                              (product_id, retailer, url, best_profit, stamp))
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+            row = self.conn.execute(
+                "SELECT MAX(best_profit) AS best, MIN(checked_at) AS checked "
+                "FROM retail_watch WHERE product_id=? AND checked_at>=?",
+                (product_id, cutoff)).fetchone()
+            best_profit, stamp = row["best"], row["checked"] or stamp
         self.conn.execute("INSERT OR REPLACE INTO sku_watch VALUES (?,?,?)",
-                          (product_id, best_profit, _now()))
+                          (product_id, best_profit, stamp))
         self.conn.commit()
 
     def due_watches(self, min_profit: float, near_miss: float,
@@ -302,16 +424,20 @@ class Database:
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(hours=max_age_hours)).isoformat()
         rows = self.conn.execute(
-            """SELECT DISTINCT rp.* FROM retail_products rp
-               JOIN stockx_products sp
-                 ON sp.found = 1
-                AND (upper(trim(rp.style_code)) = upper(trim(sp.cache_key))
-                     OR upper(trim(rp.style_code)) =
-                        upper(trim(json_extract(sp.product_json, '$.style_id'))))
-               WHERE json_extract(sp.product_json, '$.product_id') = ?
+            """SELECT rp.* FROM retail_products rp
+               WHERE (upper(trim(rp.style_code)) IN (
+                        SELECT upper(trim(cache_key)) FROM stockx_products
+                        WHERE found=1 AND json_extract(product_json, '$.product_id')=?
+                        UNION
+                        SELECT upper(trim(json_extract(product_json, '$.style_id')))
+                        FROM stockx_products
+                        WHERE found=1 AND json_extract(product_json, '$.product_id')=?)
+                      OR json_extract(rp.product_json, '$.ean') IN (
+                        SELECT gtin FROM stockx_gtins WHERE found=1
+                        AND json_extract(variant_json, '$.product_id')=?))
                  AND rp.in_stock = 1
                  AND rp.last_seen > ?""",
-            (product_id, cutoff)).fetchall()
+            (product_id, product_id, product_id, cutoff)).fetchall()
         return [dict(r) for r in rows]
 
     def prior_best_profit(self, style_codes: list[str]) -> Optional[float]:
@@ -324,14 +450,13 @@ class Database:
         keys = [k for k in style_codes if k]
         if not keys:
             return None
-        marks = ",".join("?" * len(keys))
         row = self.conn.execute(
-            f"""SELECT w.best_profit FROM stockx_products sp
+            """SELECT w.best_profit FROM stockx_products sp
                 JOIN sku_watch w
                   ON w.product_id = json_extract(sp.product_json, '$.product_id')
-                WHERE sp.found = 1 AND sp.cache_key IN ({marks})
+                WHERE sp.found = 1 AND sp.cache_key IN (SELECT value FROM json_each(?))
                 ORDER BY w.best_profit DESC LIMIT 1""",
-            keys).fetchone()
+            (json.dumps(keys),)).fetchone()
         return row["best_profit"] if row else None
 
     def get_gtin(self, gtin: str) -> Optional[tuple[Optional[StockXVariant]]]:
@@ -419,6 +544,28 @@ class Database:
             "UPDATE opportunities SET was_in_stock=0 WHERE key=?", (key,))
         self.conn.commit()
 
+    def sync_alert_stock(self, product: Product) -> None:
+        """Only explicit stock evidence can re-arm an alert; missing pages cannot."""
+        rows = self.conn.execute(
+            "SELECT key, payload_json FROM opportunities WHERE was_in_stock=1 "
+            "AND key LIKE ?", (product.retailer + "|%",)).fetchall()
+        for row in rows:
+            try:
+                old = json.loads(row["payload_json"])
+                if old["retail"]["url"] != product.url:
+                    continue
+                label = old.get("size_label")
+                size = next((s for s in product.sizes if s.label == label
+                             and s.system.upper() == old.get("size_system", "EU").upper()), None)
+                gone = (not product.in_stock or
+                        (label is not None and size is not None and size.in_stock is False))
+                if gone:
+                    self.conn.execute("UPDATE opportunities SET was_in_stock=0 WHERE key=?",
+                                      (row["key"],))
+            except (ValueError, TypeError, KeyError):
+                continue
+        self.conn.commit()
+
     # -- review queue --------------------------------------------------------
     def add_review(self, retailer: str, url: str, style_code: Optional[str],
                    reason: str, detail: dict) -> None:
@@ -471,11 +618,145 @@ class Database:
 
     def api_requests_last_24h(self) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-        # prune old rows while we're here
-        self.conn.execute("DELETE FROM api_requests WHERE ts < ?", (cutoff,))
         row = self.conn.execute(
             "SELECT COUNT(*) AS n FROM api_requests WHERE ts >= ?", (cutoff,)).fetchone()
         return row["n"]
+
+    def reserve_api_request(self, limit: int) -> bool:
+        """Atomically claim one physical request, including across processes."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO api_requests(ts) SELECT ? "
+                "WHERE (SELECT COUNT(*) FROM api_requests WHERE ts>=?) < ?",
+                (_now(), cutoff, limit))
+            self.conn.execute("DELETE FROM api_requests WHERE ts < ?", (cutoff,))
+        return cur.rowcount == 1
+
+    # -- GOAT via Packet ------------------------------------------------------
+    def get_goat_product(self, stockx_product_id: str, negative_ttl_days: int
+                         ) -> Optional[tuple[Optional[GoatProduct]]]:
+        """None = never resolved (or negative cache expired). (None,) =
+        cached 'GOAT has no exact match'. (product,) = hit."""
+        row = self.conn.execute(
+            "SELECT found, product_json, resolved_at FROM goat_products "
+            "WHERE stockx_product_id=?", (stockx_product_id,)).fetchone()
+        if row is None:
+            return None
+        if not row["found"]:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(row["resolved_at"])
+            return None if age > timedelta(days=negative_ttl_days) else (None,)
+        return (GoatProduct.model_validate_json(row["product_json"]),)
+
+    def put_goat_product(self, stockx_product_id: str,
+                         product: Optional[GoatProduct]) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO goat_products VALUES (?,?,?,?)",
+            (stockx_product_id, int(product is not None),
+             product.model_dump_json() if product else None, _now()))
+        self.conn.commit()
+
+    def get_goat_snapshot(self, goat_product_id: str, max_age_minutes: int
+                          ) -> Optional[list[GoatSizeQuote]]:
+        row = self.conn.execute(
+            "SELECT fetched_at, quotes_json FROM goat_snapshots "
+            "WHERE goat_product_id=?", (goat_product_id,)).fetchone()
+        if row is None:
+            return None
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(row["fetched_at"])
+        if age > timedelta(minutes=max_age_minutes):
+            return None
+        return [GoatSizeQuote.model_validate(q)
+                for q in json.loads(row["quotes_json"] or "[]")]
+
+    def put_goat_snapshot(self, goat_product_id: str,
+                          quotes: list[GoatSizeQuote], raw: object) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO goat_snapshots VALUES (?,?,?,?)",
+            (goat_product_id, _now(),
+             json.dumps([q.model_dump(mode="json") for q in quotes]),
+             json.dumps(raw, default=str)))
+        self.conn.commit()
+
+    def reserve_goat_api_request(self, cost: float, limit: Optional[float],
+                                 hourly_limit: Optional[float] = None) -> Optional[int]:
+        """Atomically claim `cost` credits of the rolling 24h budget, across
+        processes (same single-statement pattern as reserve_api_request).
+        Returns the reservation id, or None when it would exceed `limit`."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO goat_api_requests(ts, cost) SELECT ?, ? "
+                "WHERE (? IS NULL OR (SELECT COALESCE(SUM(cost), 0) FROM goat_api_requests "
+                "       WHERE ts>=?) + ? <= ?) "
+                "AND (? IS NULL OR (SELECT COALESCE(SUM(cost), 0) FROM goat_api_requests "
+                "     WHERE ts>=?) + ? <= ?)",
+                (_now(), cost, limit, cutoff, cost, limit, hourly_limit,
+                 (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                 cost, hourly_limit))
+            self.conn.execute("DELETE FROM goat_api_requests WHERE ts < ?",
+                              (cutoff,))
+        return cur.lastrowid if cur.rowcount == 1 else None
+
+    def retailer_host_turn(self, host: str, delay: float, now: float) -> float:
+        """Atomically pace a host across scanner/watch/manual processes.
+
+        Do not book future slots: a cooling host must not accumulate a queue.
+        """
+        key = f"retailer:host:{host}"
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            state = json.loads(self.kv_get(key) or "{}")
+            delay = max(delay, state.get("delay", 0))
+            wait = max(state.get("last", 0) + delay, state.get("until", 0)) - now
+            if wait <= 0:
+                state["last"] = now
+                state["delay"] = delay
+                self.conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                                  (key, json.dumps(state)))
+            self.conn.commit()
+            return max(0.0, wait)
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def retailer_host_cooldown(self, host: str, until: float = 0) -> float:
+        key = f"retailer:host:{host}"
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            state = json.loads(self.kv_get(key) or "{}")
+            state["until"] = max(state.get("until", 0), until)
+            if until:
+                self.conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                                  (key, json.dumps(state)))
+            self.conn.commit()
+            return state["until"]
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def goat_budget_available(self, cost: float, limit: Optional[float]) -> bool:
+        if limit is None:
+            return True
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        used = self.conn.execute("SELECT COALESCE(SUM(cost), 0) FROM goat_api_requests WHERE ts>=?",
+                                 (cutoff,)).fetchone()[0]
+        return used + cost <= limit
+
+    def release_goat_api_request(self, reservation: int) -> None:
+        """Refund a reservation whose request Packet did not bill (non-2xx)."""
+        with self.conn:
+            self.conn.execute("DELETE FROM goat_api_requests WHERE rowid=?",
+                              (reservation,))
+
+    def goat_api_credits_last_24h(self) -> float:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self.conn:
+            self.conn.execute("DELETE FROM goat_api_requests WHERE ts < ?", (cutoff,))
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost), 0) AS n FROM goat_api_requests "
+            "WHERE ts >= ?", (cutoff,)).fetchone()
+        return float(row["n"])
 
     # -- scan log ------------------------------------------------------------
     def log_scan(self, retailer: str, started_at: str, products_seen: int,

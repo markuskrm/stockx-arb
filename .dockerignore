@@ -1,0 +1,9 @@
+.git
+.env
+*.db
+*.db-*
+*.log
+.audit-venv
+.pytest_cache
+.playwright-mcp
+__pycache__

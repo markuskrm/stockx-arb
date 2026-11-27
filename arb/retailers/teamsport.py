@@ -95,8 +95,12 @@ def _sizes_from_jsonconfig(html: str) -> Optional[list[RetailSize]]:
         return None
     salable_map = cfg.get("salable")
     salable_for_attr = None
-    if isinstance(salable_map, dict) and size_attr_id in salable_map:
+    if "salable" in cfg:
+        if not isinstance(salable_map, dict) or size_attr_id not in salable_map:
+            return None
         salable_for_attr = salable_map[size_attr_id] or {}
+        if not isinstance(salable_for_attr, dict):
+            return None
     sizes: list[RetailSize] = []
     for opt in size_attr.get("options") or []:
         label = str(opt.get("label") or "").replace(",", ".").strip()
@@ -118,13 +122,12 @@ def _own_price_block(html: str) -> str:
     Bug this fixes (2026-09-11..13): enrich() took min() over every
     data-price-amount on the page. A Kobe 5 Protro at EUR 170 had a EUR 10.99
     accessory in its related-products carousel, so the "confirmed" price became
-    10.99 and it alerted in 21 sizes at up to +EUR 180 apparent profit. Falls
-    back to the whole page only when the layout marker is absent, so an
-    unrecognised template degrades to the old behaviour rather than to no price.
+    10.99 and it alerted in 21 sizes at up to +EUR 180 apparent profit. An
+    unrecognised own-product layout cannot confirm a price.
     """
     start = html.find(_OWN_BLOCK_START)
     if start < 0:
-        return html
+        return ""
     end = len(html)
     for marker in _OWN_BLOCK_ENDS:
         i = html.find(marker, start + len(_OWN_BLOCK_START))
@@ -137,7 +140,10 @@ class TeamsportScraper(RetailerScraper):
     name = "teamsport"
 
     async def scan(self) -> list[Product]:
-        products: dict[str, Product] = {}
+        return [p async for p in self.iter_catalog()]
+
+    async def iter_catalog(self):
+        products: set[str] = set()
         categories = self.cfg.categories or ["/ee/category"]
         for category in categories:
             for page in range(1, self.cfg.max_pages + 1):
@@ -154,13 +160,13 @@ class TeamsportScraper(RetailerScraper):
                 for tile in tiles:
                     p = self._product_from_tile(tile)
                     if p is not None and p.url not in products:
-                        products[p.url] = p
+                        products.add(p.url)
                         new_on_page += 1
+                        yield p
                 log.info("teamsport %s page %d: %d tiles, %d new",
                          category, page, len(tiles), new_on_page)
                 if len(tiles) < PAGE_SIZE or new_on_page == 0:
                     break
-        return list(products.values())
 
     def _product_from_tile(self, tile: str) -> Optional[Product]:
         um = _URL_RE.search(tile)
@@ -202,17 +208,9 @@ class TeamsportScraper(RetailerScraper):
 
         sizes = _sizes_from_jsonconfig(html)
         if sizes is None:
-            # jsonConfig not parseable as JSON: fall back to the regex view,
-            # which sees products[] only (may overstate stock — see below)
-            sizes = []
-            for label, prods in _SIZE_OPT_RE.findall(html):
-                label = label.replace(",", ".").strip()
-                sizes.append(RetailSize(
-                    label=label, system="US", us_size=label,
-                    in_stock=bool(prods.strip()),
-                ))
-        if sizes:
-            enriched.sizes = sizes
-            enriched.in_stock = any(s.in_stock for s in sizes)
+            return None  # no current salability evidence; never reuse old sizes
+        enriched.sizes = sizes
+        enriched.in_stock = any(s.in_stock for s in sizes)
+        enriched.size_stock_unverified = False
         enriched.price_verified = bool(prices)
         return enriched

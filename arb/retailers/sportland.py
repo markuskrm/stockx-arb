@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Optional
 from urllib.parse import quote
@@ -50,7 +51,7 @@ _LIST_QUERY = """
 # time and the API had been saying so.
 _DETAIL_QUERY = """
 { products(filter: {url_key: {eq: "%s"}}) { items {
-    sku name stock_status
+    sku name url_key stock_status
     price_range { minimum_price { final_price { value currency }
                                   regular_price { value } } }
     ... on ConfigurableProduct {
@@ -82,13 +83,27 @@ class SportlandScraper(RetailerScraper):
         return data.get("data")
 
     async def scan(self) -> list[Product]:
+        return [p async for p in self.iter_catalog()]
+
+    async def iter_catalog(self):
         slug_re = _SLUG_RE_TMPL.format(host=re.escape(self.base.removeprefix("https://")))
         backlog = await self.cached_sitemap_slugs([self.base + self.sitemap_path],
                                                   slug_re)
         backlog = [s for s in backlog if self.slug_wanted(s)]
-        rotation = self.rotation_slice(backlog, self.cfg.sitemap_slice_per_scan)
+        budget = self.cfg.sitemap_slice_per_scan
+        known = set()
+        if self.db is not None:
+            known = {r[0].rsplit('/', 1)[-1] for r in self.db.conn.execute(
+                'SELECT url FROM retail_products WHERE retailer=?', (self.name,))}
+        unseen = [slug for slug in backlog if slug not in known]
+        # Reserve discovery capacity for newly published URLs while older stock
+        # continues rotating. Product/size refreshes run in their own worker.
+        fresh = unseen[:max(1, budget // 2)] if budget > 0 else []
+        chosen = set(fresh)
+        rotation = fresh + self.rotation_slice([s for s in backlog if s not in chosen],
+                                               max(0, budget - len(fresh)))
 
-        products: list[Product] = []
+        products = 0
         batch_size = max(1, self.cfg.graphql_batch_size)
         for i in range(0, len(rotation), batch_size):
             batch = rotation[i:i + batch_size]
@@ -98,10 +113,10 @@ class SportlandScraper(RetailerScraper):
             for item in items:
                 p = self._product_from_item(item)
                 if p is not None:
-                    products.append(p)
+                    products += 1
+                    yield p
         log.info("sportland: %d/%d slugs this scan -> %d products",
-                 len(rotation), len(backlog), len(products))
-        return products
+                 len(rotation), len(backlog), products)
 
     def _product_from_item(self, item: dict) -> Optional[Product]:
         sku = (item.get("sku") or "").strip()
@@ -120,6 +135,7 @@ class SportlandScraper(RetailerScraper):
             retailer=self.name,
             name=(item.get("name") or url_key).strip().title(),
             style_code=candidates[0] if candidates else None,
+            retailer_sku=sku,
             url=f"{self.base}/product/{url_key}",
             price=round(float(value), 2),
             currency=price.get("currency") or "EUR",
@@ -139,14 +155,49 @@ class SportlandScraper(RetailerScraper):
         items = (((data or {}).get("products") or {}).get("items")) or []
         if not items:
             return None
-        item = items[0]
+        if len(items) != 1:
+            return None
+        return self._enrich_item(product, items[0])
+
+    async def enrich_many(self, products):
+        """The same per-product identity checks, one bounded GraphQL batch."""
+        if not products:
+            return []
+        slugs = [p.url.rsplit('/', 1)[-1] for p in products]
+        if any(not re.fullmatch(r'[a-z0-9_-]{3,160}', slug) for slug in slugs):
+            return [(p, None) for p in products]
+        query = _DETAIL_QUERY.replace('filter: {url_key: {eq: "%s"}}',
+            'filter: {url_key: {in: [%s]}}, pageSize: %d')
+        data = await self._graphql(query % (','.join(json.dumps(s) for s in slugs), len(slugs)))
+        items = (((data or {}).get('products') or {}).get('items')) or []
+        by_slug = {}
+        for item in items:
+            slug = item.get('url_key')
+            if slug in by_slug:
+                return [(p, None) for p in products]
+            by_slug[slug] = item
+        return [(p, self._enrich_item(p, by_slug[slug]) if slug in by_slug else None)
+                for p, slug in zip(products, slugs)]
+
+    def _enrich_item(self, product, item):
+        sku = str(item.get("sku") or "").strip()
+        candidates = style_code_candidates_from_sku(sku)
+        if (not sku or (product.retailer_sku and sku != product.retailer_sku)
+                or (product.style_code and product.style_code not in candidates)):
+            return None
         enriched = product.model_copy(deep=True)
 
         minimum = ((item.get("price_range") or {}).get("minimum_price") or {})
         price = minimum.get("final_price") or {}
-        if price.get("value"):
-            enriched.price = round(float(price["value"]), 2)
-            enriched.currency = price.get("currency") or "EUR"
+        value = price.get("value")
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0
+                or price.get("currency") != "EUR"):
+            return None
+        if value:
+            enriched.price = round(float(value), 2)
+            enriched.currency = price["currency"]
+            enriched.retailer_sku = sku
             regular = (minimum.get("regular_price") or {}).get("value")
             if regular:
                 enriched.list_price = float(regular)

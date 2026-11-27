@@ -14,6 +14,7 @@ from __future__ import annotations
 import html as html_mod
 import json
 import logging
+import math
 import re
 from typing import Optional
 
@@ -87,14 +88,15 @@ class SnsScraper(RetailerScraper):
         if isinstance(offers, dict):
             offers = [offers]
         sizes: list[RetailSize] = []
-        prices: list[float] = []
         for offer in offers:
             sku = str(offer.get("sku") or "")
             m = _US_SUFFIX_RE.search(sku)
             us = m.group(1) if m else None
             try:
-                prices.append(float(offer.get("price")))
+                price = float(offer.get("price"))
             except (TypeError, ValueError):
+                continue
+            if not math.isfinite(price) or price <= 0:
                 continue
             in_stock = "instock" in str(offer.get("availability", "")).lower()
             sizes.append(RetailSize(
@@ -103,9 +105,12 @@ class SnsScraper(RetailerScraper):
                 us_size=us,
                 ean=str(offer.get("gtin12") or offer.get("gtin13") or "") or None,
                 in_stock=in_stock,
+                price=price, currency=str(offer.get("priceCurrency") or "EUR"),
             ))
-        if not prices:
+        if not sizes:
             return None
+        buyable = [s for s in sizes if s.in_stock] or sizes
+        cheapest = min(buyable, key=lambda s: s.price)
 
         parent_sku = str(node.get("sku") or "")
         style = None
@@ -126,8 +131,8 @@ class SnsScraper(RetailerScraper):
             brand=brand,
             style_code=style,
             url=f"{BASE}/products/{handle}",
-            price=min(prices),
-            currency=str((offers[0] or {}).get("priceCurrency") or "EUR"),
+            price=cheapest.price,
+            currency=cheapest.currency,
             sizes=sizes,
             in_stock=any(s.in_stock for s in sizes),
             price_verified=True,

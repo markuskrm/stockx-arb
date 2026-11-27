@@ -8,45 +8,68 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Optional
+
+import httpx
 
 from .config import AppConfig
 from .db import Database
+from .goat.market import drop_implausible, quote_for_variant, quote_for_retail_size
 from .matching import (
     region_mismatch,
     size_match_confidence,
     style_code_candidates_from_sku,
+    style_ids_match,
 )
-from .models import MarketData, Opportunity, Product
+from .models import (GoatProduct, GoatQuote, GoatSizeQuote, MarketData,
+                     Opportunity, Product)
 from .notify import Notifier, format_opportunity
-from .profit import est_days_to_clear, opportunity_score, scenarios
+from .profit import (goat_breakdown, est_days_to_clear, opportunity_score,
+                     scenarios)
+from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
-from .retailers.base import RetailerScraper
+from .retailers.base import PoliteFetcher, RetailerScraper
 from .stockx.catalog import CatalogResolver
 from .stockx.client import AccountNotReady, BudgetExhausted, StockXAPIError
 from .stockx.market import MarketDataProvider
+
+if TYPE_CHECKING:
+    from .goat.market import GoatMarket
 
 log = logging.getLogger(__name__)
 
 
 class ScanStats:
-    def __init__(self) -> None:
+    def __init__(self, dry_run: bool = False) -> None:
         self.products_seen = 0
         self.candidates = 0
         self.opportunities = 0
         self.alerts_sent = 0
+        self.alerts_previewed = 0
+        self.dry_run = dry_run
+        self.preview_keys: set[str] = set()
+        self.status = "failed"
+        self.error: Optional[str] = None
 
 
 async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
                    resolver: CatalogResolver, provider: MarketDataProvider,
                    notifier: Notifier, limit: Optional[int] = None,
-                   force_fresh_all: bool = False) -> ScanStats:
+                   force_fresh_all: bool = False,
+                   goat: Optional["GoatMarket"] = None,
+                   dry_run: bool = False,
+                   scraper: Optional[RetailerScraper] = None) -> ScanStats:
     started_at = datetime.now(timezone.utc).isoformat()
-    stats = ScanStats()
+    stats = ScanStats(dry_run)
+    last_maintenance = db.kv_get("history_maintained_at")
+    now = datetime.now(timezone.utc)
+    if not last_maintenance or now - datetime.fromisoformat(last_maintenance) >= timedelta(days=1):
+        db.prune_history(cfg.retention.market_history_days, cfg.retention.scan_log_days)
+        db.kv_set("history_maintained_at", now.isoformat())
     # so the dashboard can tell "still scanning" from "hasn't run in ages"
     db.kv_set(f"scan_started:{retailer_name}", started_at)
-    scraper = create_scraper(retailer_name, cfg.retailers[retailer_name], db)
+    scraper = scraper or create_scraper(retailer_name, cfg.retailers[retailer_name], db)
     resolver.resolutions_this_scan = 0
     resolver.gtin_lookups_this_scan = 0
     market_calls = 0
@@ -54,14 +77,12 @@ async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
     try:
         products = await scraper.scan()
         stats.products_seen = len(products)
+        if not products:
+            stats.status, stats.error = "empty", "No products parsed from the retailer catalog"
         log.info("%s: %d products scraped", retailer_name, len(products))
 
-        rcfg = cfg.retailers[retailer_name]
-        for p in products:      # stamp landed-cost adjustments onto every record
-            p.extra_cost_eur = rcfg.extra_cost_eur
-            p.discount_pct = rcfg.discount_pct
-            p.sale_discount_pct = rcfg.sale_discount_pct
-            p.buy_note = rcfg.buy_note or None
+        for p in products:
+            apply_policy(p, cfg)
 
         # A retail discount is the single biggest reason something becomes
         # arbitrageable, so it must override the bid-refresh tier: these get
@@ -69,6 +90,8 @@ async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
         changed: set[tuple[str, str]] = set()
         for product in products:
             flags = db.upsert_retail_product(product)
+            if not dry_run:
+                db.sync_alert_stock(product)
             if flags["price_dropped"] or flags["is_new"] or flags["restocked"]:
                 changed.add((product.retailer, product.url))
         if changed:
@@ -86,6 +109,16 @@ async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
         # a markdown). A full-price pair with a cached +EUR 76 used to rank
         # dead last behind every sale item and waited 14 minutes for its call.
         candidates.sort(key=lambda p: _prior_rank(p, db, cfg), reverse=True)
+        if not limit and candidates:
+            # Keep bounded StockX batches fair: the same ranked head must not
+            # monopolize every scan while GOAT still examines the entire list.
+            key = f"scan_candidate_offset:{retailer_name}"
+            offset = int(db.kv_get(key) or 0) % len(candidates)
+            step = max(1, min(cfg.stockx.market_calls_per_scan,
+                              cfg.stockx.max_new_resolutions_per_scan,
+                              cfg.stockx.gtin_lookups_per_scan))
+            candidates = candidates[offset:] + candidates[:offset]
+            db.kv_set(key, str((offset + min(step, len(candidates))) % len(candidates)))
         if limit:
             candidates = candidates[:limit]
         stats.candidates = len(candidates)
@@ -98,17 +131,21 @@ async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
                     product, cfg, db, resolver, provider, scraper,
                     allow_market_call=market_calls < cfg.stockx.market_calls_per_scan,
                     force_fresh=(force_fresh_all
-                                 or (product.retailer, product.url) in changed))
+                                 or (product.retailer, product.url) in changed),
+                    goat=goat, dry_run=dry_run)
             except BudgetExhausted as e:
+                stats.status, stats.error = "blocked", str(e)
                 log.warning("stopping scan early: %s", e)
                 break
             except AccountNotReady as e:
+                stats.status, stats.error = "blocked", e.message
                 log.error("StockX refuses market data until the account can "
                           "sell: %s — add billing + shipping details on "
                           "stockx.com, then re-run. Stopping this scan.",
                           e.message)
                 break
             except StockXAPIError as e:
+                stats.status, stats.error = "partial", e.message
                 # one product's API failure must never abort the whole retailer
                 log.warning("skipping %s — StockX said %s", product.url, e.message)
                 continue
@@ -118,18 +155,32 @@ async def run_scan(retailer_name: str, cfg: AppConfig, db: Database,
                 stats.opportunities += 1
                 await _maybe_alert(opp, scraper, cfg, db, notifier, stats)
 
+        else:
+            if stats.status == "failed":
+                stats.status = "success"
+
+        fetcher = getattr(scraper, "fetcher", None)
+        if isinstance(fetcher, PoliteFetcher) and fetcher.failures:
+            stats.status = "partial" if products else "blocked"
+            stats.error = "; ".join(fetcher.failures[-3:])
+
         # Liveness heartbeat: written only when a scan ran to completion.
         # The dashboard judges "up" by this, not by log-file mtime — a
         # scanner failing every scan still writes log lines, so log
         # activity proves nothing about health.
-        db.kv_set("scanner_heartbeat", datetime.now(timezone.utc).isoformat())
-
+        if stats.status == "success":
+            db.kv_set("scanner_heartbeat", datetime.now(timezone.utc).isoformat())
+    except Exception as e:
+        stats.status, stats.error = "failed", str(e)[:300]
+        raise
     finally:
         await scraper.close()
         db.log_scan(retailer_name, started_at, stats.products_seen,
                     stats.candidates, stats.opportunities, stats.alerts_sent)
         db.kv_set(f"scan_finished:{retailer_name}",
                   datetime.now(timezone.utc).isoformat())
+        db.kv_set(f"scan_status:{retailer_name}", stats.status)
+        db.kv_set(f"scan_error:{retailer_name}", stats.error or "")
     log.info("%s scan done: %d products, %d candidates, %d opportunities, "
              "%d alerts", retailer_name, stats.products_seen, stats.candidates,
              stats.opportunities, stats.alerts_sent)
@@ -168,8 +219,7 @@ def _cheap_screen(p: Product, cfg: AppConfig) -> bool:
     # A barcode is a usable key on its own (electronics have no style code at
     # all), so either identifier is enough to be worth evaluating.
     return (p.in_stock and (p.style_code is not None or p.ean is not None)
-            and 0 < p.price <= cfg.filters.max_retail_price_eur
-            and p.currency == "EUR")
+            and valid_price(p, cfg))
 
 
 async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
@@ -177,28 +227,36 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
                             provider: MarketDataProvider,
                             scraper: Optional[RetailerScraper],
                             allow_market_call: bool,
-                            force_fresh: bool = False
+                            force_fresh: bool = False,
+                            goat: Optional["GoatMarket"] = None,
+                            dry_run: bool = False
                             ) -> tuple[list[Opportunity], bool]:
     """All profitable size-level opportunities for one retail product."""
     candidates = style_code_candidates_from_sku(product.style_code or "")
     if product.style_code and product.style_code not in candidates:
         candidates.insert(0, product.style_code)
     sx_product, confidence = None, 0.0
-    if product.style_code:
-        sx_product, confidence = await resolver.resolve(
-            candidates or [product.style_code],
-            brand=product.brand, name=product.name)
+    try:
+        if product.style_code:
+            sx_product, confidence = await resolver.resolve(
+                candidates or [product.style_code],
+                brand=product.brand, name=product.name)
+        # Barcode-first fallback for products without a manufacturer code.
+        if sx_product is None and product.ean:
+            sx_product, confidence = await resolver.resolve_by_gtin(product.ean)
+    except (BudgetExhausted, StockXAPIError, httpx.HTTPError):
+        if goat is None or not cfg.goat.enabled or not goat.active:
+            raise
+        log.warning("StockX catalog unavailable for %s; checking GOAT independently", product.url)
     # Barcode-first fallback. Electronics carry no MPN in the StockX title and
     # an empty styleId, so for them the EAN is the ONLY exact key there is.
-    if sx_product is None and product.ean:
-        sx_product, confidence = await resolver.resolve_by_gtin(product.ean)
     if sx_product is None:
-        return [], False
+        return await _evaluate_goat_only(product, candidates, cfg, db, scraper, goat, dry_run), False
     if confidence < cfg.filters.alert_min_confidence:
         db.add_review(product.retailer, product.url, product.style_code,
                       "low_match_confidence",
                       {"confidence": confidence, "stockx": sx_product.title})
-        return [], False
+        return await _evaluate_goat_only(product, candidates, cfg, db, scraper, goat, dry_run), False
 
     # Price-sanity backstop, BEFORE any market-data call is spent on it. A
     # listing far below the manufacturer's retail price is a scraper reading
@@ -218,9 +276,14 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
                        "stockx": sx_product.title})
         return [], False
 
-    variants = await resolver.variants(sx_product.product_id)
+    try:
+        variants = await resolver.variants(sx_product.product_id)
+    except (BudgetExhausted, StockXAPIError, httpx.HTTPError):
+        if goat is None or not cfg.goat.enabled or not goat.active:
+            raise
+        variants = []
     if not variants:
-        return [], False
+        return await _evaluate_goat_only(product, candidates, cfg, db, scraper, goat, dry_run), False
 
     # market data: cached snapshots first, one API call per product otherwise.
     # How stale is acceptable depends on how close this SKU came last time.
@@ -230,32 +293,63 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         if (md := db.get_market_snapshot(v.variant_id, ttl)) is not None
     }
     used_call = False
+    stockx_unavailable = False
     if len(fresh) < len(variants):
         if not allow_market_call:
-            return [], False
-        fresh = await provider.get_market_data(sx_product.product_id)
-        used_call = True
+            fresh = {v.variant_id: MarketData(variant_id=v.variant_id) for v in variants}
+            stockx_unavailable = True
+        else:
+            fresh, stockx_unavailable = await _stockx_or_alias_only(
+                provider, sx_product, variants, goat, cfg)
+            used_call = True
 
-    # remember how close this got, so the next re-check is scheduled sensibly
-    landed = product.landed_cost
+    landed = _screening_cost(product, cfg, sx_product.retail_price)
+    floor = cfg.filters.min_profit_eur
+    prior = db.get_watch(sx_product.product_id)
     best = _best_upside(landed, fresh.values(), cfg)
+
+    # Every eligible product reaches GOAT, independently of StockX's spread.
+    goat_ttl = _goat_ttl_minutes(best, prior["best_profit"] if prior else None,
+                                 fresh.values(), landed, cfg)
+    if stockx_unavailable and goat_ttl is None:
+        goat_ttl = cfg.goat.refresh_minutes_warm
+    goat_product, goat_quotes, goat_live = await _goat_offers(
+        goat, sx_product, variants, fresh, candidates, goat_ttl, cfg, retail_product=product)
+    goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes), cfg, for_refresh=True)
+
+    # remember how close this got (on either venue), so the next re-check is
+    # scheduled sensibly
+    combined = max(best, goat_best)
     db.put_watch(sx_product.product_id,
-                 None if best == float("-inf") else best)
+                 None if combined == float("-inf") else combined,
+                 product.retailer, product.url,
+                 min((m.fetched_at.isoformat() for m in fresh.values()), default=None))
 
     # An alert must never rest on a stale bid. If cached data says this looks
     # profitable, confirm against live market data before going any further —
     # a bid from yesterday is a suggestion, not something to spend money on.
-    if best >= cfg.filters.min_profit_eur and not used_call:
-        if not allow_market_call:
-            return [], False
-        fresh = await provider.get_market_data(sx_product.product_id)
+    # That holds for the StockX numbers shown beside a GOAT-led opportunity
+    # too, and for the GOAT offer itself when it is what clears the floor.
+    if combined >= floor and not used_call and allow_market_call:
+        fresh, _ = await _stockx_or_alias_only(provider, sx_product, variants, goat, cfg)
         used_call = True
         best = _best_upside(landed, fresh.values(), cfg)
+    elif combined >= floor and not used_call:
+        fresh = {v.variant_id: MarketData(variant_id=v.variant_id) for v in variants}
+        best = float('-inf')
+    if goat_best >= floor and not goat_live:
+        goat_product, goat_quotes, goat_live = await _goat_offers(
+            goat, sx_product, variants, fresh, candidates, 0, cfg)
+        goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes), cfg)
+    if max(best, goat_best) != combined:
+        combined = max(best, goat_best)
         db.put_watch(sx_product.product_id,
-                     None if best == float("-inf") else best)
+                     None if combined == float("-inf") else combined,
+                     product.retailer, product.url,
+                     min((m.fetched_at.isoformat() for m in fresh.values()), default=None))
 
     # any size worth a closer look at all? (product-level, before per-size work)
-    if best < cfg.filters.min_profit_eur:
+    if combined < floor:
         return [], used_call
 
     # product-page confirmation BEFORE size matching: the grid only has EU
@@ -273,14 +367,24 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         confirmed.sale_discount_pct = product.sale_discount_pct
         confirmed.extra_cost_eur = product.extra_cost_eur
         confirmed.buy_note = product.buy_note
-        confirmed.on_sale = confirmed.on_sale or product.on_sale
-        if confirmed.list_price is None:
-            confirmed.list_price = product.list_price
-        product = confirmed
-        db.upsert_retail_product(confirmed)
-        if not product.in_stock or product.price > cfg.filters.max_retail_price_eur:
+        if not same_identity(product, confirmed):
+            db.add_review(product.retailer, product.url, product.style_code,
+                          "confirmed_identity_changed", {"confirmed": confirmed.style_code})
             return [], used_call
-        if not _any_upside(product.landed_cost, fresh.values(), cfg):
+        product = confirmed
+        if not product.price_verified or not valid_price(product, cfg, sx_product.retail_price):
+            db.add_review(product.retailer, product.url, product.style_code,
+                          "confirmed_price_invalid", {"price": product.price,
+                          "currency": product.currency})
+            return [], used_call
+        db.upsert_retail_product(confirmed)
+        if not dry_run:
+            db.sync_alert_stock(confirmed)
+        if not product.in_stock:
+            return [], used_call
+        confirmed_cost = _screening_cost(product, cfg, sx_product.retail_price)
+        if max(_best_upside(confirmed_cost, fresh.values(), cfg),
+               _goat_best(confirmed_cost, goat_quotes, cfg, for_refresh=True)) < floor:
             return [], used_call
 
     # SIZELESS products (Lego, trading cards, electronics, watches): StockX
@@ -380,9 +484,20 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         market = fresh.get(variant.variant_id)
         if market is None:
             continue
-        opp = _build_opportunity(product, size.label,
+        priced = product.for_size(size)
+        # The page or this size may be cheaper than the earlier parent price.
+        # Only THIS final cost decides whether a cached GOAT quote needs live
+        # confirmation. One refresh replaces all sizes (or removes them on error).
+        q = goat_quotes.get(variant.variant_id)
+        g = _goat_refresh_estimate(q, priced.landed_cost, cfg) if q else None
+        if g is not None and g.profit >= floor and not goat_live:
+            goat_product, goat_quotes, goat_live = await _goat_offers(
+                goat, sx_product, variants, fresh, candidates, 0, cfg)
+        opp = _build_opportunity(priced, size.label,
                                  size.us_size or variant.size or "?",
-                                 sx_product, variant, market, confidence, cfg)
+                                 sx_product, variant, market, confidence, cfg,
+                                 goat_product,
+                                 goat_quotes.get(variant.variant_id))
         if opp is not None:
             opp.size_match_method = method
             opp.size_system = (size.system or "EU").strip().upper()
@@ -399,14 +514,241 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
     return opportunities, used_call
 
 
-def _gate_profit(sell_now, list_ask, cfg: AppConfig) -> float:
+def _screening_cost(product: Product, cfg: AppConfig, msrp) -> float:
+    """Cheap purchasable sizes must reach exact per-size pricing below."""
+    costs = [product.landed_cost]
+    for size in product.sizes:
+        priced = product.for_size(size)
+        if size.in_stock is not False and valid_price(priced, cfg, msrp):
+            costs.append(priced.landed_cost)
+    return min(costs)
+
+
+async def _evaluate_goat_only(product, codes, cfg, db, scraper, goat, dry_run=False):
+    try:
+        return await _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_run)
+    except Exception:
+        log.exception("GOAT-only evaluation failed for %s; continuing scan", product.url)
+        return []
+
+
+async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_run=False):
+    """Independent GOAT catalog/prices path; never fabricate a StockX identity."""
+    if (goat is None or not cfg.goat.enabled or not cfg.alias.enabled
+            or not goat.active or not codes):
+        return []
+    gp = await goat.resolve(None, codes)
+    if gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes):
+        return []
+    quotes, live = await goat.quotes(gp, _goat_quote_ttl(goat, gp, product, cfg))
+    if quotes is None:
+        return []
+    cost = _screening_cost(product, cfg, None)
+    eligible_quotes = {q.size: q for size in product.sizes if size.in_stock is True
+                       if (q := quote_for_retail_size(size, quotes, gp)) is not None}
+    best = _goat_best(cost, eligible_quotes, cfg, for_refresh=True)
+    if best <= 0 or best < cfg.filters.min_profit_eur:
+        if quotes and not eligible_quotes:
+            db.add_review(product.retailer, product.url, product.style_code,
+                          'goat_size_not_confirmed', {'goat_product_id': gp.product_id})
+        return []
+    if not product.price_verified:
+        if scraper is None:
+            return []
+        confirmed = await scraper.enrich(product)
+        if confirmed is None or not same_identity(product, confirmed):
+            return []
+        for field in ('discount_pct', 'sale_discount_pct', 'extra_cost_eur', 'buy_note'):
+            setattr(confirmed, field, getattr(product, field))
+        product = confirmed
+    if not product.price_verified or not product.in_stock or not valid_price(product, cfg):
+        return []
+    if not live:
+        quotes, live = await goat.quotes(gp, 0)
+    if not live or quotes is None:
+        return []
+    quotes = drop_implausible(quotes, product.landed_cost, cfg.goat.max_offer_vs_reference,
+                             gp.slug or gp.product_id)
+    opportunities = []
+    for size in product.sizes:
+        if size.in_stock is not True:
+            continue
+        q = quote_for_retail_size(size, quotes, gp)
+        priced = product.for_size(size)
+        if q is None or not valid_price(priced, cfg):
+            continue
+        result = goat_breakdown(q, priced.landed_cost, cfg.alias, cfg.vat)
+        if result is None or result.profit <= 0 or result.profit < cfg.filters.min_profit_eur:
+            continue
+        quote = GoatQuote(product=gp, quote=q, sell_now=result)
+        if quote.sell_now is None:
+            continue
+        opportunities.append(Opportunity(retail=priced, size_label=size.label,
+            size_system=size.system.upper(), us_size=q.size, goat=quote,
+            match_confidence=1.0, size_match_method='retailer US size / exact GOAT SKU',
+            score=result.profit))
+    db.upsert_retail_product(product)
+    if not dry_run:
+        db.sync_alert_stock(product)
+    if not opportunities and quotes:
+        db.add_review(product.retailer, product.url, product.style_code,
+                      'goat_size_not_confirmed', {'goat_product_id': gp.product_id})
+    return opportunities
+
+
+async def _stockx_or_alias_only(provider, sx_product, variants, goat, cfg):
+    try:
+        data = await provider.get_market_data(sx_product.product_id)
+        return {v.variant_id: (data[v.variant_id] if v.variant_id in data
+                              and data[v.variant_id].currency == 'EUR'
+                              else MarketData(variant_id=v.variant_id)) for v in variants}, False
+    except (BudgetExhausted, StockXAPIError, httpx.HTTPError):
+        if goat is None or not cfg.goat.enabled or not goat.active:
+            raise
+        log.warning("StockX market unavailable for %s; checking Alias independently", sx_product.product_id)
+        # Preserve exact cached catalog/size identities, never an invented bid.
+        return {v.variant_id: MarketData(variant_id=v.variant_id) for v in variants}, True
+
+
+def _gate_profit(sell_now, list_ask, cfg: AppConfig,
+                 goat_sell_now=None) -> float:
     """The profit figure the min_profit filter judges. With require_live_bid
-    (default) that is the sell-now payout against the highest bid — no live
-    bid means no opportunity, however juicy the ask spread looks."""
+    (default) that is the best sell-now payout — StockX's highest bid or a
+    live GOAT offer, whichever nets more. No live bid on either venue means
+    no opportunity, however juicy the ask spread looks."""
     if cfg.filters.require_live_bid:
-        return sell_now.profit if sell_now else float("-inf")
-    profits = [b.profit for b in (sell_now, list_ask) if b]
+        bids = [b.profit for b in (sell_now, goat_sell_now) if b]
+        return max(bids) if bids else float("-inf")
+    profits = [b.profit for b in (sell_now, list_ask, goat_sell_now) if b]
     return max(profits) if profits else float("-inf")
+
+
+def _opp_gate(opp: Opportunity, cfg: AppConfig) -> float:
+    return _gate_profit(opp.sell_now, opp.list_ask, cfg, opp.goat_sell_now)
+
+
+def _goat_ttl_minutes(best: float, prior_best: Optional[float], markets,
+                      landed: float, cfg: AppConfig) -> int:
+    """StockX may affect refresh cadence, never GOAT eligibility."""
+    k = cfg.goat
+    floor = cfg.filters.min_profit_eur
+    top = max(best, prior_best if prior_best is not None else float("-inf"))
+    gap = floor - top
+    if gap <= 0:
+        return k.refresh_minutes_hot
+    if gap <= k.check_within_eur:
+        return k.refresh_minutes_warm
+    return k.refresh_minutes_cold
+
+
+def _stocked_goat_quotes(product, variants, quotes):
+    """An expensive bid on an unavailable size must not force live refreshes."""
+    ids = set()
+    for size in product.sizes:
+        if size.in_stock is not True:
+            continue
+        variant, confidence = _match_retail_size(size, variants)
+        if variant is not None and confidence == 1:
+            ids.add(variant.variant_id)
+    return {key: quote for key, quote in quotes.items() if key in ids}
+
+
+def _goat_quote_ttl(goat, gp, product, cfg, variants=None):
+    """Schedule GOAT from its own stocked-size spread, independent of StockX."""
+    from .goat.market import packet_snapshot_key
+    from .profit import goat_estimate
+    historical = goat.db.get_goat_snapshot(packet_snapshot_key(gp.product_id), 365*24*60)
+    if historical is None:
+        return cfg.goat.refresh_minutes_cold
+    best = float('-inf')
+    for size in product.sizes:
+        if size.in_stock is not True:
+            continue
+        if variants is None:
+            quote = quote_for_retail_size(size, historical, gp)
+        else:
+            variant, confidence = _match_retail_size(size, variants)
+            quote = quote_for_variant(variant, historical, gp.gender) if variant and confidence == 1 else None
+        if quote is not None and quote.validated_sell_now_source:
+            estimate = goat_estimate(quote, product.for_size(size).landed_cost, cfg.alias, cfg.vat)
+            if estimate is not None:
+                best = max(best, estimate.profit)
+    if best == float('-inf'):
+        return cfg.goat.refresh_minutes_nobid
+    if best >= cfg.filters.min_profit_eur:
+        return cfg.goat.refresh_minutes_hot
+    if cfg.filters.min_profit_eur-best <= cfg.goat.check_within_eur:
+        return cfg.goat.refresh_minutes_warm
+    return cfg.goat.refresh_minutes_cold
+
+
+def _best_list_ask(retail_price: float, markets, cfg: AppConfig) -> float:
+    best = float("-inf")
+    for market in markets:
+        _, list_ask = scenarios(retail_price, market, cfg.profit, cfg.vat)
+        if list_ask is not None:
+            best = max(best, list_ask.profit)
+    return best
+
+
+async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
+                       fresh: dict[str, MarketData], codes: list[str],
+                       ttl: Optional[int], cfg: AppConfig, retail_product=None
+                       ) -> tuple[Optional[GoatProduct], dict[str, GoatSizeQuote], bool]:
+    """(GOAT product, {StockX variant_id: GOAT quote with an offer}, live).
+
+    Only sizes with an EXACT GOAT counterpart and a sane offer are returned;
+    everything else simply has no GOAT price. Never raises: GOAT trouble
+    leaves the StockX side of the evaluation untouched."""
+    if (goat is None or ttl is None or not cfg.goat.enabled or not cfg.alias.enabled or not goat.active):
+        return None, {}, False
+    try:
+        gp = await goat.resolve(sx_product, codes)
+        if gp is None:
+            return None, {}, False
+        if ttl > 0 and retail_product is not None:
+            ttl = _goat_quote_ttl(goat, gp, retail_product, cfg, variants)
+        quotes, live = await goat.quotes(gp, ttl)
+    except Exception as e:
+        goat.last_error = str(e)
+        log.exception("GOAT lookup failed for %s — continuing StockX-only",
+                      sx_product.product_id)
+        return None, {}, False
+    if not quotes:
+        return gp, {}, live
+    reference = max([sx_product.retail_price or 0.0]
+                    + [m.lowest_ask or 0.0 for m in fresh.values()]
+                    + [m.highest_bid or 0.0 for m in fresh.values()])
+    quotes = drop_implausible(quotes, reference,
+                              cfg.goat.max_offer_vs_reference,
+                              gp.slug or gp.product_id)
+    by_variant = {}
+    for v in variants:
+        q = quote_for_variant(v, quotes, gp.gender)
+        if q is not None and q.highest_offer:
+            by_variant[v.variant_id] = q
+    return gp, by_variant, live
+
+
+def _goat_refresh_estimate(quote, paid: float, cfg: AppConfig):
+    """Expired validated bids can trigger a refresh, never qualify a purchase."""
+    from .profit import goat_estimate
+    if quote.validated_sell_now_source:
+        return goat_estimate(quote, paid, cfg.alias, cfg.vat)
+    return None
+
+
+def _goat_best(retail_price: float, quotes: dict[str, GoatSizeQuote],
+               cfg: AppConfig, for_refresh: bool = False) -> float:
+    """Best profit selling into any size's GOAT offer, via Alias fees."""
+    best = float("-inf")
+    for q in quotes.values():
+        if q.highest_offer:
+            result = (_goat_refresh_estimate(q, retail_price, cfg) if for_refresh
+                      else goat_breakdown(q, retail_price, cfg.alias, cfg.vat))
+            if result is not None:
+                best = max(best, result.profit)
+    return best
 
 
 def _best_upside(retail_price: float, markets, cfg: AppConfig) -> float:
@@ -499,31 +841,46 @@ def _match_retail_size(size, variants):
 def _build_opportunity(product: Product, size_label: Optional[str],
                        us_size: Optional[str],
                        sx_product, variant, market: MarketData,
-                       confidence: float, cfg: AppConfig) -> Optional[Opportunity]:
+                       confidence: float, cfg: AppConfig,
+                       goat_product: Optional[GoatProduct] = None,
+                       goat_quote: Optional[GoatSizeQuote] = None
+                       ) -> Optional[Opportunity]:
     # profit is judged on LANDED cost (price + any reshipping/forwarding)
+    if not valid_price(product, cfg, sx_product.retail_price) or market.currency != "EUR":
+        return None
     landed = product.landed_cost
     sell_now, list_ask = scenarios(landed, market, cfg.profit, cfg.vat)
-    if sell_now is None and list_ask is None:
+    goat = None
+    if cfg.goat.enabled and cfg.alias.enabled and goat_product is not None and goat_quote is not None \
+            and goat_quote.highest_offer:
+        result = goat_breakdown(goat_quote, landed, cfg.alias, cfg.vat)
+        if result is not None:
+            candidate = GoatQuote(product=goat_product, quote=goat_quote, sell_now=result)
+            goat = candidate if candidate.sell_now is not None else None
+    if sell_now is None and list_ask is None and goat is None:
         return None        # null market data: logged by provider, skip cleanly
 
-    gate = _gate_profit(sell_now, list_ask, cfg)
-    if gate < cfg.filters.min_profit_eur:
+    gate = _gate_profit(sell_now, list_ask, cfg, goat.sell_now if goat else None)
+    if gate <= 0 or gate < cfg.filters.min_profit_eur:
         return None
 
-    if not _liquidity_ok(market, cfg):
+    goat_qualifies = (goat is not None and goat.sell_now.profit > 0
+                      and goat.sell_now.profit >= cfg.filters.min_profit_eur)
+    if not goat_qualifies and not _liquidity_ok(market, cfg):
         return None
 
     opp = Opportunity(
         retail=product, size_label=size_label, us_size=us_size,
         stockx=sx_product, variant=variant, market=market,
-        sell_now=sell_now, list_ask=list_ask,
+        sell_now=sell_now, list_ask=list_ask, goat=goat,
         est_days_to_clear=est_days_to_clear(market),
         match_confidence=confidence,
     )
     # score on the SAME profit the gate judged — not best_profit, which under
     # require_live_bid is usually the untakeable list-ask figure (audit 0.2)
-    opp.score = opportunity_score(
-        gate, sell_now is not None and sell_now.profit > 0, market)
+    viable = any(b is not None and b.profit > 0
+                 for b in (sell_now, goat.sell_now if goat else None))
+    opp.score = opportunity_score(gate, viable, market, other_bid=goat is not None)
     return opp
 
 
@@ -572,17 +929,20 @@ def _attach_preferred_source(opp: Opportunity, cfg: AppConfig, db: Database) -> 
 
 async def _maybe_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppConfig,
                        db: Database, notifier: Notifier, stats: ScanStats) -> None:
-    _attach_preferred_source(opp, cfg, db)
-    gate_profit = _gate_profit(opp.sell_now, opp.list_ask, cfg)
-    should, reason = db.should_alert(opp.key, gate_profit, opp.retail.in_stock,
-                                     cfg.alerts.re_alert_profit_delta_eur)
-    if not should:
-        return
-    if stats.alerts_sent >= cfg.alerts.max_per_scan:
-        log.info("alert cap reached; suppressing %s (would be '%s')",
-                 opp.key, reason)
-        return
+    # Retailer and watch tasks can discover the same opportunity together.
+    # Hold the per-key lock across delivery so both cannot pass dedup first.
+    async with db.alert_lock(opp.key):
+        await _deliver_alert(opp, scraper, cfg, db, notifier, stats)
 
+
+async def _deliver_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppConfig,
+                         db: Database, notifier: Notifier, stats: ScanStats) -> None:
+    _attach_preferred_source(opp, cfg, db)
+    if opp.stockx is None:
+        # GOAT-only candidates are confirmed by their dedicated evaluator above.
+        # Delivery still checks expiry, profitability and dedup below.
+        if not opp.retail.price_verified or opp.goat_sell_now is None:
+            return
     # confirm against the product page before telling the human to run for it
     if not opp.retail.price_verified:
         confirmed = await scraper.enrich(opp.retail)
@@ -590,6 +950,12 @@ async def _maybe_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppConfi
             log.info("could not confirm %s on product page — not alerting",
                      opp.retail.url)
             return
+        if not same_identity(opp.retail, confirmed) or not confirmed.price_verified:
+            return
+        confirmed.discount_pct = opp.retail.discount_pct
+        confirmed.sale_discount_pct = opp.retail.sale_discount_pct
+        confirmed.extra_cost_eur = opp.retail.extra_cost_eur
+        confirmed.buy_note = opp.retail.buy_note
         size_row = next((s for s in confirmed.sizes
                          if s.label == opp.size_label), None)
         # A sizeless product has no size rows to consult, so their absence says
@@ -602,32 +968,57 @@ async def _maybe_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppConfi
         if not confirmed.in_stock or size_gone:
             log.info("size %s of %s gone on product page — not alerting",
                      opp.size_label, opp.retail.url)
-            db.mark_out_of_stock(opp.key)
+            if not stats.dry_run:
+                db.mark_out_of_stock(opp.key)
             return
-        if confirmed.price > opp.retail.price + 0.01:
-            rebuilt = _build_opportunity(
+        if size_row is not None:
+            confirmed = confirmed.for_size(size_row)
+        rebuilt = _build_opportunity(
                 confirmed, opp.size_label, opp.us_size, opp.stockx, opp.variant,
-                opp.market, opp.match_confidence, cfg)
-            if rebuilt is None:
-                log.info("%s no longer profitable at confirmed price €%.2f",
+                opp.market, opp.match_confidence, cfg,
+                opp.goat.product if opp.goat else None,
+                opp.goat.quote if opp.goat else None)
+        if rebuilt is None:
+            log.info("%s no longer profitable at confirmed price €%.2f",
                          opp.key, confirmed.price)
-                return
-            opp = rebuilt
-        else:
-            opp.retail = confirmed
+            return
+        rebuilt.size_match_method = opp.size_match_method
+        rebuilt.size_system = opp.size_system
+        rebuilt.key_override = opp.key_override
+        rebuilt.prefer_note = opp.prefer_note
+        opp = rebuilt
         db.upsert_retail_product(confirmed)
+
+    if not opp.retail.in_stock or not valid_price(opp.retail, cfg,
+                                                opp.stockx.retail_price if opp.stockx else None):
+        return
+    gate_profit = _opp_gate(opp, cfg)
+    if gate_profit <= 0 or gate_profit < cfg.filters.min_profit_eur:
+        return  # a GOAT bid may have expired while confirming stock/waiting for the lock
+    should, reason = db.should_alert(opp.key, gate_profit, opp.retail.in_stock,
+                                     cfg.alerts.re_alert_profit_delta_eur)
+    if not should or opp.key in stats.preview_keys:
+        return
+    if stats.alerts_sent + stats.alerts_previewed >= cfg.alerts.max_per_scan:
+        return
 
     # Only a DELIVERED alert may be recorded: record_alert makes should_alert
     # say "duplicate" from then on, so recording a failed send would suppress
     # this opportunity forever. A failed send leaves no record and the alert
     # simply fires again next cycle.
     if not await notifier.send(format_opportunity(opp, reason, cfg)):
+        stats.status = "partial"
+        stats.error = "Alert delivery failed; will retry next scan"
         log.warning("alert delivery failed for %s — not recording; "
                     "will retry next scan", opp.key)
         return
-    db.record_alert(opp.key, _gate_profit(opp.sell_now, opp.list_ask, cfg),
-                    opp.retail.in_stock, opp.model_dump_json())
-    stats.alerts_sent += 1
+    if stats.dry_run:
+        stats.preview_keys.add(opp.key)
+        stats.alerts_previewed += 1
+    else:
+        db.record_alert(opp.key, _opp_gate(opp, cfg),
+                        opp.retail.in_stock, opp.model_dump_json())
+        stats.alerts_sent += 1
 
 
 def _product_from_row(row: dict) -> Product:
@@ -639,6 +1030,16 @@ def _product_from_row(row: dict) -> Product:
     """
     from .models import RetailSize
     sizes = [RetailSize(**s) for s in json.loads(row.get("sizes_json") or "[]")]
+    if row.get("product_json"):
+        product = Product.model_validate_json(row["product_json"])
+        product.price = float(row["price"])
+        product.currency = row.get("currency") or "EUR"
+        product.in_stock = bool(row.get("in_stock", 1))
+        product.sizes = sizes
+        product.on_sale = bool(row.get("on_sale", 0))
+        product.list_price = row.get("list_price")
+        product.price_verified = False
+        return product
     return Product(
         retailer=row["retailer"], url=row["url"], name=row["name"] or "",
         brand=row.get("brand"), style_code=row.get("style_code"),
@@ -652,7 +1053,9 @@ def _product_from_row(row: dict) -> Product:
 async def run_watch_refresh(cfg: AppConfig, db: Database,
                             resolver: CatalogResolver,
                             provider: MarketDataProvider, notifier: Notifier,
-                            once: bool = False) -> ScanStats:
+                            once: bool = False,
+                            goat: Optional["GoatMarket"] = None,
+                            dry_run: bool = False) -> ScanStats:
     """Re-price hot/warm SKUs on their own TTL, independent of retailer scans.
 
     Why this exists: a SKU's bid was only refreshed when its retailer happened
@@ -670,9 +1073,9 @@ async def run_watch_refresh(cfg: AppConfig, db: Database,
     interval = cfg.stockx.watch_refresh_interval_minutes * 60
     ceiling = int(cfg.stockx.daily_request_budget
                   * cfg.stockx.watch_budget_ceiling_pct)
-    stats = ScanStats()
+    stats = ScanStats(dry_run)
     while True:
-        stats = ScanStats()
+        stats = ScanStats(dry_run)
         started_at = datetime.now(timezone.utc).isoformat()
         due: list[dict] = []
         used = db.api_requests_last_24h()
@@ -689,6 +1092,8 @@ async def run_watch_refresh(cfg: AppConfig, db: Database,
             scrapers: dict[str, RetailerScraper] = {}
             try:
                 for w in due:
+                    if db.api_requests_last_24h() >= ceiling:
+                        raise BudgetExhausted("watch-refresh budget ceiling reached; preserving retailer quota")
                     rows = [r for r in db.retail_rows_for_product(w["product_id"])
                             if cfg.retailers.get(r["retailer"]) is not None
                             and cfg.retailers[r["retailer"]].enabled]
@@ -698,6 +1103,8 @@ async def run_watch_refresh(cfg: AppConfig, db: Database,
                         db.put_watch(w["product_id"], w["best_profit"])
                         continue
                     for row in rows:
+                        if db.api_requests_last_24h() >= ceiling:
+                            raise BudgetExhausted("watch-refresh budget ceiling reached; preserving retailer quota")
                         product = _product_from_row(row)
                         rcfg = cfg.retailers[product.retailer]
                         product.extra_cost_eur = rcfg.extra_cost_eur
@@ -714,7 +1121,8 @@ async def run_watch_refresh(cfg: AppConfig, db: Database,
                         try:
                             opps, _used_call = await _evaluate_product(
                                 product, cfg, db, resolver, provider, scraper,
-                                allow_market_call=True, force_fresh=True)
+                                allow_market_call=True, force_fresh=True,
+                                goat=goat, dry_run=dry_run)
                         except StockXAPIError as e:
                             log.warning("watch-refresh skipping %s — StockX "
                                         "said %s", product.url, e.message)
@@ -743,16 +1151,25 @@ async def run_watch_refresh(cfg: AppConfig, db: Database,
 
 async def run_loop(cfg: AppConfig, db: Database, resolver: CatalogResolver,
                    provider: MarketDataProvider, notifier: Notifier,
-                   retailer_filter: Optional[str] = None) -> None:
+                   retailer_filter: Optional[str] = None,
+                   goat: Optional["GoatMarket"] = None,
+                   dry_run: bool = False) -> None:
     """Simple asyncio loop: each enabled retailer scans on its own interval,
     plus one watch-refresh task re-pricing hot/warm SKUs on their tier TTL."""
+    if cfg.inventory.enabled:
+        from .inventory import run_inventory_loop
+        await run_inventory_loop(cfg, db, notifier, retailer_filter, dry_run)
+        return
 
     async def loop_one(name: str) -> None:
         interval = cfg.retailers[name].scan_interval_minutes * 60
         while True:
             try:
-                await run_scan(name, cfg, db, resolver, provider, notifier)
-                db.kv_set(f"consecutive_failures:{name}", "0")
+                result = await run_scan(name, cfg, db, resolver, provider, notifier,
+                                        goat=goat, dry_run=dry_run)
+                fails = int(db.kv_get(f"consecutive_failures:{name}") or 0)
+                db.kv_set(f"consecutive_failures:{name}",
+                          "0" if result.status == "success" else str(fails + 1))
             except Exception:
                 fails = int(db.kv_get(f"consecutive_failures:{name}") or 0) + 1
                 db.kv_set(f"consecutive_failures:{name}", str(fails))
@@ -766,5 +1183,6 @@ async def run_loop(cfg: AppConfig, db: Database, resolver: CatalogResolver,
         raise SystemExit("no enabled retailers matched")
     tasks = [loop_one(n) for n in names]
     if retailer_filter is None:     # single-retailer debugging stays single
-        tasks.append(run_watch_refresh(cfg, db, resolver, provider, notifier))
+        tasks.append(run_watch_refresh(cfg, db, resolver, provider, notifier,
+                                       goat=goat, dry_run=dry_run))
     await asyncio.gather(*tasks)

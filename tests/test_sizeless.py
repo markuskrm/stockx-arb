@@ -148,9 +148,9 @@ class TestSizelessOpportunity:
 
     def test_alert_states_no_size_and_warns_about_sealed(self):
         text = format_opportunity(_sizeless_opportunity(), "new")
-        assert "one variant, no size" in text
+        assert "suuruseta" in text
         assert "SEALED" in text
-        assert "collectibles" in text
+        assert "75192" in text
         # must never invent a size for something that has none
         assert "size EU" not in text
         assert "None" not in text
@@ -188,7 +188,7 @@ class TestFixturePipeline:
             opps, _ = await _evaluate_product(
                 product, cfg, db, resolver, provider, scraper=None,
                 allow_market_call=True)
-            found[product.style_code] = opps
+            found[product.style_code or product.ean] = opps
 
         lego = found["75192"]
         assert len(lego) == 1, "sizeless Lego must yield one product-level signal"
@@ -196,4 +196,4 @@ class TestFixturePipeline:
         assert lego[0].sell_now.profit > cfg.filters.min_profit_eur
 
         # clears the profit floor by a mile, but the region marker is unconfirmed
-        assert found["PS5PRO30TH"] == []
+        assert found[fixtures.FIX_PS5_EAN] == []

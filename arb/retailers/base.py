@@ -5,7 +5,7 @@ Anti-block hygiene (deliberate, keep it):
   401/403 counts as disallow-everything for that host.
 - per-domain delay = max(config delay, robots Crawl-delay) with jitter.
 - honest User-Agent with contact address; no fingerprinting tricks.
-- 403 is a final no for the run; 429 backs off once then gives up politely.
+- refusals create a shared, persisted cooldown; no immediate retry on 429.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import re
 import time
 import urllib.robotparser
 from abc import ABC, abstractmethod
+from weakref import WeakKeyDictionary
 from typing import Optional, TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -24,6 +25,7 @@ import httpx
 
 from ..config import RetailerConfig
 from ..models import Product
+from ..stockx.client import _retry_after_seconds
 
 if TYPE_CHECKING:
     from ..db import Database
@@ -47,6 +49,12 @@ USER_AGENT = ("sneaker-arb-scanner/0.1 (personal hobby price comparison; "
 # is a slightly longer cycle, and the benefit is not looking like a bot.
 MAX_CONCURRENT_REQUESTS = 2
 _REQUEST_SLOT = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+_HOST_LOCKS = WeakKeyDictionary()
+_HOST_STATE: dict[str, dict[str, float]] = {}
+
+
+class ScrapeError(RuntimeError):
+    """The catalog could not be read; this is not a successful empty scan."""
 
 
 class PoliteFetcher:
@@ -54,16 +62,34 @@ class PoliteFetcher:
     # failed responses the host is dropped for the rest of the run
     MAX_CONSECUTIVE_FAILURES = 5
 
-    def __init__(self, base_delay_s: float):
+    def __init__(self, base_delay_s: float, db: "Optional[Database]" = None):
         self.base_delay_s = base_delay_s
+        self.db = db
         self._http = httpx.AsyncClient(
             timeout=30, follow_redirects=True, headers={"User-Agent": USER_AGENT})
         self._robots: dict[str, Optional[urllib.robotparser.RobotFileParser]] = {}
-        self._last_request_at: dict[str, float] = {}
         self._consecutive_failures: dict[str, int] = {}
         self._given_up: set[str] = set()
+        self.failures: list[str] = []
+
+    def _cooldown(self, host: str, seconds: float = 0) -> float:
+        until = time.time() + seconds if seconds else 0
+        if self.db is not None:
+            return self.db.retailer_host_cooldown(host, until)
+        state = _HOST_STATE.setdefault(host, {})
+        state["until"] = max(state.get("until", 0), until)
+        return state["until"]
+
+    def _refused(self, host: str, resp: httpx.Response) -> None:
+        # Repeated scans must not reset the server's requested quiet period.
+        floor = _retry_after_seconds(resp.headers.get("Retry-After")) or 0
+        seconds = max(3600 if resp.status_code in (401, 403) else 1800, floor)
+        self._cooldown(host, seconds)
+        self._note_failure(host, f"HTTP {resp.status_code}; cooldown {seconds:.0f}s")
+        self._given_up.add(host)
 
     def _note_failure(self, host: str, why: str) -> None:
+        self.failures.append(f"{host}: {why}")
         n = self._consecutive_failures.get(host, 0) + 1
         self._consecutive_failures[host] = n
         if n >= self.MAX_CONSECUTIVE_FAILURES and host not in self._given_up:
@@ -85,17 +111,27 @@ class PoliteFetcher:
         rp = urllib.robotparser.RobotFileParser()
         try:
             async with _REQUEST_SLOT:
+                if await self._wait_turn(host, None) is False:
+                    return None
                 resp = await self._http.get(f"https://{host}/robots.txt")
+            if resp.status_code in (401, 403, 429):
+                self._refused(host, resp)
             if resp.status_code in (401, 403):
+                self._note_failure(host, f"robots HTTP {resp.status_code}")
                 log.warning("%s robots.txt answered %s — treating as disallow-all",
                             host, resp.status_code)
                 self._robots[host] = None
                 return None
-            if resp.status_code >= 400:      # 404 etc.: nothing is disallowed
+            if resp.status_code == 404:
                 rp.parse([])
+            elif resp.status_code >= 400:
+                self._note_failure(host, f"robots HTTP {resp.status_code}")
+                self._robots[host] = None
+                return None
             else:
                 rp.parse(resp.text.splitlines())
         except httpx.HTTPError as e:
+            self._note_failure(host, "robots unreachable")
             log.warning("%s robots.txt unreachable (%s) — treating as disallow-all",
                         host, e)
             self._robots[host] = None
@@ -103,24 +139,44 @@ class PoliteFetcher:
         self._robots[host] = rp
         return rp
 
-    async def _wait_turn(self, host: str, rp) -> None:
+    async def _wait_turn(self, host: str, rp) -> bool:
         delay = self.base_delay_s
         if rp is not None:
             crawl_delay = rp.crawl_delay(USER_AGENT) or rp.crawl_delay("*")
             if crawl_delay:
                 delay = max(delay, float(crawl_delay))
         delay *= 1 + random.random() * 0.3      # jitter, always slower not faster
-        loop = asyncio.get_running_loop()
-        wait = delay - (loop.time() - self._last_request_at.get(host, 0.0))
-        if wait > 0:
+        while True:
+            now = time.time()
+            if self._cooldown(host) > now:
+                self._note_failure(host, "shared host cooldown")
+                return False
+            if self.db is not None:
+                wait = self.db.retailer_host_turn(host, delay, now)
+            else:
+                state = _HOST_STATE.setdefault(host, {})
+                delay = max(delay, state.get("delay", 0))
+                wait = state.get("last", 0) + delay - now
+                if wait <= 0:
+                    state["last"] = now
+                    state["delay"] = delay
+            if wait <= 0:
+                return True
             await asyncio.sleep(wait)
-        self._last_request_at[host] = loop.time()
 
     async def get(self, url: str) -> Optional[str]:
+        host = urlparse(url).netloc.lower()
+        locks = _HOST_LOCKS.setdefault(asyncio.get_running_loop(), {})
+        async with locks.setdefault(host, asyncio.Lock()):
+            return await self._get(url, host)
+
+    async def _get(self, url: str, host: str) -> Optional[str]:
         """Fetch a page politely. None on any refusal — caller skips, never retries
         harder."""
-        host = urlparse(url).netloc
         if host in self._given_up:
+            return None
+        if self._cooldown(host) > time.time():
+            self._note_failure(host, "shared host cooldown")
             return None
         rp = await self._robots_for(host)
         if rp is None:
@@ -129,15 +185,17 @@ class PoliteFetcher:
         if not rp.can_fetch(USER_AGENT, url):
             log.info("robots.txt disallows %s — skipping", path)
             return None
-        await self._wait_turn(host, rp)
         try:
             async with _REQUEST_SLOT:
+                if await self._wait_turn(host, rp) is False:
+                    return None
                 resp = await self._http.get(url)
         except httpx.HTTPError as e:
             log.warning("request failed for %s: %s", url, e)
             self._note_failure(host, str(e)[:60])
             return None
         if resp.status_code == 403:
+            self._refused(host, resp)
             body = resp.text[:2000].lower()
             challenge = "just a moment" in body or "cf-chl" in body
             log.warning("%s returned 403 (cloudflare_challenge=%s, cf_ray=%s) "
@@ -146,13 +204,9 @@ class PoliteFetcher:
             self._given_up.add(host)
             return None
         if resp.status_code == 429:
-            log.warning("%s rate-limited us (429) — backing off 60s once", host)
-            await asyncio.sleep(60)
-            async with _REQUEST_SLOT:
-                resp = await self._http.get(url)
-            if resp.status_code != 200:
-                self._note_failure(host, "429")
-                return None
+            self._refused(host, resp)
+            log.warning("%s rate-limited us (429) — shared cooldown, no retry", host)
+            return None
         if resp.status_code != 200:
             log.info("%s returned HTTP %s", url, resp.status_code)
             self._note_failure(host, f"HTTP {resp.status_code}")
@@ -166,10 +220,17 @@ class RetailerScraper(ABC):
 
     name: str = "unnamed"
 
+    async def iter_catalog(self):
+        for product in await self.scan():
+            yield product
+
+    async def enrich_many(self, products):
+        return [(p, await self.enrich(p)) for p in products]
+
     def __init__(self, cfg: RetailerConfig, db: "Optional[Database]" = None):
         self.cfg = cfg
         self.db = db          # for sitemap caches / rotation state; may be None
-        self.fetcher = PoliteFetcher(cfg.request_delay_seconds)
+        self.fetcher = PoliteFetcher(cfg.request_delay_seconds, db)
 
     # -- sitemap helpers (for retailers whose catalog comes from sitemaps) ----
     async def cached_sitemap_slugs(self, sitemap_urls: list[str],
@@ -198,7 +259,8 @@ class RetailerScraper(ABC):
                 {"fetched_at": time.time(), "slugs": slugs}))
         return slugs
 
-    def rotation_slice(self, slugs: list[str], per_scan: int) -> list[str]:
+    def rotation_slice(self, slugs: list[str], per_scan: int,
+                       state_suffix: str = "") -> list[str]:
         """Rotating window over the backlog so the whole catalog gets revisited
         across scans without hammering it in one go."""
         if not slugs or per_scan <= 0:
@@ -208,7 +270,7 @@ class RetailerScraper(ABC):
         # every small catalog.
         per_scan = min(per_scan, len(slugs))
         offset = 0
-        key = f"rotation:{self.name}"
+        key = f"rotation:{self.name}{state_suffix}"
         if self.db is not None and (raw := self.db.kv_get(key)):
             offset = int(raw) % len(slugs)
         window = (slugs[offset:offset + per_scan]

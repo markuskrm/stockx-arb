@@ -16,6 +16,7 @@ FIX_PRODUCT_ID_2 = "fixture-prod-campus"
 # 2026-07-29). Before the sizeless path existed these produced NOTHING.
 FIX_PRODUCT_ID_3 = "fixture-prod-lego-75192"
 FIX_PRODUCT_ID_4 = "fixture-prod-ps5-us-plug"
+FIX_PS5_EAN = "9999999900001"
 
 
 def retail_products() -> list[Product]:
@@ -45,16 +46,16 @@ def retail_products() -> list[Product]:
             retailer="apollo", name="LEGO Star Wars Millennium Falcon 75192",
             brand="LEGO", style_code="75192", category="collectibles",
             url="https://www.apollo.ee/lego-star-wars-millennium-falcon-75192",
-            price=599.0, currency="EUR", sizes=[],
+            price=399.0, currency="EUR", sizes=[],
             in_stock=True, price_verified=True,
         ),
         # sizeless + hugely profitable on paper, but StockX pins "(US Plug)"
         # and the retail listing does not confirm the region: must NOT alert
         Product(
             retailer="klick", name="Sony PlayStation 5 Pro 30th Anniversary",
-            brand="Sony", style_code="PS5PRO30TH", category="electronics",
+            brand="Sony", ean=FIX_PS5_EAN, category="electronics",
             url="https://www.klick.ee/sony-playstation-5-pro-30th",
-            price=700.0, currency="EUR", sizes=[],
+            price=499.0, currency="EUR", sizes=[],
             in_stock=True, price_verified=True,
         ),
     ]
@@ -89,7 +90,9 @@ def seed_catalog(db: Database) -> None:
     db.put_resolution("HQ2010-005", aj1, 1.0)
     db.put_resolution("KJ1033", campus, 1.0)
     db.put_resolution("75192", lego, 1.0)
-    db.put_resolution("PS5PRO30TH", ps5, 1.0)
+    db.put_resolution(f"gtinprod:{FIX_PRODUCT_ID_4}", ps5, 1.0)
+    db.put_gtin(FIX_PS5_EAN, StockXVariant(
+        product_id=FIX_PRODUCT_ID_4, variant_id="fix-ps5-one", size=None))
     db.put_variants(FIX_PRODUCT_ID, [
         StockXVariant(product_id=FIX_PRODUCT_ID, variant_id="fix-aj1-8.5",
                       size="8.5", conversions={"eu": "42", "us m": "8.5"}),
@@ -132,7 +135,7 @@ def market_data() -> dict[str, dict[str, MarketData]]:
                                          highest_bid=95.0),
         },
         FIX_PRODUCT_ID_3: {
-            # profitable: bid 780 -> payout ~679 vs retail 599
+            # profitable and within the default EUR 500 retail-price ceiling
             "fix-lego-one": MarketData(variant_id="fix-lego-one",
                                        currency="EUR", lowest_ask=900.0,
                                        highest_bid=780.0),

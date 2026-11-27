@@ -21,6 +21,7 @@ from __future__ import annotations
 import html as html_mod
 import json
 import logging
+import math
 import re
 from typing import Optional
 
@@ -112,11 +113,13 @@ class OverkillScraper(RetailerScraper):
         offers = node.get("offers") or []
         if isinstance(offers, dict):
             offers = [offers]
-        sizes, prices = [], []
+        sizes = []
         for offer in offers:
             try:
-                prices.append(float(offer.get("price")))
+                price = float(offer.get("price"))
             except (TypeError, ValueError):
+                continue
+            if not math.isfinite(price) or price <= 0:
                 continue
             label = _eu_size_from_sku(str(offer.get("sku") or ""), parent_sku)
             if label is None:
@@ -126,9 +129,12 @@ class OverkillScraper(RetailerScraper):
                 system="EU",     # German store: EU sizing on the sku suffix
                 ean=str(offer.get("gtin13") or offer.get("gtin12") or "") or None,
                 in_stock="instock" in str(offer.get("availability", "")).lower(),
+                price=price, currency=str(offer.get("priceCurrency") or "EUR"),
             ))
-        if not prices:
+        if not sizes:
             return None
+        buyable = [s for s in sizes if s.in_stock] or sizes
+        cheapest = min(buyable, key=lambda s: s.price)
 
         brand = node.get("brand")
         if isinstance(brand, dict):
@@ -140,8 +146,8 @@ class OverkillScraper(RetailerScraper):
             brand=brand,
             style_code=style,
             url=f"{BASE}/products/{handle}",
-            price=min(prices),
-            currency=str((offers[0] or {}).get("priceCurrency") or "EUR"),
+            price=cheapest.price,
+            currency=cheapest.currency,
             sizes=sizes,
             in_stock=any(s.in_stock for s in sizes),
             price_verified=True,

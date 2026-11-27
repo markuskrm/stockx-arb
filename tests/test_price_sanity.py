@@ -40,9 +40,9 @@ class TestOwnPriceBlock:
     def test_whole_page_min_was_the_bug(self):
         assert min(float(p) for p in _PRICE_RE.findall(PAGE)) == 10.99
 
-    def test_unknown_layout_degrades_to_whole_page(self):
+    def test_unknown_layout_does_not_confirm_other_products_prices(self):
         html = '<div><span data-price-amount="99">99</span></div>'
-        assert _own_price_block(html) == html
+        assert _own_price_block(html) == ""
 
 
 class _Resolver:

@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import httpx
 
-from ..config import PROJECT_ROOT, StockXConfig
+from ..config import PROJECT_ROOT, StockXConfig, data_dir
 from ..db import Database
 from .auth import TokenManager
 
@@ -148,7 +148,10 @@ class StockXClient:
         self._lock = asyncio.Lock()
         # machine-global pacing lease, shared with every other arb process
         self._throttle_lease = CrossProcessThrottle(
-            str(PROJECT_ROOT / ".stockx_ratelimit"), cfg.min_request_interval_s)
+            str(data_dir() / ".stockx_ratelimit"), cfg.min_request_interval_s)
+        if isinstance(tokens, TokenManager):
+            tokens.daily_request_budget = cfg.daily_request_budget
+            tokens.refresh_throttle = self._throttle
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -169,7 +172,9 @@ class StockXClient:
         async with self._lock:      # serialize: the rate limit is per client
             for attempt in range(MAX_RETRIES + 1):
                 await self._throttle()
-                self.db.record_api_request()
+                if not self.db.reserve_api_request(self.cfg.daily_request_budget):
+                    raise BudgetExhausted(
+                        f"daily StockX request budget ({self.cfg.daily_request_budget}) reached")
                 resp = await self._http.get(path, params=params, headers={
                     "Authorization": f"Bearer {token}",
                     "x-api-key": self.tokens.secrets.stockx_api_key,

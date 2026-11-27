@@ -44,6 +44,8 @@ class TokenManager:
     def __init__(self, secrets: Secrets, db: Database):
         self.secrets = secrets
         self.db = db
+        self.daily_request_budget = 20000
+        self.refresh_throttle = None
         # 8 retailer loops share this manager; on expiry they would all fail
         # the cache check in the same tick and POST /oauth/token concurrently
         # (audit 1.4). Serialize refreshes and double-check the cache inside.
@@ -82,7 +84,11 @@ class TokenManager:
                 "StockX credentials missing — fill in STOCKX_* in .env "
                 "(see .env.example)")
         # token POSTs consume real requests too — count them (audit 1.4)
-        self.db.record_api_request()
+        if self.refresh_throttle is not None:
+            await self.refresh_throttle()
+        if not self.db.reserve_api_request(self.daily_request_budget):
+            from .client import BudgetExhausted
+            raise BudgetExhausted("daily StockX request budget reached before token refresh")
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(TOKEN_URL, data={
                 "grant_type": "refresh_token",
@@ -93,10 +99,10 @@ class TokenManager:
             })
         if resp.status_code != 200:
             raise AuthError(
-                f"token refresh failed: HTTP {resp.status_code} — {resp.text[:300]}")
+                f"token refresh failed: HTTP {resp.status_code}")
         token = resp.json().get("access_token")
         if not token:
-            raise AuthError(f"token refresh returned no access_token: {resp.text[:300]}")
+            raise AuthError("token refresh returned no access_token")
         self.db.kv_set(_KV_KEY, json.dumps({
             "token": token, "exp": _jwt_exp(token), "refreshed_at": time.time()}))
         log.info("refreshed StockX access token")

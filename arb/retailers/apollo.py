@@ -11,11 +11,9 @@ First non-sneaker retailer. What makes it workable:
   price, availability, `sku` and `gtin` — no HTML scraping guesswork.
 
 Matching: StockX carries collectibles with an EMPTY styleId and the identifying
-code in the title ('... Set 75192'), so the Lego SET NUMBER is the match key
-and `code_in_title` does the comparison. Requiring a 4-5 digit set number in
-the product name is also what separates Lego SETS from the many Lego
-picture-books Apollo sells, which share the 'lego-' slug but have no set number
-and no StockX market.
+code in the title ('... Set 75192'), so a real Lego SET NUMBER is a match key.
+Current Apollo pages sometimes omit it: those require the retailer's GTIN
+and an explicit LEGO brand. Book categories are excluded before matching.
 
 Sizeless: a sealed box has no size. `sizes` stays empty and the scanner's
 sizeless path emits one product-level opportunity.
@@ -25,16 +23,17 @@ from __future__ import annotations
 import json
 import logging
 import re
+import xml.etree.ElementTree as ET
 from typing import Optional
 
 from ..models import Product
-from .base import RetailerScraper
-from .ldjson import gtin_of, ld_products as _ld_products, offer as _offer
+from .base import RetailerScraper, ScrapeError
+from .ldjson import brand_of, gtin_of, ld_products as _ld_products, offer as _offer
 
 log = logging.getLogger(__name__)
 
 BASE = "https://www.apollo.ee"
-SITEMAP_INDEX = "https://api.apollo.ee/sitemap_en.xml"
+SITEMAP_INDEX = "https://api.apollo.ee/sitemap/sitemap_en.xml"
 
 # Paths robots.txt disallows. Enforced here because urllib's robotparser returns
 # the FIRST matching rule and Apollo puts `Allow: /` above its Disallow list.
@@ -43,7 +42,7 @@ _ROBOTS_DENY = ("/catalogsearch", "/cart", "/checkout", "/customer/",
 
 # Lego set numbers are 4-6 digits. Bounded by non-digits so a piece count inside
 # a longer number cannot be mistaken for one.
-_SET_NUMBER = re.compile(r"(?<!\d)(\d{4,6})(?!\d)")
+_SET_NUMBER = re.compile(r"(?<![A-Za-z0-9])(\d{4,6})(?![A-Za-z0-9])")
 
 # Years are NOT set numbers, and treating one as a code is actively dangerous:
 # 'lego-advendikalender-disney-animation-2025' yielded code '2025', which then
@@ -86,29 +85,34 @@ class ApolloScraper(RetailerScraper):
         return not any(seg in url for seg in _ROBOTS_DENY)
 
     async def scan(self) -> list[Product]:
-        # sitemap_en.xml is an INDEX of ~20 child sitemaps on another host, so
+        # The advertised sitemap is an INDEX of ~20 child sitemaps, so
         # it has to be expanded one level before the product URLs appear. The
         # index itself is ~2KB; the children total tens of MB, which is why the
         # expanded result is what gets cached.
         index = await self.fetcher.get(SITEMAP_INDEX)
-        children = re.findall(r"<loc>(https://\S+?\.xml)</loc>", index or "")
-        if not children:
-            log.warning("%s: sitemap index gave no child sitemaps", self.name)
-            return []
-        slugs = await self.cached_sitemap_slugs(
-            children,
-            loc_pattern=r"(https://www\.apollo\.ee/en/[^\"<]+\.html)",
-            max_sitemaps=self.cfg.max_pages)
+        try:
+            root = ET.fromstring(index or "")
+        except ET.ParseError as e:
+            raise ScrapeError("Apollo sitemap did not return valid XML") from e
+        kind = root.tag.rsplit("}", 1)[-1]
+        locs = [node.text.strip() for node in root.iter()
+                if node.tag.rsplit("}", 1)[-1] == "loc" and node.text]
+        if kind == "sitemapindex" and locs:
+            slugs = await self.cached_sitemap_slugs(
+                list(reversed(locs)),
+                loc_pattern=r"(https://www\.apollo\.ee/en/[^\"<]+\.html)",
+                max_sitemaps=self.cfg.max_pages)
+        elif kind == "urlset":
+            slugs = locs
+        else:
+            raise ScrapeError("Apollo sitemap contains no catalog locations")
 
-        # Apollo is primarily a bookshop: of ~190k catalog URLs, 243 mention
-        # lego and only a handful are actual SETS — the rest are Lego
-        # picture-books and sticker albums with no resale market. The set number
-        # appears in the slug, so filtering on it here means we spend page
-        # fetches on sets instead of discovering the same books every scan.
+        # The current catalog omits set numbers from many genuine Lego slugs.
+        # Fetch matching Lego pages; category/brand and exact code/barcode gates
+        # distinguish toys from books without inventing a manufacturer number.
         wanted = [u for u in slugs
                   if self._allowed(u)
-                  and self.slug_wanted(slug := u.rsplit("/", 1)[-1])
-                  and set_number_from_name(slug)]
+                  and self.slug_wanted(u.rsplit("/", 1)[-1])]
         log.info("%s: %d candidate product URLs after slug filter",
                  self.name, len(wanted))
 
@@ -135,9 +139,11 @@ class ApolloScraper(RetailerScraper):
             return None
 
         set_number = set_number_from_name(name)
-        if set_number is None:
-            # no set number => not a boxed set (Lego books, accessories). Without
-            # a code there is nothing to match on, so don't manufacture one.
+        gtin = gtin_of(item)
+        brand = brand_of(item) or _brand(name)
+        if set_number is None and (not gtin or (brand or "").upper() != "LEGO"):
+            # Current pages often omit the set number. A retailer-supplied
+            # barcode remains an exact key; model numbers such as 1470H are not.
             return None
 
         offer = _offer(item)
@@ -150,11 +156,9 @@ class ApolloScraper(RetailerScraper):
         availability = str(offer.get("availability") or "")
         in_stock = "InStock" in availability or "PreOrder" in availability
 
-        gtin = gtin_of(item)
-
         return Product(
             retailer=self.name, name=name,
-            brand=_brand(name), style_code=set_number,
+            brand=brand, style_code=set_number,
             category="collectibles",
             url=item.get("url") or url,
             price=price,

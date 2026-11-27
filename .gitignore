@@ -8,4 +8,12 @@ __pycache__/
 config.local.yaml
 paste-callback-url.txt
 .stockx_ratelimit
+.packet_ratelimit
+.goat_public_ratelimit
+.playwright-mcp/
 *.log
+.audit-venv/
+
+.pytest-tmp*/
+.railway-write-check
+stockx-railway-migration.zip

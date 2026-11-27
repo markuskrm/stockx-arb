@@ -9,16 +9,25 @@ JSON endpoint that the page polls.
 from __future__ import annotations
 
 import json
+import base64
+import binascii
+import hmac
+import os
+import zipfile
 import logging
 import sqlite3
 import statistics
 import time
+from collections import deque
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from typing import Any, Optional
 
-from .config import AppConfig
+from .config import AppConfig, data_dir
+from .models import Opportunity
 
 log = logging.getLogger(__name__)
 
@@ -37,16 +46,70 @@ def _age(iso: Optional[str]) -> Optional[float]:
     try:
         return (datetime.now(timezone.utc)
                 - datetime.fromisoformat(iso)).total_seconds()
-    except ValueError:
+    except (ValueError, TypeError):
         return None
 
 
 def collect_stats(cfg: AppConfig) -> dict[str, Any]:
     """Everything the page shows. Never raises: a partial dashboard beats none."""
+    try:
+        with closing(_connect_ro(cfg.db_file)) as conn:
+            return _collect_stats(cfg, conn)
+    except (sqlite3.Error, ValueError, TypeError) as e:
+        return {"generated_at": datetime.now(timezone.utc).isoformat(),
+                "scanner": {"up": False, "degraded": True},
+                "error": f"Cannot read scanner database: {e}. Start the scanner and retry."}
+
+
+def collect_inventory(cfg, params):
+    """Paginated current stock list, scoped to the active pickup stores."""
+    from .inventory_store import inventory_summary
+    scope = [n for n, rc in cfg.retailers.items() if rc.enabled
+             and n in {'sportland', 'ballzy', 'teamsport', 'reede'}]
+    retailer = params.get('retailer', [''])[0]
+    if retailer and retailer not in scope:
+        raise ValueError('Choose an active pickup retailer')
+    limit = min(200, max(1, int(params.get('limit', ['50'])[0])))
+    offset = max(0, int(params.get('offset', ['0'])[0]))
+    search = params.get('q', [''])[0][:200]
+    with closing(_connect_ro(cfg.db_file)) as conn:
+        rows = conn.execute("""SELECT r.*,s.product_key,s.stock_checked_at,s.stock_error,
+            s.bid_checked_at,s.bid_error,s.goat_status,s.catalog_seen_at
+            FROM inventory_state s JOIN retail_products r ON r.retailer=s.retailer AND r.url=s.url
+            WHERE s.retailer IN (SELECT value FROM json_each(?)) AND (?='' OR s.retailer=?)
+            AND (?='' OR r.name LIKE ? OR r.style_code LIKE ?)
+            ORDER BY s.product_key,s.retailer,r.url LIMIT ? OFFSET ?""",
+            (json.dumps(scope), retailer, retailer, search, '%'+search+'%', '%'+search+'%', limit, offset))
+        items = []
+        for row in rows:
+            item = {key: row[key] for key in ('retailer','url','name','style_code','price','currency',
+                'in_stock','product_key','stock_checked_at','stock_error','bid_checked_at',
+                'bid_error','goat_status','catalog_seen_at')}
+            item['sizes'] = [dict(s) for s in conn.execute(
+                'SELECT system,label,in_stock,us_size,price,currency,observed_at,source FROM inventory_sizes '
+                'WHERE retailer=? AND url=? ORDER BY system,label', (row['retailer'],row['url']))]
+            items.append(item)
+        overlaps = [dict(r) for r in conn.execute("""SELECT product_key,count(DISTINCT retailer) shops
+            FROM inventory_state WHERE retailer IN (SELECT value FROM json_each(?))
+            GROUP BY product_key HAVING count(DISTINCT retailer)>1 ORDER BY shops DESC,product_key LIMIT 100""",
+            (json.dumps(scope),))]
+        from .goat.operations import usage_summary
+        return {'summary': [r for r in inventory_summary(conn) if r['retailer'] in scope],
+                'packet': usage_summary(conn), 'goat_enabled': cfg.goat.enabled,
+                'items': items, 'overlaps': overlaps,
+                'offset': offset, 'limit': limit, 'next_offset': offset+len(items) if len(items)==limit else None}
+
+
+def _collect_stats(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, Any]:
     out: dict[str, Any] = {"generated_at": datetime.now(timezone.utc).isoformat()}
+    try:
+        from .inventory_store import inventory_summary
+        out['inventory'] = inventory_summary(conn)
+    except sqlite3.OperationalError:
+        out['inventory'] = []
 
     # --- process liveness, inferred from log activity -----------------------
-    project = Path(__file__).resolve().parent.parent
+    project = data_dir()
     log_file = project / "scanner.log"
     err_file = project / "scanner.err.log"
     last_activity = None
@@ -54,17 +117,11 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
         last_activity = time.time() - log_file.stat().st_mtime
     out["scanner"] = {
         "seconds_since_activity": round(last_activity) if last_activity is not None else None,
-        "up": last_activity is not None and last_activity < STALE_AFTER_S,
+        "up": False,
         "log_tail": _tail(log_file, 12),
         "recent_errors": [l for l in _tail(err_file, 60)
                           if "Error" in l or "ERROR" in l or "Traceback" in l][-5:],
     }
-
-    try:
-        conn = _connect_ro(cfg.db_file)
-    except sqlite3.Error as e:
-        out["error"] = f"cannot open {cfg.db_file}: {e}"
-        return out
 
     q = lambda sql, *a: conn.execute(sql, a).fetchone()[0]  # noqa: E731
 
@@ -93,8 +150,14 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
     in_stock = q("SELECT COUNT(*) FROM retail_products WHERE in_stock=1")
     with_code = q("SELECT COUNT(DISTINCT style_code) FROM retail_products "
                   "WHERE style_code IS NOT NULL")
-    resolved = q("SELECT COUNT(*) FROM stockx_products WHERE found=1")
-    no_match = q("SELECT COUNT(*) FROM stockx_products WHERE found=0")
+    coverage_rows = conn.execute("""
+        SELECT codes.style_code, MAX(sp.found) AS found
+        FROM (SELECT DISTINCT style_code FROM retail_products WHERE style_code IS NOT NULL) codes
+        LEFT JOIN stockx_products sp ON sp.cache_key = codes.style_code COLLATE NOCASE
+        GROUP BY codes.style_code
+    """).fetchall()
+    resolved = sum(r["found"] == 1 for r in coverage_rows)
+    no_match = sum(r["found"] == 0 for r in coverage_rows)
     checked = resolved + no_match
     out["coverage"] = {
         "retail_products": total_products,
@@ -115,15 +178,13 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
               fresh_cutoff)
     with_bid = 0
     ratios: list[float] = []
-    for row in conn.execute("SELECT data_json FROM market_snapshots"):
-        try:
-            d = json.loads(row["data_json"])
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if d.get("highest_bid"):
+    for row in conn.execute("""SELECT json_extract(data_json, '$.highest_bid') AS bid,
+                               json_extract(data_json, '$.lowest_ask') AS ask
+                               FROM market_snapshots WHERE json_valid(data_json)"""):
+        if isinstance(row["bid"], (int, float)) and row["bid"] > 0:
             with_bid += 1
-            if d.get("lowest_ask"):
-                ratios.append(d["highest_bid"] / d["lowest_ask"])
+            if isinstance(row["ask"], (int, float)) and row["ask"] > 0:
+                ratios.append(row["bid"] / row["ask"])
     out["market"] = {
         "variant_snapshots": snapshots,
         "fresh": fresh,
@@ -155,6 +216,33 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
         "hard_limit": 25000,
     }
 
+    # --- GOAT via Packet ----------------------------------------------------
+    try:
+        goat_matched = q("SELECT COUNT(*) FROM goat_products WHERE found=1")
+        goat_looked = q("SELECT COUNT(*) FROM goat_products")
+        goat_credits = q("SELECT COALESCE(SUM(cost), 0) FROM goat_api_requests "
+                         "WHERE ts >= ?", cutoff)
+        goat_snaps = q("SELECT COUNT(*) FROM goat_snapshots")
+    except sqlite3.Error:          # DB from before GOAT existed
+        goat_matched = goat_looked = goat_credits = goat_snaps = 0
+    budget = cfg.goat.daily_credit_budget
+    fx = (kv("fx:USD:EUR") or "").split("|")[0]
+    out["goat"] = {
+        "enabled": cfg.goat.enabled,
+        "matched": goat_matched,
+        "looked_up": goat_looked,
+        "snapshots": goat_snaps,
+        "credits_24h": round(goat_credits, 1),
+        "budget": budget,
+        "percent": round(100 * goat_credits / budget, 1) if budget else None,
+        "usd_to_eur": round(float(fx), 4) if fx else None,
+    }
+    from .goat.operations import usage_summary
+    out['goat']['usage'] = usage_summary(conn)
+    pause = out['goat']['usage'].get('provider_pause_until')
+    out['goat']['provider_paused'] = bool(pause and _age(pause) is not None and _age(pause) < 0)
+    out['goat']['last_success_at'] = kv('packet:last_price_success_at')
+
     # --- per-retailer status ------------------------------------------------
     retailers = []
     for name, rc in cfg.retailers.items():
@@ -165,7 +253,7 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
         interval_s = rc.scan_interval_minutes * 60
         started, finished = kv(f"scan_started:{name}"), kv(f"scan_finished:{name}")
         # a scan is in flight when it started more recently than the last finish
-        scanning = bool(started and (not finished or started > finished))
+        scanning = bool(rc.enabled and started and (not finished or started > finished))
         retailers.append({
             "name": name,
             "enabled": rc.enabled,
@@ -180,8 +268,13 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
             "opportunities": row["opportunities"] if row else None,
             "alerts_sent": row["alerts_sent"] if row else None,
             "consecutive_failures": int(kv(f"consecutive_failures:{name}") or 0),
+            "last_status": kv(f"scan_status:{name}"),
+            "last_error": kv(f"scan_error:{name}"),
         })
     out["retailers"] = sorted(retailers, key=lambda r: (not r["enabled"], r["name"]))
+    unhealthy = [r for r in retailers if r["enabled"]
+                 and r["last_status"] in {"failed", "blocked", "partial", "empty"}]
+    out["scanner"]["degraded"] = bool(unhealthy)
 
     # --- opportunities + review queue --------------------------------------
     out["alerts"] = {
@@ -193,30 +286,45 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
     opportunities = []
     for row in conn.execute(
             "SELECT key, last_alerted, last_profit, was_in_stock, payload_json "
-            "FROM opportunities ORDER BY last_profit DESC LIMIT 15"):
+            "FROM opportunities ORDER BY last_profit DESC"):
         item = {"key": row["key"], "profit": row["last_profit"],
                 "in_stock": bool(row["was_in_stock"]),
                 "last_alerted": row["last_alerted"]}
         try:
             p = json.loads(row["payload_json"])
+            checked = Opportunity.model_validate(p)
+            goat_profit = checked.goat_sell_now.profit if checked.goat_sell_now else None
             item.update({
-                "title": p["stockx"].get("title") or p["retail"]["name"],
+                "title": checked.title,
                 "size": p["size_label"],
+                "size_system": p.get("size_system") or "EU",
                 "retailer": p["retail"]["retailer"],
                 "price": p["retail"]["price"],
                 "url": p["retail"]["url"],
-                "stockx_url": p["stockx"].get("url_key"),
+                "stockx_url": (p.get("stockx") or {}).get("url_key"),
                 "bid": (p.get("market") or {}).get("highest_bid"),
                 "ask": (p.get("market") or {}).get("lowest_ask"),
                 # both scenarios, so a list-ask spread is never mistaken for
                 # money you can take right now
                 "sell_now_profit": (p.get("sell_now") or {}).get("profit"),
                 "list_ask_profit": (p.get("list_ask") or {}).get("profit"),
+                "goat_offer": ((p.get("goat") or {}).get("quote") or {}).get(
+                    "highest_offer"),
+                # Only the new, fresh, validated Alias EU contract can qualify.
+                # Legacy and expired payloads retain their quote as evidence.
+                "goat_profit": goat_profit,
+                "goat_status": ("available" if goat_profit is not None else
+                                "unverified" if p.get("goat") else "not_checked"),
             })
-        except (json.JSONDecodeError, KeyError, TypeError):
-            pass
+            stockx_profits = [item['sell_now_profit'], goat_profit]
+            if not cfg.filters.require_live_bid:
+                stockx_profits.append(item['list_ask_profit'])
+            item['profit'] = max((v for v in stockx_profits if v is not None), default=None)
+        except (ValueError, KeyError, TypeError):
+            item['profit'] = None
         opportunities.append(item)
-    out["opportunities"] = opportunities
+    opportunities.sort(key=lambda x: x['profit'] if x['profit'] is not None else float('-inf'), reverse=True)
+    out["opportunities"] = opportunities[:15]
 
     # --- scan history (last 20 scans, any retailer) -------------------------
     out["recent_scans"] = [dict(r) for r in conn.execute(
@@ -231,7 +339,6 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
         "shipping_eur": cfg.profit.shipping_to_stockx_eur,
         "vat_enabled": cfg.vat.enabled,
     }
-    conn.close()
     return out
 
 
@@ -240,7 +347,7 @@ def _tail(path: Path, n: int) -> list[str]:
         return []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
-            return [l.rstrip() for l in f.readlines()[-n:]]
+            return [l.rstrip() for l in deque(f, maxlen=n)]
     except OSError:
         return []
 
@@ -289,6 +396,8 @@ footer{margin-top:22px;color:var(--dim);font-size:12px}
 <div id="app"></div>
 <footer>Auto-refreshes every 10s · read-only view of state.db</footer>
 <script>
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeLink=value=>{try{const u=new URL(String(value));return ["https:","http:"].includes(u.protocol)?esc(u.href):null}catch{return null}};
 const fmt=n=>n==null?"—":n.toLocaleString();
 const ago=s=>s==null?"never":s<60?`${s}s ago`:s<3600?`${Math.round(s/60)}m ago`
   :`${Math.round(s/3600)}h ago`;
@@ -296,10 +405,21 @@ function card(label,value,sub,pct){return `<div class="card"><div class="label">
 <div class="value">${value}</div>${sub?`<div class="sub">${sub}</div>`:""}
 ${pct!=null?`<div class="bar"><span style="width:${Math.min(pct,100)}%"></span></div>`:""}</div>`}
 async function tick(){
- let d; try{d=await (await fetch("/api/stats",{cache:"no-store"})).json()}catch(e){return}
+ let d;
+ const showError=message=>{
+   const st=document.getElementById("status"); st.className="pill down"; st.textContent="Data unavailable";
+   document.getElementById("updated").textContent="The dashboard will retry automatically in 10 seconds.";
+   document.getElementById("app").innerHTML=`<div role="alert"><h2>Cannot load scanner data</h2><p>${esc(message)}</p><button type="button" id="retry">Try again</button></div>`;
+   document.getElementById("retry").onclick=tick;
+ };
+ try{const response=await fetch("/api/stats",{cache:"no-store"});
+   if(!response.ok)throw new Error(`Server returned ${response.status}`);
+   d=await response.json();
+   if(d.error||!d.scanner||!d.coverage||!d.settings)throw new Error(d.error||"Scanner data is incomplete. Start the scanner and try again.");
+ }catch(e){showError(e.message||"Check the dashboard connection and try again.");return}
  const st=document.getElementById("status");
- st.className="pill "+(d.scanner.up?"up":"down");
- st.textContent=d.scanner.up?"● scanner running":"● scanner DOWN";
+ st.className="pill "+(d.scanner.up&&!d.scanner.degraded?"up":"down");
+ st.textContent=d.scanner.degraded?"Scanner needs attention":d.scanner.up?"● scanner running":"● scanner DOWN";
  document.getElementById("updated").textContent=
    "last completed scan "+ago(d.scanner.seconds_since_heartbeat)
    +" · last log activity "+ago(d.scanner.seconds_since_activity);
@@ -316,6 +436,9 @@ async function tick(){
         `${fmt(m.fresh)} fresh · ${m.with_live_bid_pct}% have a live bid`)}
  ${card("Median bid vs ask",m.median_bid_ask_pct==null?"—":m.median_bid_ask_pct+"%",
         "why sell-now rarely clears")}
+ ${card("GOAT offers (Packet, 24h)",fmt(d.goat.credits_24h)+" cr",
+        `${d.goat.budget==null?"No local credit limit":`budget ${fmt(d.goat.budget)} credits`} · ${fmt(d.goat.matched)}/${fmt(d.goat.looked_up)} matched on GOAT`
+        +(d.goat.usd_to_eur?` · $1 = €${d.goat.usd_to_eur}`:""),d.goat.percent)}
  ${card("Barcodes resolved",fmt(d.gtin.matched),
         `${fmt(d.gtin.looked_up)} looked up · ${d.gtin.hit_rate}% on StockX · exact size matches`)}
  ${card("Alerts sent",fmt(al.total),`${fmt(al.last_24h)} in last 24h · ${fmt(al.review_queue)} in review queue`)}
@@ -323,17 +446,19 @@ async function tick(){
         (s.require_live_bid?"sell-now only (live bid)":"best of bid/ask")+
         ` · fees ${(s.transaction_fee_pct*100).toFixed(1)}%+${(s.processing_fee_pct*100).toFixed(0)}% · ship €${s.shipping_eur}`)}
  </div>`;
+ h+=`<h2><a href="/inventory">Open pickup stock list →</a></h2>`;
  h+=`<h2>Retailers</h2><div class="scroll"><table><tr><th>Retailer</th><th>Status</th>
  <th class="num">Last scan</th><th class="num">Products</th><th class="num">Candidates</th>
  <th class="num">Opportunities</th><th class="num">Alerts</th></tr>`;
  for(const r of d.retailers){
   const state=!r.enabled?`<span class="muted">disabled</span>`
     :r.scanning?`<span class="acc">scanning ${ago(r.scanning_for_s)===("never")?"":"("+ago(r.scanning_for_s).replace(" ago","")+")"}</span>`
+    :["failed","blocked","partial","empty"].includes(r.last_status)?`<span class="bad">${esc(r.last_status)}: ${esc(r.last_error||"check scanner logs")}</span>`
     :r.last_scan_age_s==null?`<span class="warn">no scan yet</span>`
     :r.overdue?`<span class="bad">overdue</span>`:`<span class="ok">idle</span>`;
   const fails=r.consecutive_failures>0
     ?` <span class="bad">${r.consecutive_failures}× failed</span>`:"";
-  h+=`<tr><td>${r.name}</td><td>${state}${fails}</td><td class="num muted">${ago(r.last_scan_age_s)}</td>
+  h+=`<tr><td>${esc(r.name)}</td><td>${state}${fails}</td><td class="num muted">${ago(r.last_scan_age_s)}</td>
   <td class="num">${fmt(r.products_seen)}</td><td class="num">${fmt(r.candidates)}</td>
   <td class="num">${fmt(r.opportunities)}</td><td class="num">${fmt(r.alerts_sent)}</td></tr>`}
  h+=`</table></div>`;
@@ -341,23 +466,29 @@ async function tick(){
  if(!d.opportunities.length){h+=`<div class="card muted">No opportunities recorded yet.</div>`}
  else{h+=`<div class="scroll"><table><tr><th>Shoe</th><th>Size</th><th>Retailer</th>
   <th class="num">Buy</th><th class="num">Bid</th><th class="num">Ask</th>
-  <th class="num">Sell now</th><th class="num">List @ ask</th><th>Seen</th></tr>`;
+  <th class="num">Sell now</th><th class="num">List @ ask</th>
+  <th class="num">GOAT quote</th><th class="num">Alias Sell Now</th><th>Seen</th></tr>`;
   const money=(v)=>v==null?`<span class="muted">—</span>`
     :`<span class="${v>=s.min_profit_eur?"ok":"bad"}">€${v.toFixed(2)}</span>`;
   for(const o of d.opportunities){
-   const live=o.sell_now_profit!=null&&o.sell_now_profit>=s.min_profit_eur;
-   h+=`<tr><td>${o.url?`<a href="${o.url}" target="_blank" rel="noopener">${o.title||o.key}</a>`:(o.title||o.key)}
+   const href=safeLink(o.url);
+   const live=(o.sell_now_profit>0&&o.sell_now_profit>=s.min_profit_eur)
+     ||(o.goat_profit>0&&o.goat_profit>=s.min_profit_eur);
+   h+=`<tr><td>${href?`<a href="${href}" target="_blank" rel="noopener noreferrer">${esc(o.title||o.key)}</a>`:esc(o.title||o.key)}
    ${live?' <span class="ok">⚡</span>':''}</td>
-   <td>${o.size||"—"}</td><td class="muted">${o.retailer||"—"}</td>
+   <td>${o.size?esc((o.size_system||"EU")+" "+o.size):"—"}</td><td class="muted">${esc(o.retailer||"—")}</td>
    <td class="num">${o.price!=null?"€"+o.price.toFixed(0):"—"}</td>
    <td class="num">${o.bid!=null?"€"+o.bid.toFixed(0):`<span class="muted">none</span>`}</td>
    <td class="num muted">${o.ask!=null?"€"+o.ask.toFixed(0):"—"}</td>
    <td class="num">${money(o.sell_now_profit)}</td>
    <td class="num muted">${o.list_ask_profit==null?"—":"€"+o.list_ask_profit.toFixed(2)}</td>
-   <td class="muted">${(o.last_alerted||"").slice(5,16).replace("T"," ")}</td></tr>`}
+   <td class="num">${o.goat_offer!=null?"€"+o.goat_offer.toFixed(0):`<span class="muted">—</span>`}</td>
+   <td class="num">${money(o.goat_profit)}</td>
+   <td class="muted">${esc((o.last_alerted||"").slice(5,16).replace("T"," "))}</td></tr>`}
   h+=`</table></div>
   <div class="sub muted" style="margin-top:8px">⚡ = sell-now clears the €${s.min_profit_eur} floor
-  (what you get dumping into the live bid). "List @ ask" is shown for context only —
+  on StockX or GOAT (what you get dumping into the live bid / GOAT offer; GOAT
+  figures use Alias fees). "List @ ask" is shown for context only —
   it requires waiting for a buyer. Rows from before sell-now gating may show a
   healthy list-ask profit next to a negative sell-now figure; that is the honest picture.</div>`}
  if(d.scanner.recent_errors.length){
@@ -371,32 +502,121 @@ tick();setInterval(tick,10000);
 </script></body></html>"""
 
 
-def run_dashboard(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787) -> None:
+def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
+                  runtime=None) -> ThreadingHTTPServer:
+    username = os.environ.get("DASHBOARD_USERNAME", "")
+    password = os.environ.get("DASHBOARD_PASSWORD", "")
+    if bool(username) != bool(password):
+        raise ValueError("Set both DASHBOARD_USERNAME and DASHBOARD_PASSWORD")
+    if host not in {"127.0.0.1", "localhost", "::1"} and not password:
+        raise ValueError("Public dashboard requires authentication")
+
     class Handler(BaseHTTPRequestHandler):
+        def _authorized(self):
+            if not password:
+                return True
+            try:
+                scheme, token = self.headers.get("Authorization", "").split(" ", 1)
+                decoded = base64.b64decode(token, validate=True).decode("utf-8")
+                supplied_user, supplied_password = decoded.split(":", 1)
+                valid = scheme.lower() == "basic" and hmac.compare_digest(
+                    supplied_user.encode(), username.encode()) and hmac.compare_digest(
+                    supplied_password.encode(), password.encode())
+            except (ValueError, UnicodeError, binascii.Error):
+                valid = False
+            if not valid:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="stockx-arb", charset="UTF-8"')
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+            return valid
+
         def do_GET(self):                      # noqa: N802
-            if self.path.startswith("/api/stats"):
+            if self.path == "/healthz":
+                healthy = runtime is None or runtime.healthy()
+                self._send(json.dumps({"status": "ok" if healthy else "unhealthy"}).encode(),
+                           "application/json", 200 if healthy else 503)
+                return
+            if not self._authorized():
+                return
+            if runtime is not None and self.path == "/migration":
+                from .railway_runtime import MIGRATION_PAGE
+                self._send(MIGRATION_PAGE.encode(), "text/html; charset=utf-8")
+                return
+            if runtime is not None and self.path == "/api/runtime":
+                self._send(json.dumps(runtime.status()).encode(), "application/json")
+                return
+            if self.path == '/favicon.ico':
+                self.send_response(204)
+                self.end_headers()
+            elif urlsplit(self.path).path == '/api/inventory':
+                try:
+                    body = json.dumps(collect_inventory(cfg, parse_qs(urlsplit(self.path).query))).encode()
+                except (ValueError, sqlite3.Error) as error:
+                    self.send_error(400, str(error))
+                    return
+                self._send(body, 'application/json')
+            elif self.path.startswith("/api/stats"):
                 try:
                     body = json.dumps(collect_stats(cfg), default=str).encode()
                 except Exception as e:         # never take the page down
                     body = json.dumps({"error": str(e)}).encode()
                 self._send(body, "application/json")
+            elif self.path == '/inventory':
+                from .inventory_dashboard import PAGE as INVENTORY_PAGE
+                self._send(INVENTORY_PAGE.encode('utf-8'), 'text/html; charset=utf-8')
             elif self.path in ("/", "/index.html"):
                 self._send(PAGE.encode("utf-8"), "text/html; charset=utf-8")
             else:
                 self.send_error(404)
 
-        def _send(self, body: bytes, ctype: str) -> None:
-            self.send_response(200)
+        def do_POST(self):                     # noqa: N802
+            if not self._authorized():
+                return
+            if runtime is None or not password:
+                self.send_error(404)
+                return
+            origin = self.headers.get("Origin")
+            if (self.headers.get("Sec-Fetch-Site") == "cross-site"
+                    or (origin and urlsplit(origin).netloc != self.headers.get("Host"))):
+                self.send_error(403)
+                return
+            try:
+                if self.path == "/api/runtime/import":
+                    if self.headers.get("Content-Type") != "application/octet-stream":
+                        raise ValueError("Upload a SQLite backup as application/octet-stream")
+                    result = runtime.import_database(self.rfile, int(self.headers.get("Content-Length", "0")))
+                elif self.path == "/api/runtime/enable":
+                    if self.headers.get("X-VPS-Scanner-Stopped") != "yes":
+                        raise ValueError("Confirm the VPS scanner is stopped first")
+                    result = runtime.enable()
+                else:
+                    self.send_error(404)
+                    return
+                self._send(json.dumps(result).encode(), "application/json")
+            except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile) as error:
+                log.warning("Migration request rejected: %s", type(error).__name__)
+                self._send(json.dumps({"error": str(error)}).encode(), "application/json", 400)
+
+        def _send(self, body: bytes, ctype: str, status: int = 200) -> None:
+            self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(body)
 
         def log_message(self, *args):          # quiet: no per-request noise
             pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def run_dashboard(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787) -> None:
+    server = create_server(cfg, host, port)
     print(f"dashboard: http://{host}:{port}  (Ctrl+C to stop)", flush=True)
     try:
         server.serve_forever()

@@ -6,6 +6,7 @@ ALL pricing flows through this interface so the source can be swapped
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -31,7 +32,8 @@ def _to_float(value) -> Optional[float]:
     if value in (None, "", "null"):
         return None
     try:
-        return float(value)
+        amount = float(value)
+        return amount if math.isfinite(amount) and amount > 0 else None
     except (TypeError, ValueError):
         return None
 

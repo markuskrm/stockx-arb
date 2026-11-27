@@ -3,8 +3,10 @@ a failed send must return False so the caller never records the alert as
 sent; a False-return alert survives to the next scan. Also covers chunking
 and the audit-0.1 unverified-size wording."""
 import asyncio
+from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from arb.models import (
     MarketData,
@@ -108,10 +110,41 @@ class TestUnverifiedSizeWording:
         # audit 0.1: 5 of 7 real alerts named a size with ~9% chance of
         # existing, while claiming it in stock
         text = format_opportunity(_opp(True), "new")
-        assert "IN-STOCK STATUS UNKNOWN" in text
-        assert "best-bid candidate" in text
+        assert "laoseis kinnitamata" in text
+        assert "kontrolli seda suurust" in text
 
     def test_verified_alert_states_the_size_plainly(self):
         text = format_opportunity(_opp(False), "new")
-        assert "size EU 42" in text
-        assert "UNKNOWN" not in text
+        assert "Suurus: EU 42" in text
+        assert "kinnitamata" not in text
+
+
+@pytest.mark.parametrize("stockx_profit,goat_profit,best", [
+    (23.5, None, None), (-10, 30, None), (23.5, -10, None),
+    (23.5, 30, "GOAT"), (40, 30, "StockX"), (30, 30, "StockX / GOAT")])
+def test_compact_message_links_only_profitable_eligible_exits(stockx_profit, goat_profit, best):
+    # This is a presentation-only view of already eligible venue results.
+    # Actual Packet/legacy ineligibility is tested in execution-safety tests.
+    base = _opp(False)
+    stockx = base.sell_now.model_copy(update={"profit": stockx_profit})
+    goat = (base.sell_now.model_copy(update={"profit": goat_profit})
+            if goat_profit is not None else None)
+    class View:
+        sell_now = stockx
+        goat_sell_now = goat
+        def __getattr__(self, name):
+            return getattr(base, name)
+    view = View()
+    view.goat = SimpleNamespace(quote=SimpleNamespace(matches_market=True, offer_usd=200),
+                               product=SimpleNamespace(url="https://www.goat.com/sneakers/test"))
+    text = format_opportunity(view, "new")
+    assert ("Müü StockX:" in text) is (stockx_profit > 0)
+    assert ("Müü GOAT:" in text) is (goat_profit is not None and goat_profit > 0)
+    assert ("$200.00" in text) is (goat_profit is not None and goat_profit > 0)
+    if best:
+        assert f"Suurim kasum: {best}" in text
+    else:
+        assert "Suurim kasum:" not in text
+    assert "Ostuhind: €100.00" in text
+    assert "Osta: https://x/y" in text
+    assert not any(label in text for label in ("Liquidity", "Confidence", "score", "List @ ask", "Alias: needs"))

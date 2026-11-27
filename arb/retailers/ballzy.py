@@ -64,7 +64,10 @@ class BallzyScraper(RetailerScraper):
 
     # -- catalog sweep -------------------------------------------------------
     async def scan(self) -> list[Product]:
-        products: dict[str, Product] = {}
+        return [p async for p in self.iter_catalog()]
+
+    async def iter_catalog(self):
+        products: set[str] = set()
         for category in self.cfg.categories:
             for page in range(1, self.cfg.max_pages + 1):
                 url = f"{BASE}{category}" + (f"?page={page}" if page > 1 else "")
@@ -77,12 +80,12 @@ class BallzyScraper(RetailerScraper):
                     break
                 for item in items:
                     p = self._product_from_grid_item(item)
-                    if p is not None:
-                        products.setdefault(p.url, p)
+                    if p is not None and p.url not in products:
+                        products.add(p.url)
+                        yield p
                 log.info("ballzy %s page %d: %d items", category, page, len(items))
                 if len(items) < PAGE_SIZE:
                     break
-        return list(products.values())
 
     def _product_from_grid_item(self, item: dict) -> Optional[Product]:
         sku = _first_str(item.get("sku"))
@@ -131,11 +134,18 @@ class BallzyScraper(RetailerScraper):
         if price is not None:
             enriched.price = price
             enriched.currency = currency or "EUR"
+            if enriched.list_price is not None:
+                enriched.on_sale = enriched.list_price > price + 0.01
         if sizes:
             enriched.sizes = sizes
-            enriched.in_stock = any(s.in_stock for s in sizes)
-        elif offer_in_stock is not None:
-            enriched.in_stock = offer_in_stock
+            enriched.in_stock = any(s.in_stock for s in sizes) and offer_in_stock is not False
+            enriched.size_stock_unverified = False
+        else:
+            enriched.sizes = [s.model_copy(update={"in_stock": None})
+                              for s in product.sizes]
+            enriched.in_stock = offer_in_stock is True
+            enriched.size_stock_unverified = True
+            enriched.stock_note = "Size stock could not be confirmed — check the product page"
         enriched.price_verified = price is not None
         return enriched
 
@@ -158,7 +168,9 @@ class BallzyScraper(RetailerScraper):
                     price = _to_float(offer.get("price"))
                     if price is None:
                         continue
-                    in_stock = "instock" in str(offer.get("availability", "")).lower()
+                    availability = offer.get("availability")
+                    in_stock = ("instock" in str(availability).lower()
+                                if availability else None)
                     return price, offer.get("priceCurrency"), in_stock
         return None, None, None
 

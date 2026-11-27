@@ -1,7 +1,12 @@
-﻿# All tunables live here. Secrets live in .env (see .env.example).
+# All tunables live here. Secrets live in .env (see .env.example).
 # Every value shown is the default the code falls back to if the key is removed.
 
 db_path: state.db
+
+# Diagnostic history only. Sales, opportunities and current catalog state stay.
+retention:
+  market_history_days: 90
+  scan_log_days: 90
 
 profit:
   # Verified 2026-07-29 against stockx.com/help. Level 1 = 9.0% (was set to
@@ -24,15 +29,54 @@ profit:
 
 alias:
   # Alias = GOAT's seller app, as a SECOND place to sell the same pair.
-  # It has no public API and its pages are behind bot protection, so prices
-  # cannot be read automatically without evasion (which this project doesn't
-  # do). Instead every alert states the price Alias must pay to beat StockX,
-  # with a link to check it by hand. Fees verified 2026-07-27 (alias.org/fees).
+  # These fees price selling into a live GOAT offer (goat: below). Where no
+  # GOAT quote exists for a size, the alert states the price Alias must pay to
+  # beat StockX, with a link to check by hand. Fees verified 2026-07-27
+  # (alias.org/fees).
   enabled: true
   commission_pct: 0.095     # seller rating >= 90; drops to 15/20/25% if rating falls
   cashout_pct: 0.029        # ACH / PayPal withdrawal fee
-  seller_fee_eur: 5.0       # region-dependent flat fee â€” CHECK YOURS in the app
-  shipping_eur: 7.0         # your cost to ship to their hub
+  seller_fee_usd: 12.0    # Estonia; converted with the offer FX rate
+  shipping_eur: 0.0       # prepaid label included; extra local costs only
+
+goat:
+  # Packet (pckt.sh) GOAT quotes, priced with the alias: fees above.
+  # Re-enabled 2026-11-20 after Packet confirmed Estonia maps to seller
+  # region 2 and highest_offer_cents maps to Alias Sell Now. Only validated
+  # new/good-box EU bids qualify. Old global/diagnostic quotes stay ineligible.
+  # Requires PACKET_API_KEY in .env; failures leave StockX running.
+  #
+  # One /v1/alias/prices call = every size's highest offer for a product,
+  # 1 credit. No application credit cap; Packet enforces its account limits.
+  # Check one code by hand first:
+  #   python -m arb goat <STYLE-CODE> --compare
+  enabled: true
+  country_code: EE              # always Estonia; never use global/US bids
+  offer_currency: USD           # Alias Sell Now stays in dollars
+  # api.pckt.sh routes Estonia to the UK edge, which dropped every
+  # connection on 2026-10-26/27 (Packet support confirmed an outage there).
+  # Ashburn answers in ~0.2 s; switch back to https://api.pckt.sh once the
+  # UK edge is reliable. Seoul: https://kr.edge.api.pckt.sh
+  base_url: https://va.edge.api.pckt.sh
+  daily_credit_budget: null       # unlimited; still record usage and pace requests
+  min_request_interval_s: 1.05    # 1 req/s works on every plan
+  # Every eligible retailer product is checked on GOAT independently of StockX.
+  # Legacy distance setting below no longer filters coverage. Cache cadence
+  # avoids repeats; profitable candidates always get fresh bid confirmation.
+  check_within_eur: 20.0        # refresh near-profit stocked GOAT sizes more often
+  refresh_minutes_hot: 30       # stocked sizes near/profit; fresh confirmation before alerts
+  refresh_minutes_warm: 360
+  refresh_minutes_cold: 1440
+  refresh_minutes_nobid: 1440
+  confirmation_max_age_seconds: 60
+  negative_cache_days: 7
+  # Alias offers are in USD. Converted at Packet's live Yahoo rate (cached),
+  # less what your bank / PayPal takes converting the USD payout.
+  fx_refresh_minutes: 360
+  fx_spread_pct: 0.02
+  # An offer above this multiple of the StockX reference price (MSRP / ask /
+  # bid) is dropped as a data error, never alerted.
+  max_offer_vs_reference: 4.0
 
 vat:
   # Kept fully isolated in profit.vat_wedge(). Flipping enabled touches nothing else.
@@ -48,7 +92,7 @@ filters:
   require_live_bid: true          # profit is judged on the SELL NOW payout
                                   # (highest bid); items where only the
                                   # list-at-ask scenario is profitable stay quiet
-  max_retail_price_eur: 500.0     # skip items costing more than this
+  max_retail_price_eur: null      # evaluate every purchase price; no automatic purchases
   alert_min_confidence: 0.90      # below this -> review queue, never a firm alert
   # Price-sanity backstop (added 2026-09-16). A listing below this fraction of
   # the StockX manufacturer retail price is treated as a scraper parse error
@@ -68,7 +112,7 @@ filters:
   min_price_vs_stockx_retail_pct: 0.10
   # Liquidity floors. The official StockX API exposes NO bid/ask counts or sales
   # velocity, so these only apply when the market-data provider supplies them
-  # (e.g. a future KicksDB provider). strict_liquidity: true would skip items
+  # (e.g. a richer StockX data source). strict_liquidity: true would skip items
   # whose provider can't report these fields at all.
   min_bids: 1
   min_sales_72h: 0
@@ -157,6 +201,15 @@ notifications:
   method: discord                 # discord | telegram | console
                                   # --dry-run always overrides to console
 
+inventory:
+  enabled: true
+  stock_batch: 12
+  stock_refresh_minutes: 60
+  bid_refresh_minutes: 30
+  hot_bid_minutes: 5
+  retry_minutes: 15
+  idle_seconds: 5
+
 retailers:
   # ---- Tier 1: Estonia (most frequent scans) ----
   ballzy:
@@ -173,31 +226,36 @@ retailers:
       # Sale sections FIRST: every product here is marked down, which is where
       # essentially all real spreads live. Verified 2026-08-06 — /en/men/sale
       # returns 120 products, 100% of them discounted, up to 73% off.
+      - /en/men/new
       - /en/men/sale
       - /en/women/sale
-      - /en/men/sneakers
+      - /en/men/shoes
+      - /en/men/clothing
+      - /en/men/accessories
       - /en/women/sneakers
+      - /en/women/clothing
     max_pages: 50                 # per category; 60 products per page
 
   reede:
     enabled: true
-    scan_interval_minutes: 15
-    request_delay_seconds: 2.5
+    catalog_api: false           # API GET cache ignores filters; use verified product pages
+    scan_interval_minutes: 30
+    request_delay_seconds: 15.0
     categories:                   # page 1 of each is scanned every cycle (fresh)
       - /soodus                   # sale â€” where the money is
       - /mehed
       - /naised
-    # 400 product-page requests made a nominal 15-minute scan take 30-40
-    # minutes and intermittently trigger a Cloudflare challenge after the
-    # fresh categories had succeeded. Keep fresh pages every cycle and rotate
-    # a smaller backlog slice; this is less traffic and a faster real cadence.
-    sitemap_slice_per_scan: 100
+    # Bound ALL product-page requests, including category discoveries. Both
+    # fresh stock and the older sitemap catalog rotate across scans.
+    # 2026-10-27: 70 fresh + 100 backlog at 2.5s repeatedly triggered 403.
+    max_pages: 30                 # total product pages, not category pagination
+    sitemap_slice_per_scan: 6     # up to 6 backlog pages within that total
     # Brand list is evidence-based (see BRAND-EVIDENCE note in README): kept are
     # brands whose best observed live bid actually exceeded retail. Dropped
     # asics/salomon/converse/hoka/saucony â€” their best case bid still sat below
     # retail, so they can never clear the profit floor.
-    slug_filters: [nike, jordan, adidas, new-balance, puma, reebok,
-                   air-, dunk, yeezy, samba, gazelle, campus, handball, spezial]
+    slug_filters: []
+    sitemap_refresh_hours: 0.25
 
   teamsport:
     enabled: true
@@ -212,7 +270,7 @@ retailers:
     max_pages: 80
 
   rademar:
-    enabled: true
+    enabled: false
     scan_interval_minutes: 15
     request_delay_seconds: 2.5
     sitemap_slice_per_scan: 500   # ~= their whole filtered catalog
@@ -228,7 +286,8 @@ retailers:
     # batches per scan, which ran cleanly for hours.
     sitemap_slice_per_scan: 1200
     graphql_batch_size: 40
-    slug_filters: [nike, jordan, adidas, new_balance, puma, reebok]
+    slug_filters: []            # map the entire shop catalog
+    sitemap_refresh_hours: 0.25
 
   # sportsdirect.ee: NOT implemented â€” the site drops connections from
   # non-browser clients (Frasers bot wall, verified 2026-07-27). Respecting
@@ -253,7 +312,7 @@ retailers:
     # ENABLED: a contact in Lithuania handles these under a profit-split
     # arrangement — he buys and sells on your behalf, so there is NO per-unit
     # cost to add. Profit figures for this source are correct as printed.
-    enabled: true
+    enabled: false
     extra_cost_eur: 0.0
     buy_note: "LT store - handled by your LT contact"
     # .ee is always preferable, but LT is never suppressed: the storefronts
@@ -268,7 +327,7 @@ retailers:
 
   # ---- Tier 3: EU (least frequent; big robots crawl-delays honored) ----
   sns:
-    enabled: true
+    enabled: false
     # SNS produced 2 of the first 5 real alerts but had the slowest cadence:
     # every product page is fetched under their 10s Crawl-delay, so a scan of
     # ~227 sale handles + 250 rotation took ~80 min, plus a 120 min sleep =
@@ -306,7 +365,7 @@ retailers:
     # this request pattern specifically — a fresh, unflagged EU IP clears it
     # where the old one didn't. No UA/TLS/proxy change was made; if this
     # regresses, disable again rather than adding evasion.
-    enabled: true
+    enabled: false
     # Kept at the gentler profile from the 2026-08-10 backoff rather than
     # restoring the original ~168-query scan — no need to push harder than
     # this until there's a reason to.
@@ -325,7 +384,7 @@ retailers:
     # The catalog is ~200k URLs and mostly books, so slug_filters does the first
     # cut and the scraper then requires a 4-6 digit set number in the product
     # name — which is exactly what separates Lego SETS from Lego picture-books.
-    enabled: true
+    enabled: false
     scan_interval_minutes: 180
     request_delay_seconds: 2.5      # robots states no Crawl-delay; be polite anyway
     sitemap_slice_per_scan: 100
@@ -341,7 +400,7 @@ retailers:
     # US/EU/UK plug variants separately and an Estonian listing rarely states
     # which it is. That refusal is the point — a mismatched unit fails
     # authentication while looking correct in the name.
-    enabled: true
+    enabled: false
     scan_interval_minutes: 240
     request_delay_seconds: 2.5      # robots sets Crawl-delay 2 for GPTBot only
     sitemap_slice_per_scan: 60
@@ -358,7 +417,7 @@ retailers:
   overkill:
     # Berlin boutique; hype-heavy stock. Ships to Estonia: DHL EUR13, 2-5 days
     # (verified on their shipping page 2026-07-27) â€” charged as landed cost.
-    enabled: true
+    enabled: false
     scan_interval_minutes: 120
     request_delay_seconds: 4.0
     extra_cost_eur: 13.0

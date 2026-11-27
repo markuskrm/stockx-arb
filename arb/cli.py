@@ -4,6 +4,7 @@
                      [--provider official|fixture]
   python -m arb selftest          offline pipeline check, no network/creds
   python -m arb resolve CODE      one live style-code resolution (debug)
+  python -m arb goat CODE         GOAT match + live offers via Packet (debug)
   python -m arb status            DB / budget overview
 """
 from __future__ import annotations
@@ -60,6 +61,20 @@ def _build_stockx(cfg: AppConfig, secrets: Secrets, db: Database):
     return client, resolver, provider
 
 
+def _build_goat(cfg: AppConfig, secrets: Secrets, db: Database):
+    """GOAT offers via Packet (pckt.sh), or None when not configured — the
+    scanner then runs StockX-only, exactly as before."""
+    if not cfg.goat.enabled or not cfg.alias.enabled:
+        return None
+    if not getattr(secrets, "packet_configured", False):   # tests stub Secrets
+        log.info("PACKET_API_KEY not set — GOAT pricing off, StockX only")
+        return None
+    from .goat.client import PacketClient
+    from .goat.market import GoatMarket
+    return GoatMarket(PacketClient(secrets.packet_api_key, db, cfg.goat),
+                      db, cfg.goat)
+
+
 def _build_notifier(cfg: AppConfig, secrets: Secrets, dry_run: bool) -> Notifier:
     method = cfg.notifications.method
     if dry_run or method == "console":
@@ -87,6 +102,7 @@ async def _cmd_scan(args) -> int:
         db = Database(cfg.db_file)
     notifier = _build_notifier(cfg, secrets, args.dry_run)
 
+    goat = None
     if args.provider == "fixture":
         from . import fixtures
         from .stockx.market import FixtureProvider
@@ -102,25 +118,33 @@ async def _cmd_scan(args) -> int:
                       "--provider fixture to test without them")
             return 2
         client, resolver, provider = _build_stockx(cfg, secrets, db)
+        goat = _build_goat(cfg, secrets, db)
 
     from .scanner import run_loop, run_scan
     try:
+        exit_code = 0
         if args.once:
             retailers = ([args.retailer] if args.retailer else
                          [n for n, rc in cfg.retailers.items() if rc.enabled])
             for name in retailers:
-                await run_scan(name, cfg, db, resolver, provider, notifier,
+                result = await run_scan(name, cfg, db, resolver, provider, notifier,
                                limit=args.limit,
-                               force_fresh_all=getattr(args, "force_fresh", False))
+                               force_fresh_all=getattr(args, "force_fresh", False),
+                               goat=goat, dry_run=args.dry_run)
+                if result.status != "success":
+                    exit_code = 1
         else:
             await run_loop(cfg, db, resolver, provider, notifier,
-                           retailer_filter=args.retailer)
+                           retailer_filter=args.retailer, goat=goat,
+                           dry_run=args.dry_run)
     finally:
         if client is not None:
             await client.close()
+        if goat is not None:
+            await goat.close()
         await notifier.close()
         db.close()
-    return 0
+    return exit_code
 
 
 async def _cmd_auth(args) -> int:
@@ -133,7 +157,7 @@ async def _cmd_auth(args) -> int:
 async def _cmd_selftest(args) -> int:
     """Offline end-to-end: fixtures through the real pipeline, in-memory DB."""
     from . import fixtures
-    from .scanner import _evaluate_product, _maybe_alert, ScanStats
+    from .scanner import _cheap_screen, _evaluate_product, _maybe_alert, run_scan, ScanStats
     from .stockx.catalog import CatalogResolver
     from .stockx.market import FixtureProvider
 
@@ -147,6 +171,9 @@ async def _cmd_selftest(args) -> int:
     failures: list[str] = []
     all_opps = []
     for product in fixtures.retail_products():
+        if not _cheap_screen(product, cfg):
+            failures.append(f"fixture excluded by scan screen: {product.url}")
+            continue
         opps, _ = await _evaluate_product(product, cfg, db, resolver, provider,
                                           scraper=None, allow_market_call=True)
         all_opps.extend(opps)
@@ -168,8 +195,10 @@ async def _cmd_selftest(args) -> int:
                         f"{len(sizeless)}")
     elif sizeless[0].retail.style_code != "75192":
         failures.append(f"wrong sizeless item: {sizeless[0].retail.style_code}")
-    if any(o.retail.style_code == "PS5PRO30TH" for o in all_opps):
+    if any(o.retail.ean == fixtures.FIX_PS5_EAN for o in all_opps):
         failures.append("region-marked product alerted without confirmation")
+    if not any(r["reason"] == "region_marker_unconfirmed" for r in db.list_reviews()):
+        failures.append("PS5 fixture never reached the region guard")
 
     if sized:
         opp = sized[0]
@@ -202,13 +231,42 @@ async def _cmd_selftest(args) -> int:
         if stats.alerts_sent != 1:
             failures.append("duplicate alert was not suppressed")
 
+    # Exercise the public scan orchestration too, not just its pricing helper.
+    from .config import RetailerConfig
+    scan_cfg = cfg.model_copy(deep=True)
+    class _FixtureScraper:
+        def __init__(self, name):
+            self.name = name
+        async def scan(self):
+            return [p for p in fixtures.retail_products() if p.retailer == self.name]
+        async def enrich(self, p):
+            raise AssertionError("fixtures already have verified page data")
+        async def close(self):
+            pass
+    full_db = Database(":memory:")
+    try:
+        fixtures.seed_catalog(full_db)
+        full_resolver = CatalogResolver(None, full_db, 3)
+        for name in ("ballzy", "apollo", "klick"):
+            scan_cfg.retailers[name] = RetailerConfig()
+        for cycle in range(2):
+            delivered = 0
+            for name in ("ballzy", "apollo", "klick"):
+                result = await run_scan(name, scan_cfg, full_db, full_resolver,
+                    provider, notifier, scraper=_FixtureScraper(name))
+                delivered += result.alerts_sent
+            if delivered != (2 if cycle == 0 else 0):
+                failures.append(f"full scan cycle {cycle}: {delivered} alerts")
+    finally:
+        full_db.close()
+        db.close()
     print()
     if failures:
         for f in failures:
             print(f"FAIL: {f}")
         return 1
-    print("selftest OK: 1 opportunity found, profit math checks out, "
-          "null market data skipped, duplicate suppressed")
+    print("selftest OK: full scan -> 1 sized + 1 sizeless alert; "
+          "region guard reached, null market skipped, second scan deduplicated")
     return 0
 
 
@@ -250,6 +308,118 @@ async def _cmd_resolve(args) -> int:
     return 0
 
 
+async def _cmd_goat_public(args) -> int:
+    """Read-only public EE diagnostic, available while automatic GOAT is paused."""
+    import json
+    from .goat.public import PublicOfferClient, PublicOfferError
+
+    client = PublicOfferClient()
+    try:
+        snapshot = await client.fetch(args.product_id)
+        print(json.dumps({"status": "offers" if snapshot.offers else "no_offers",
+            "product_id": snapshot.product_id, "country": snapshot.country_code,
+            "currency": snapshot.currency, "source_url": snapshot.source_url,
+            "fetched_at": snapshot.fetched_at.isoformat(),
+            "source_date": snapshot.source_date.isoformat(),
+            "offers": [{"us_size": o.size, "top_offer_usd": o.amount_usd_cents / 100}
+                       for o in snapshot.offers],
+            "diagnostic_only": True, "automatic_goat_enabled_by_this_command": False}))
+        return 0
+    except PublicOfferError as e:
+        print(json.dumps({"status": "unknown", "reason": str(e),
+                          "country": "EE", "currency": "USD", "diagnostic_only": True}))
+        return 2
+    finally:
+        await client.close()
+
+
+async def _cmd_goat(args) -> int:
+    """Debug one style code against GOAT via Packet: the Alias match, the raw
+    prices body, the USD->EUR rate and the offers read from it per size."""
+    import json as _json
+
+    from .goat.market import (drop_implausible, match_goat_hits,
+                              parse_alias_sell_now, quote_for_variant)
+    from .models import StockXProduct
+
+    cfg = load_config(args.config)
+    secrets = Secrets()
+    if not secrets.packet_configured:
+        log.error("PACKET_API_KEY missing in .env")
+        return 2
+    db = Database(cfg.db_file)
+    # Explicit diagnostic only: it must not require enabling automatic alerts.
+    from .goat.client import PacketClient, ALIAS_EU
+    from .goat.market import GoatMarket
+    goat = GoatMarket(PacketClient(secrets.packet_api_key, db, cfg.goat), db, cfg.goat)
+    print(f"Packet region: {ALIAS_EU}; target market: EE; diagnostic only")
+    client = goat.client
+    sx_client = None
+    try:
+        hits = await client.alias_search(args.code.replace("-", " "))
+        product, n = match_goat_hits(args.code, hits)
+        print(f"Alias search '{args.code}': {len(hits)} hits, "
+              f"{n} exact SKU match(es)")
+        for h in hits[:5]:
+            print(f"  {str(h.get('sku')):<14} {h.get('slug')}")
+        if product is None:
+            print("no unambiguous GOAT match — nothing would be priced")
+            return 1
+        print(f"matched: {product.name}  [{product.sku}]  {product.url}")
+
+        rate = await goat.usd_to_eur()
+        if rate is None:
+            print("no USD->EUR rate — GOAT offers cannot be priced in EUR")
+            return 1
+        print(f"USD->EUR {rate:.4f}, less {cfg.goat.fx_spread_pct:.0%} "
+              "conversion spread")
+        raw = await client.alias_prices(product.slug)
+        text = _json.dumps(raw, indent=1, default=str)
+        print(f"\nraw prices body ({len(text)} chars, first {args.raw_chars}):")
+        print(text[:args.raw_chars])
+        quotes = parse_alias_sell_now(raw, rate, cfg.goat.fx_spread_pct)
+        print(f"\n{len(quotes)} size(s) with Alias EU Sell Now bids (new, good box):")
+        print("Alias seller region 2 includes Estonia. This diagnostic does not send alerts.")
+        for q in sorted(quotes, key=lambda q: float(q.size)
+                        if q.size.replace(".", "").isdigit() else 0):
+            state = 'SELL NOW' if q.execution_verified else 'UNVERIFIED / STALE'
+            print(f"  US {q.size:>5}  Alias bid ${q.offer_usd:.0f} = €{q.highest_offer:.2f} ({state})")
+
+        if args.compare:
+            if not secrets.stockx_configured:
+                print("\n--compare needs STOCKX_* credentials")
+                return 0
+            sx_client, resolver, provider = _build_stockx(cfg, secrets, db)
+            sx, _conf = await resolver.resolve([args.code])
+            if not isinstance(sx, StockXProduct):
+                print(f"\nno StockX match for {args.code}")
+                return 0
+            variants = await resolver.variants(sx.product_id)
+            md = await provider.get_market_data(sx.product_id)
+            reference = max([sx.retail_price or 0.0]
+                            + [m.lowest_ask or 0.0 for m in md.values()]
+                            + [m.highest_bid or 0.0 for m in md.values()])
+            sane = drop_implausible(quotes, reference,
+                                    cfg.goat.max_offer_vs_reference, args.code)
+            print(f"\nStockX {sx.title} — per size (StockX bid vs Alias EU Sell Now):")
+            for v in variants:
+                m = md.get(v.variant_id)
+                q = quote_for_variant(v, sane, product.gender)
+                bid = f"€{m.highest_bid:.0f}" if m and m.highest_bid else "—"
+                offer = (f"€{q.highest_offer:.0f} (GOAT {q.size})"
+                         if q and q.highest_offer else "—")
+                print(f"  US {v.size or '?':>6}  bid {bid:>6}  offer {offer}")
+    except Exception as e:
+        print(f"Packet call failed: {e}")
+        return 1
+    finally:
+        await goat.close()
+        if sx_client is not None:
+            await sx_client.close()
+        db.close()
+    return 0
+
+
 async def _cmd_report(args) -> int:
     """What can I buy and flip RIGHT NOW?
 
@@ -263,6 +433,11 @@ async def _cmd_report(args) -> int:
 
     from .models import Opportunity
     from .profit import scenarios
+    from .retail import apply_policy, same_identity, valid_price
+    from .retailers import create_scraper
+    from .scanner import _product_from_row, _match_retail_size
+    from .notify import size_text
+    from .venues import check_sell_now
 
     cfg = load_config(args.config)
     # read-only: the scanner may be mid-write, and we must never block it
@@ -290,65 +465,109 @@ async def _cmd_report(args) -> int:
     api_db = Database(cfg.db_file)
     client = StockXClient(TokenManager(secrets, api_db), api_db, cfg.stockx)
     provider = StockXOfficialProvider(client, api_db, cfg.stockx)
+    goat = _build_goat(cfg, secrets, api_db)
     live, gone = [], []
+    scrapers = {}
+    confirmed_pages = {}
+    markets = {}
     try:
         for r in rows:
             o = Opportunity.model_validate_json(r["payload_json"])
-            cur = ro.execute("SELECT price, in_stock, sizes_json FROM "
+            rcfg = cfg.retailers.get(o.retail.retailer)
+            if rcfg is None or not rcfg.enabled:
+                gone.append((o, "retailer disabled or not configured"))
+                continue
+            cur = ro.execute("SELECT * FROM "
                              "retail_products WHERE retailer=? AND url=?",
                              (o.retail.retailer, o.retail.url)).fetchone()
-            if cur is None or not cur["in_stock"]:
+            page_key = (o.retail.retailer, o.retail.url)
+            if page_key not in confirmed_pages:
+                scraper = scrapers.get(o.retail.retailer)
+                if scraper is None:
+                    scraper = create_scraper(o.retail.retailer, rcfg, api_db)
+                    scrapers[o.retail.retailer] = scraper
+                previous = (_product_from_row(dict(cur)) if cur is not None
+                            else o.retail.model_copy(update={"price_verified": False}))
+                try:
+                    confirmed = await scraper.enrich(apply_policy(previous, cfg))
+                except Exception:
+                    log.exception("could not confirm retail listing %s", o.retail.url)
+                    confirmed = None
+                confirmed_pages[page_key] = confirmed
+            confirmed = confirmed_pages[page_key]
+            if confirmed is None or not confirmed.price_verified or not same_identity(o.retail, confirmed):
+                gone.append((o, "retail price/identity could not be confirmed"))
+                continue
+            confirmed = apply_policy(confirmed.model_copy(deep=True), cfg)
+            if not valid_price(confirmed, cfg, o.stockx.retail_price if o.stockx else None):
+                gone.append((o, "retail price/currency failed validation"))
+                continue
+            api_db.upsert_retail_product(confirmed)
+            api_db.sync_alert_stock(confirmed)
+            if not confirmed.in_stock:
                 gone.append((o, "out of stock"))
                 continue
-            size_ok = None
-            if (sizes := _json.loads(cur["sizes_json"] or "[]")):
-                m = [s for s in sizes if s["label"] == o.size_label]
-                if m and m[0].get("in_stock") is None:
-                    size_ok = None      # per-size stock unverified (Sportland)
-                else:
-                    size_ok = bool(m and m[0].get("in_stock"))
-            try:
-                md = (await provider.get_market_data(o.stockx.product_id)).get(
-                    o.variant.variant_id)
-            except StockXAPIError as e:
-                gone.append((o, f"StockX error: {e.message[:40]}"))
+            if not o.sizeless:
+                from .goat.market import quote_for_retail_size
+                matching = [s for s in confirmed.sizes if s.in_stock is True
+                            and (_match_retail_size(s, [o.variant])[1] == 1.0 if o.variant
+                                 else quote_for_retail_size(s, [o.goat.quote], o.goat.product) is not None)]
+                if len(matching) != 1:
+                    gone.append((o, "size stock not confirmed"))
+                    continue
+                size = matching[0]
+                confirmed = confirmed.for_size(size)
+                o.size_label, o.size_system = size.label, size.system.upper()
+            if not valid_price(confirmed, cfg, o.stockx.retail_price if o.stockx else None):
+                gone.append((o, "retail price/currency failed validation"))
                 continue
-            if md is None or not md.highest_bid:
-                gone.append((o, "no live bid"))
+            if o.stockx and o.stockx.product_id not in markets:
+                try:
+                    markets[o.stockx.product_id] = await provider.get_market_data(o.stockx.product_id)
+                except Exception as e:
+                    markets[o.stockx.product_id] = e
+            if o.stockx:
+                checked = await check_sell_now(o.stockx, o.variant, confirmed.landed_cost,
+                                                cfg, provider, goat,
+                                                markets=markets[o.stockx.product_id], apply_liquidity=True)
+            else:
+                from .venues import check_goat_only
+                checked = await check_goat_only(o.goat.product, size, confirmed.landed_cost,
+                                                cfg, goat)
+            profit = checked.best[1].profit if checked.best else float("-inf")
+            if profit <= 0 or profit < cfg.filters.min_profit_eur:
+                gone.append((o, checked.describe().replace("\n", "; ")))
                 continue
-            # Same cost basis as the scanner: rebuild the stored Product with
-            # the current price so discounts/extra costs flow through
-            # landed_cost (audit 10.2 — report used price+extra only).
-            basis = o.retail.model_copy(update={"price": cur["price"]}).landed_cost
-            sn, _ = scenarios(basis, md, cfg.profit, cfg.vat)
-            profit = sn.profit if sn else float("-inf")
-            if profit < cfg.filters.min_profit_eur:
-                gone.append((o, f"bid €{md.highest_bid:.0f} -> €{profit:+.2f}"))
-                continue
-            live.append((profit, o, cur["price"], md, size_ok))
+            o.retail = confirmed
+            live.append((profit, o, confirmed.price, checked, True))
     finally:
+        for scraper in scrapers.values():
+            await scraper.close()
         await client.close()
+        if goat is not None:
+            await goat.close()
         api_db.close()
 
     print(f"=== LIVE SELL-NOW OPPORTUNITIES: {len(live)} "
-          f"(verified against live bids just now) ===")
-    for profit, o, price, md, size_ok in sorted(live, key=lambda x: -x[0])[:args.limit]:
+          f"(retail price, stock and configured sell-now venues re-checked now) ===")
+    for profit, o, price, checked, size_ok in sorted(live, key=lambda x: -x[0])[:args.limit]:
         if o.sizeless:
             flag = "no size (single variant)"
         else:
             flag = ("size in stock" if size_ok else
                     "SIZE NOT IN STOCK" if size_ok is False else
                     "size stock UNKNOWN")
-        where = "—" if o.sizeless else f"EU {o.size_label}"
-        print(f"\n  €{profit:+8.2f}  {o.stockx.title[:52]}")
+        where = "—" if o.sizeless else size_text(o)
+        print(f"\n  €{profit:+8.2f}  {o.title[:52]}")
         print(f"            {where} @ {o.retail.retailer} €{price:.2f}"
-              f" | live bid €{md.highest_bid:.0f} | {flag}")
+              f" | {flag}")
+        print("            " + checked.describe().replace("\n", "\n            "))
         print(f"            {o.retail.url}")
     if gone:
-        print(f"\n=== no longer viable: {len(gone)} ===")
+        print(f"\n=== not confirmed / below profit floor: {len(gone)} ===")
         for o, why in gone[:args.limit]:
-            size = "—" if o.sizeless else f"EU {o.size_label}"
-            print(f"  {o.stockx.title[:44]:46} {size:<9} {why}")
+            size = "—" if o.sizeless else size_text(o)
+            print(f"  {o.title[:44]:46} {size:<9} {why}")
     open_reviews = ro.execute(
         "SELECT COUNT(*) FROM review_queue WHERE resolved=0").fetchone()[0]
     if open_reviews:
@@ -404,8 +623,8 @@ def _print_stored(rows, ro, limit: int) -> None:
         try:
             p = _json.loads(r["payload_json"])
             sn = (p.get("sell_now") or {}).get("profit")
-            size = f"EU {p['size_label']} " if p.get("size_label") else ""
-            label = (f"{p['stockx'].get('title')} {size}@ "
+            size = f"{p.get('size_system') or 'EU'} {p['size_label']} " if p.get("size_label") else ""
+            label = (f"{(p.get('stockx') or {}).get('title') or p['retail']['name']} {size}@ "
                      f"{p['retail']['retailer']} €{p['retail']['price']:.0f}")
         except Exception:
             sn, label = None, r["key"]
@@ -414,19 +633,12 @@ def _print_stored(rows, ro, limit: int) -> None:
 
 
 async def _cmd_watch(args) -> int:
-    """Watch one variant you have already bought.
-
-    Different job from `scan`: that hunts for things to buy, this babysits a
-    position you are already exposed on. The dangerous case for an owned pair
-    is the bid QUIETLY DISAPPEARING between purchase and delivery — you cannot
-    ship what has not arrived, so the sale window can close while the item is
-    still in transit. Silence must not read as "still fine", so this reports
-    the bid going away as loudly as it reports it moving.
-    """
+    """Watch both sell-now exits for an owned item; API failure stays UNKNOWN."""
+    import json
     from datetime import datetime, timezone
-
-    from .models import MarketData
-    from .profit import scenarios
+    from .models import StockXProduct
+    from .stockx.catalog import _product_from_search_hit
+    from .venues import check_sell_now, watch_changed
 
     cfg = load_config(args.config)
     secrets = Secrets()
@@ -434,104 +646,51 @@ async def _cmd_watch(args) -> int:
         log.error("STOCKX_* credentials missing in .env")
         return 2
     db = Database(cfg.db_file)
-    client, _, _ = _build_stockx(cfg, secrets, db)
-    notifier: Notifier = _build_notifier(cfg, secrets, args.dry_run)
+    client, resolver, provider = _build_stockx(cfg, secrets, db)
+    goat = _build_goat(cfg, secrets, db)
+    notifier = _build_notifier(cfg, secrets, args.dry_run)
     name = args.label or args.variant[:8]
-
+    state_key = f"{'preview:' if args.dry_run else ''}watch:v2:{args.variant}"
+    raw = db.kv_get(state_key)
+    previous = json.loads(raw) if raw else None
     deadline = None
     if args.until:
-        # A bare date means "through the END of that day". Parsing it as
-        # midnight would stop the watch at 00:00 on the delivery date — before
-        # the parcel arrives, which is exactly when you still need it running.
         parsed = datetime.fromisoformat(args.until)
         if parsed.hour == parsed.minute == parsed.second == 0:
             parsed = parsed.replace(hour=23, minute=59, second=59)
         deadline = parsed.replace(tzinfo=timezone.utc)
-
-    def breakeven(bid: float) -> float:
-        sn, _ = scenarios(args.paid,
-                          MarketData(variant_id=args.variant, currency="EUR",
-                                     highest_bid=bid), cfg.profit, cfg.vat)
-        return sn.profit if sn else float("-inf")
-
-    state_key = f"watch:{args.variant}"
-    last_raw = db.kv_get(state_key)
-    # None = never watched before; "" = watched, and there was no bid. Only the
-    # second is a real transition worth announcing, so a first run records a
-    # baseline silently instead of pinging you about a bid you already know about.
-    first_run = last_raw is None
-    last_bid: Optional[float] = float(last_raw) if last_raw else None
-    log.info("watching %s — paid €%.2f, checking every %dmin%s",
-             name, args.paid, args.every,
-             f", until {args.until}" if args.until else "")
-
     try:
+        sx = db.stockx_product_by_id(args.product)
+        if sx is None:
+            body = await client.get_product(args.product)
+            sx = _product_from_search_hit(body) if body else StockXProduct(product_id=args.product)
+        variants = await resolver.variants(args.product)
+        variant = next((v for v in variants if v.variant_id == args.variant), None)
+        if variant is None:
+            log.error("variant does not belong to the given product")
+            return 2
         while True:
             if deadline and datetime.now(timezone.utc) >= deadline:
-                log.info("watch window for %s ended", name)
                 return 0
-            try:
-                rows = await client.get_product_market_data(args.product,
-                                                            cfg.stockx.currency)
-            except StockXAPIError as e:
-                log.warning("market data failed for %s: %s", name, e.message)
-                await asyncio.sleep(args.every * 60)
-                continue
-
-            bid = None
-            for row in rows:
-                if row.get("variantId") == args.variant:
-                    raw = row.get("highestBidAmount")
-                    bid = float(raw) if raw not in (None, "", "null") else None
-                    break
-
-            msg = None
-            if first_run:
-                log.info("%s: baseline bid %s (profit %s)", name,
-                         f"€{bid:.0f}" if bid is not None else "none",
-                         f"€{breakeven(bid):+.2f}" if bid is not None else "n/a")
-                first_run = False
-            elif bid is None and last_bid is not None:
-                msg = (f"🔴 BID GONE — {name}\n"
-                       f"The €{last_bid:.0f} bid has disappeared. There is now no "
-                       f"live bid on your size.\n"
-                       f"You paid €{args.paid:.2f}. Sell-now is not available; "
-                       f"you would have to list at ask and wait.")
-            elif bid is not None and last_bid is None:
-                msg = (f"🟢 BID BACK — {name}\n"
-                       f"A live bid of €{bid:.0f} exists again → "
-                       f"profit €{breakeven(bid):+.2f} if you sell now.")
-            elif bid is not None and last_bid is not None:
-                delta = bid - last_bid
-                if abs(delta) >= args.move:
-                    arrow = "📈" if delta > 0 else "📉"
-                    msg = (f"{arrow} BID MOVED — {name}\n"
-                           f"€{last_bid:.0f} → €{bid:.0f} ({delta:+.0f})\n"
-                           f"Sell-now profit is now €{breakeven(bid):+.2f} "
-                           f"on your €{args.paid:.2f} cost.")
-                elif breakeven(bid) < 0 <= breakeven(last_bid):
-                    msg = (f"⚠️ UNDERWATER — {name}\n"
-                           f"Bid €{bid:.0f} no longer covers your €{args.paid:.2f} "
-                           f"cost after fees (profit €{breakeven(bid):+.2f}).")
-
-            if msg:
-                if not await notifier.send(msg):
-                    log.warning("watch alert delivery failed; will retry next check")
-                else:
-                    last_bid = bid
-                    db.kv_set(state_key, "" if bid is None else str(bid))
+            checked = await check_sell_now(sx, variant, args.paid, cfg, provider, goat)
+            current = checked.state()
+            if previous is not None and watch_changed(previous, current, args.move):
+                message = f"🔎 SELL-NOW UPDATE — {name}\nPaid €{args.paid:.2f}\n" + checked.describe()
+                if not await notifier.send(message):
+                    log.warning("watch delivery failed; retaining previous state for retry")
+                    await asyncio.sleep(args.every * 60)
+                    continue
             else:
-                last_bid = bid
-                db.kv_set(state_key, "" if bid is None else str(bid))
-                log.info("%s: bid %s (profit %s) — no change worth reporting",
-                         name,
-                         f"€{bid:.0f}" if bid is not None else "none",
-                         f"€{breakeven(bid):+.2f}" if bid is not None else "n/a")
-
+                log.info("%s: %s", name, checked.describe().replace("\n", "; "))
+            previous = current
+            db.kv_set(state_key, json.dumps(current))
             await asyncio.sleep(args.every * 60)
     finally:
         await client.close()
+        if goat is not None:
+            await goat.close()
         await notifier.close()
+        db.close()
 
 
 async def _cmd_sold(args) -> int:
@@ -548,8 +707,19 @@ async def _cmd_sold(args) -> int:
     db = Database(cfg.db_file)
 
     predicted = None
+    venue = getattr(args, "venue", "stockx")
     if args.bid:
-        sn, _ = scenarios(args.paid,
+        if venue == "goat":
+            from .profit import alias_breakdown
+            try:
+                sn = alias_breakdown(args.bid, args.paid, cfg.alias, cfg.vat,
+                                     getattr(args, "usd_to_eur", None))
+            except ValueError as e:
+                log.error("%s; supply --usd-to-eur (net rate) or omit --bid", e)
+                db.close()
+                return 2
+        else:
+            sn, _ = scenarios(args.paid,
                           MarketData(variant_id=args.variant or "x",
                                      currency="EUR", highest_bid=args.bid),
                           cfg.profit, cfg.vat)
@@ -559,10 +729,10 @@ async def _cmd_sold(args) -> int:
         retailer=args.retailer, style_code=args.code, title=args.title,
         size_label=args.size, variant_id=args.variant, paid_eur=args.paid,
         bid_eur=args.bid, payout_eur=args.payout,
-        predicted_payout=predicted, note=args.note)
+        predicted_payout=predicted, note=args.note, venue=venue)
 
     profit = args.payout - args.paid
-    print(f"logged sale #{row_id}: {args.title or args.code or '?'}")
+    print(f"logged sale #{row_id} on {venue}: {args.title or args.code or '?'}")
     print(f"  paid    €{args.paid:.2f}")
     if args.bid:
         print(f"  sold at €{args.bid:.2f} bid")
@@ -574,7 +744,7 @@ async def _cmd_sold(args) -> int:
               + ("  (model OPTIMISTIC)" if gap < 0 else "  (model conservative)"
                  if gap > 0 else ""))
 
-    sales = db.sales()
+    sales = [s for s in db.sales() if s["venue"] == venue]
     if len(sales) > 1:
         gaps = [s["payout_eur"] - s["predicted_payout"] for s in sales
                 if s["predicted_payout"] is not None]
@@ -611,6 +781,11 @@ async def _cmd_status(args) -> int:
     print(f"review queue (open)     : {n('SELECT COUNT(*) FROM review_queue WHERE resolved=0')}")
     print(f"API requests last 24h   : {db.api_requests_last_24h()} / "
           f"{cfg.stockx.daily_request_budget}")
+    print(f"GOAT products matched   : {n('SELECT COUNT(*) FROM goat_products WHERE found=1')}"
+          f" (of {n('SELECT COUNT(*) FROM goat_products')} looked up)")
+    budget = cfg.goat.daily_credit_budget
+    print(f"Packet credits last 24h : {db.goat_api_credits_last_24h():g} / "
+          + (f"{budget:g}" if budget is not None else "unlimited"))
     rows = c.execute("SELECT * FROM scan_log ORDER BY started_at DESC LIMIT 5").fetchall()
     if rows:
         print("recent scans:")
@@ -670,6 +845,20 @@ def main(argv: list[str] | None = None) -> int:
                        help="also fetch market data")
     p_res.set_defaults(func=_cmd_resolve)
 
+    p_goat = sub.add_parser(
+        "goat", help="match one style code and inspect Alias EU Sell Now bids "
+                     "(read-only Packet diagnostic; up to ~2.5 credits)")
+    p_goat.add_argument("code")
+    p_goat.add_argument("--compare", action="store_true",
+                        help="also show StockX bids per size beside GOAT offers")
+    p_goat.add_argument("--raw-chars", type=int, default=1500,
+                        help="how much of the raw offers body to print")
+    p_goat.set_defaults(func=_cmd_goat)
+
+    p_public = sub.add_parser("goat-public", help="read-only public EE/USD Top Offer diagnostic; no alerts")
+    p_public.add_argument("product_id", help="exact numeric GOAT product template ID")
+    p_public.set_defaults(func=_cmd_goat_public)
+
     p_status = sub.add_parser("status", help="DB / budget overview")
     p_status.set_defaults(func=_cmd_status)
 
@@ -692,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     p_review.set_defaults(func=_cmd_review)
 
     p_watch = sub.add_parser(
-        "watch", help="watch the live bid on ONE variant you already own "
+        "watch", help="watch StockX and GOAT on ONE variant you already own "
                       "(alerts when it moves, drops below your floor, or vanishes)")
     p_watch.add_argument("--variant", required=True,
                          help="StockX variant id (from an alert payload)")
@@ -707,7 +896,7 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--until", default=None,
                          help="stop after this UTC date, e.g. 2026-08-10")
     p_watch.add_argument("--move", type=float, default=10.0,
-                         help="EUR change in the bid worth telling you about")
+                         help="EUR change in net profit worth telling you about")
     p_watch.add_argument("--dry-run", action="store_true",
                          help="print to console instead of Discord")
     p_watch.set_defaults(func=_cmd_watch)
@@ -717,9 +906,12 @@ def main(argv: list[str] | None = None) -> int:
     p_sold.add_argument("--paid", type=float, required=True,
                         help="landed cost you actually paid, EUR")
     p_sold.add_argument("--payout", type=float, required=True,
-                        help="what StockX actually paid you, EUR")
+                        help="what the sale venue actually paid you, EUR")
     p_sold.add_argument("--bid", type=float, default=None,
                         help="the bid you sold into, EUR")
+    p_sold.add_argument("--venue", choices=("stockx", "goat"), default="stockx")
+    p_sold.add_argument("--usd-to-eur", type=float, default=None,
+                        help="net USD->EUR rate including conversion costs, for a GOAT prediction")
     p_sold.add_argument("--retailer", default="")
     p_sold.add_argument("--code", default="", help="style code")
     p_sold.add_argument("--title", default="")

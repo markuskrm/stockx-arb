@@ -6,14 +6,11 @@ import asyncio
 import logging
 from abc import ABC, abstractmethod
 from typing import Optional
-from urllib.parse import quote_plus
 
 import httpx
 
 from .config import Secrets
-from .matching import region_marker
-from .models import Opportunity, ProfitBreakdown
-from .profit import alias_breakeven_price
+from .models import Opportunity
 
 log = logging.getLogger(__name__)
 
@@ -21,114 +18,60 @@ TELEGRAM_MSG_LIMIT = 4096
 DISCORD_MSG_LIMIT = 2000
 
 
-def _fmt_scenario(b: ProfitBreakdown | None, tag: str) -> str:
-    if b is None:
-        return f"{tag}: no market side available"
-    return (f"{tag}: sale €{b.sale_price:.0f} → payout €{b.payout:.2f} → "
-            f"profit €{b.profit:+.2f} ({b.margin_pct * 100:+.0f}%)")
-
-
-def _alias_line(o: Opportunity, cfg) -> Optional[str]:
-    """Alias has no API, so give the human the exact number to beat and a link
-    to check it in seconds."""
-    if cfg is None or not cfg.alias.enabled:
-        return None
-    best = o.sell_now or o.list_ask
-    if best is None:
-        return None
-    need = alias_breakeven_price(best.payout, cfg.alias)
-    if need is None:
-        return None
-    query = quote_plus(o.retail.style_code or o.stockx.title or "")
-    return (f"Alias: needs ≥ €{need:.0f} to beat StockX's €{best.payout:.2f} "
-            f"payout — check: https://www.goat.com/search?query={query}")
-
-
 def size_text(o: "Opportunity") -> str:
-    """The size as the RETAILER labels it, plus the other system for the
-    StockX side. A US-labelled '10' used to print as 'EU 10' — a size that
-    does not exist — which sent the buyer looking for the wrong thing."""
-    system = (getattr(o, "size_system", None) or "EU").upper()
+    """Show the retailer's size system, with exact known conversions only."""
+    system = (o.size_system or "EU").upper()
     if system == "US":
         eu = (o.variant.conversions or {}).get("eu") if o.variant else None
+        if eu and not eu.upper().startswith("EU"):
+            eu = f"EU {eu}"
         return f"US {o.size_label}" + (f" ({eu})" if eu else "")
-    if system == "EU":
-        return f"EU {o.size_label} / US {o.us_size}"
-    # letter / UK / unknown: show the label as-is, add US only if it differs
     extra = f" / US {o.us_size}" if o.us_size and o.us_size != o.size_label else ""
-    return f"{system} {o.size_label}{extra}" if system not in ("LETTER",)         else f"{o.size_label}{extra}"
+    if system == "EU":
+        return f"EU {o.size_label}" + (f" / US {o.us_size}" if o.us_size else "")
+    return f"{system} {o.size_label}{extra}" if system != "LETTER" else f"{o.size_label}{extra}"
 
 
 def format_opportunity(o: Opportunity, reason: str, cfg=None) -> str:
-    """Skimmable act-now message (plain text; Telegram-safe after escaping)."""
-    m = o.market
-    liq_bits = [
-        f"bid €{m.highest_bid:.0f}" if m.highest_bid is not None else "bid —",
-        f"ask €{m.lowest_ask:.0f}" if m.lowest_ask is not None else "ask —",
-    ]
-    if m.last_sale is not None:
-        liq_bits.append(f"last €{m.last_sale:.0f}")
-    if m.sales_72h is not None:
-        liq_bits.append(f"{m.sales_72h} sold/72h")
-    if m.num_bids is not None:
-        liq_bits.append(f"{m.num_bids} bids")
+    """Only profitable live exits get a price/profit line and selling link.
 
-    flag = "⚡ SELL NOW" if (o.sell_now and o.sell_now.profit > 0) else "📈"
-    header = f"{flag} {o.stockx.title or o.retail.name}"
+    GOAT eligibility belongs to the model's verification gate; the formatter
+    must never revive a provider estimate or a historical/list-ask scenario.
+    GOAT's original offer stays in USD; comparable net profits stay in EUR.
+    """
+    header = o.title
     if reason != "new":
-        header += f"  [{reason}]"
-
+        header += f" [{reason}]"
     if o.sizeless:
-        # single-variant product (Lego, cards, electronics, watches): there is
-        # no size, so the only thing to state is the code and the condition
-        # StockX will authenticate against
-        size_line = (f"{o.retail.style_code or '?'} · one variant, no size"
-                     + (f" · {o.retail.category}" if o.retail.category else "")
-                     + (f" · {marker}" if (marker := region_marker(o.stockx.title))
-                        else "")
-                     + " · StockX authenticates these SEALED")
-    elif o.retail.size_stock_unverified:
-        # never assert a size we can't verify: the size named is only the best
-        # live-bid candidate among the labels the retailer lists — whether THAT
-        # size is in stock is unknown until the human checks (audit 0.1)
-        size_line = (f"{o.retail.style_code or '?'} · best-bid candidate: "
-                     f"{size_text(o)} — "
-                     "⚠ IN-STOCK STATUS UNKNOWN, verify size on page")
+        size = "suuruseta · SEALED (avamata)"
     else:
-        size_line = f"{o.retail.style_code or '?'} · size {size_text(o)}"
-    lines = [
-        header,
-        size_line,
-        f"Retail: {o.retail.retailer} €{o.retail.price:.2f}"
-        + (f" −{o.retail.discount_pct*100:.0f}%" if o.retail.discount_pct else "")
-        + (f" −{o.retail.sale_discount_pct*100:.0f}% sale promo"
-           if (o.retail.on_sale and o.retail.sale_discount_pct) else "")
-        + (f" +€{o.retail.extra_cost_eur:.2f} ship" if o.retail.extra_cost_eur else "")
-        + (f" = €{o.landed_cost:.2f} to you"
-           if (o.retail.discount_pct or o.retail.extra_cost_eur) else "")
-        + ("" if o.retail.price_verified else " (grid price, verify)"),
-    ]
-    if o.prefer_note:
-        lines.append(f"⭐ {o.prefer_note}")
-    if o.retail.buy_note:
-        lines.append(f"📦 {o.retail.buy_note}")
-    if o.retail.stock_note:
-        lines.append(f"⚠ {o.retail.stock_note}")
-    lines += [
-        _fmt_scenario(o.sell_now, "Sell now"),
-        _fmt_scenario(o.list_ask, "List @ ask"),
-        "Liquidity: " + " / ".join(liq_bits),
-        f"Confidence {o.match_confidence:.2f}"
-        + ("" if o.sizeless
-           else " · size ✅ barcode-exact" if o.size_match_method == "barcode"
-           else " · size via size chart")
-        + f" · score {o.score:.0f}"
-        + (f" · ~{o.est_days_to_clear}d to clear" if o.est_days_to_clear else ""),
-        f"BUY: {o.retail.url}",
-        f"StockX: {o.stockx.url}",
-    ]
-    if (alias := _alias_line(o, cfg)):
-        lines.append(alias)
+        size = size_text(o)
+        if o.retail.size_stock_unverified:
+            size += " · laoseis kinnitamata; kontrolli seda suurust"
+    lines = [header, f"Suurus: {size}",
+             f"Tootekood: {o.retail.style_code or (o.stockx.style_id if o.stockx else None) or '—'}",
+             f"Ostuhind: €{o.landed_cost:.2f}"]
+    # Essential purchase constraints cannot be lost in a shorter alert.
+    if not o.retail.price_verified:
+        lines[-1] += " (kontrolli tootelehel)"
+    for note in (o.retail.buy_note, o.retail.stock_note):
+        if note:
+            lines.append(note)
+    venues = []
+    if o.stockx is not None and o.sell_now is not None and o.sell_now.profit > 0:
+        venues.append(("StockX", o.sell_now, f"€{o.sell_now.sale_price:.2f}", o.stockx.url))
+    g = o.goat_sell_now
+    if (g is not None and g.profit > 0 and o.goat is not None
+            and o.goat.quote.matches_market and o.goat.quote.offer_usd is not None):
+        venues.append(("GOAT", g, f"${o.goat.quote.offer_usd:.2f}", o.goat.product.url))
+    for name, result, price, url in venues:
+        lines.append(f"{name}: müügihind {price} · netokasum €{result.profit:+.2f}")
+    if len(venues) > 1:
+        best_profit = max(row[1].profit for row in venues)
+        best = [row[0] for row in venues if row[1].profit == best_profit]
+        lines.append("Suurim kasum: " + " / ".join(best))
+    lines.append(f"Osta: {o.retail.url}")
+    lines.extend(f"Müü {name}: {url}" for name, _, _, url in venues)
     return "\n".join(lines)
 
 

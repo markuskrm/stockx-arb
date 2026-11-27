@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 import yaml
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,9 +13,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
+def data_dir() -> Path:
+    """Local by default; Railway mounts durable state at ARB_DATA_DIR."""
+    return Path(os.environ.get("ARB_DATA_DIR", str(PROJECT_ROOT)))
+
+
 class Secrets(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=PROJECT_ROOT / ".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=os.environ.get("ARB_ENV_FILE", PROJECT_ROOT / ".env"), env_file_encoding="utf-8", extra="ignore"
     )
 
     stockx_api_key: str = ""
@@ -24,6 +30,11 @@ class Secrets(BaseSettings):
     discord_webhook_url: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    packet_api_key: str = ""
+
+    @property
+    def packet_configured(self) -> bool:
+        return bool(self.packet_api_key) and not self.packet_api_key.startswith("PASTE_")
 
     @property
     def stockx_configured(self) -> bool:
@@ -51,18 +62,59 @@ class ProfitConfig(BaseModel):
 class AliasConfig(BaseModel):
     """Alias (GOAT's seller app) as a second sale venue.
 
-    Alias has no public API and its pages sit behind bot protection, so we
-    cannot read its prices automatically without evasion — which this project
-    does not do. Instead we model its fees, so every alert can state the price
-    Alias would have to pay to beat the StockX payout, plus a link to check it
-    by hand in seconds. Fees verified 2026-07-27 (alias.org/fees).
+    Fees for the Alias EU Sell Now bid (see GoatConfig). Estonia seller fee,
+    commission and cashout verified 2026-11-20 against alias.org/fees.
     """
 
     enabled: bool = True
     commission_pct: float = 0.095   # seller rating >= 90 (everyone starts at 90)
     cashout_pct: float = 0.029      # ACH / PayPal withdrawal
-    seller_fee_eur: float = 5.0     # region-dependent flat fee — CHECK YOURS
-    shipping_eur: float = 7.0       # your cost to get it to their hub
+    seller_fee_usd: float = Field(default=12.0, ge=0)  # Estonia, prepaid label
+    seller_fee_eur: Optional[float] = Field(default=None, ge=0)  # explicit legacy override
+    shipping_eur: float = Field(default=0.0, ge=0)  # extra costs only; label included
+
+
+class GoatConfig(BaseModel):
+    """Live GOAT offers (= bids you can sell into on Alias) via Packet (pckt.sh).
+
+    Only active when PACKET_API_KEY is set. One /v1/alias/prices call returns
+    provider-reported prices for every size and costs 1 credit; the
+    USD->EUR rate costs 0.5 and is cached. Plans: Developer 50 000 credits a
+    month (~1 600/day, 4 req/s), Business 150 000 (~4 900/day, 10 req/s).
+    Only validated EU/new/good-box highest_offer_cents with fresh response
+    metadata qualify. Region 2 includes Estonia (Packet support, 2026-11-20).
+    GOAT buyer-facing bids are not a required Alias seller price comparator.
+    Every failure here degrades to StockX-only pricing.
+    """
+
+    enabled: bool = False  # explicit opt-in; checked-in deployment config enables it
+    # Business policy, not a geolocation default. Reject another/unknown region
+    # at verification; never assume Packet's edge location establishes it.
+    country_code: Literal["EE"] = Field(default="EE", frozen=True)
+    offer_currency: Literal["USD"] = Field(default="USD", frozen=True)
+    # api.pckt.sh routes to the nearest edge (UK for Estonia). Packet also
+    # runs va.edge.api.pckt.sh (Ashburn) and kr.edge.api.pckt.sh (Seoul).
+    base_url: str = "https://api.pckt.sh"
+    daily_credit_budget: Optional[float] = Field(default=None, ge=0)  # None = no local credit cap
+    discovery_budget_fraction: float = Field(default=0.8, gt=0, lt=1)
+    # Only applies when an explicit local credit budget is configured.
+    min_request_interval_s: float = 1.05  # Free plan is 1 req/s; paid go faster
+    # Legacy configuration retained for compatibility; never gates GOAT coverage.
+    check_within_eur: float = 60.0
+    refresh_minutes_hot: int = 30      # profitable stocked size; confirmation is fresher
+    refresh_minutes_warm: int = 360    # near profitability
+    refresh_minutes_cold: int = 1440   # far from profitability; still checked repeatedly
+    refresh_minutes_nobid: int = 1440  # no live offer; never remove from monitoring
+    confirmation_max_age_seconds: int = Field(default=60, ge=0, le=120)
+    negative_cache_days: int = 7       # StockX product with no GOAT match
+    # Alias prices are USD. Converted at a live rate (cached this long), less
+    # what your bank / PayPal takes converting the USD payout to EUR.
+    fx_refresh_minutes: int = 360
+    fx_spread_pct: float = 0.02
+    # Backstop: an offer above this multiple of the product's StockX
+    # reference price (MSRP / ask / bid, whichever is highest) is treated as
+    # a data error and dropped.
+    max_offer_vs_reference: float = 4.0
 
 
 class VatConfig(BaseModel):
@@ -76,7 +128,7 @@ class FilterConfig(BaseModel):
     min_profit_eur: float = 25.0
     require_live_bid: bool = True   # gate profit on the sell-now (highest bid)
                                     # payout; ask-only spreads never alert
-    max_retail_price_eur: float = 500.0
+    max_retail_price_eur: Optional[float] = Field(default=None, gt=0)
     alert_min_confidence: float = 0.90
     # Price-sanity backstop against scraper parse errors. StockX reports the
     # manufacturer's retail price for ~96% of products; a retail listing below
@@ -134,6 +186,7 @@ class NotificationsConfig(BaseModel):
 
 class RetailerConfig(BaseModel):
     enabled: bool = True
+    catalog_api: bool = False
     scan_interval_minutes: int = 30
     request_delay_seconds: float = 2.5
     # Landed-cost realism: anything that isn't a plain "order it, it arrives"
@@ -161,32 +214,53 @@ class RetailerConfig(BaseModel):
     # sitemap-driven retailers: how many backlog products to (re)visit per scan
     # (fresh/sale listings are always visited on top of this)
     sitemap_slice_per_scan: int = 120
-    sitemap_refresh_hours: int = 24
+    sitemap_refresh_hours: float = Field(default=24, gt=0)
     # slug substrings worth scanning (empty = everything); used by big-catalog
     # retailers to skip swim caps and yoga mats
     slug_filters: list[str] = Field(default_factory=list)
     graphql_batch_size: int = 40
 
 
+class RetentionConfig(BaseModel):
+    market_history_days: int = Field(default=90, ge=1)
+    scan_log_days: int = Field(default=90, ge=1)
+
+
+class InventoryConfig(BaseModel):
+    enabled: bool = False
+    stock_batch: int = Field(default=12, ge=1, le=100)
+    market_batch: int = Field(default=100, ge=1, le=2000)
+    stock_refresh_minutes: int = Field(default=60, ge=1)
+    bid_refresh_minutes: int = Field(default=30, ge=1)
+    hot_bid_minutes: int = Field(default=5, ge=1)
+    retry_minutes: int = Field(default=15, ge=1)
+    idle_seconds: int = Field(default=5, ge=1)
+
+
 class AppConfig(BaseModel):
     db_path: str = "state.db"
     profit: ProfitConfig = ProfitConfig()
     alias: AliasConfig = AliasConfig()
+    goat: GoatConfig = GoatConfig()
     vat: VatConfig = VatConfig()
     filters: FilterConfig = FilterConfig()
     alerts: AlertConfig = AlertConfig()
     stockx: StockXConfig = StockXConfig()
     notifications: NotificationsConfig = NotificationsConfig()
+    retention: RetentionConfig = RetentionConfig()
+    inventory: InventoryConfig = InventoryConfig()
     retailers: dict[str, RetailerConfig] = Field(default_factory=dict)
 
     @property
     def db_file(self) -> Path:
-        p = Path(self.db_path)
+        p = Path(os.environ.get("ARB_DB_PATH", self.db_path))
         return p if p.is_absolute() else PROJECT_ROOT / p
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
-    cfg_path = Path(path) if path else PROJECT_ROOT / "config.yaml"
+    cfg_path = Path(path or os.environ.get("ARB_CONFIG_PATH", PROJECT_ROOT / "config.yaml"))
+    if path is None and not cfg_path.exists():
+        cfg_path = PROJECT_ROOT / "config.yaml"
     if cfg_path.exists():
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     else:
