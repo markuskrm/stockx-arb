@@ -6,3 +6,6 @@ truststore>=0.10.5
 
 # dev/test only
 pytest>=9.0.3
+
+# Private S3-compatible recovery copies.
+boto3==1.44.12

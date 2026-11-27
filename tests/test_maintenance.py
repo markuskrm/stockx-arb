@@ -134,3 +134,40 @@ def test_interrupted_notification_is_not_automatically_retried(runtime, monkeypa
     assert ops.start("test_notification", "interrupted-001")["status"] == "interrupted"
     assert not sends
 
+
+
+def test_monitor_token_is_read_only_and_cannot_export_secrets_or_send(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    monkeypatch.setenv("ARB_MONITOR_TOKEN", "private-monitor-only-token")
+    with server_for(runtime, monkeypatch) as server:
+        headers = {"Authorization": "Bearer private-monitor-only-token"}
+        assert request(server, "GET", "/api/ops/health", auth=False, **headers)[0] == 200
+        assert request(server, "GET", "/api/ops/backup?id=backup-range-001", auth=False, **headers)[0] == 401
+        assert request(server, "POST", "/api/ops/test_notification", auth=False,
+                       **headers, **{"X-Arb-Operation": "confirmed", "Idempotency-Key": "not-allowed-001"})[0] == 401
+        assert request(server, "GET", "/api/ops/health", auth=False,
+                       Authorization="Bearer wrong")[0] == 401
+
+
+def test_approved_reede_pause_changes_only_configuration_and_retains_inventory(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    import yaml
+    from arb.config import AppConfig
+    raw = {"retailers": {"reede": {"enabled": True}, "ballzy": {"enabled": True}},
+           "stockx": {"daily_request_budget": 12345}}
+    runtime.cfg = AppConfig.model_validate(raw)
+    path = runtime.directory/"config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    db = Database(runtime.cfg.db_file)
+    db.conn.execute("INSERT INTO inventory_state(retailer,url,product_key) VALUES (?,?,?)",
+                    ("reede","https://reede.ee/example","CODE"))
+    db.conn.commit()
+    db.close()
+    result = runtime.maintenance._pause_reede()
+    after = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert not after["retailers"]["reede"]["enabled"]
+    assert after["retailers"]["ballzy"]["enabled"]
+    assert after["stockx"]["daily_request_budget"] == 12345
+    assert result["inventory_rows_retained"] == 1 and result["restart_required"]
+    with closing(sqlite3.connect(runtime.cfg.db_file)) as conn:
+        assert conn.execute("SELECT count(*) FROM opportunities").fetchone()[0] == 1

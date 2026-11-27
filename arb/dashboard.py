@@ -513,6 +513,13 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
 
     class Handler(BaseHTTPRequestHandler):
         def _authorized(self):
+            monitor_token = os.environ.get("ARB_MONITOR_TOKEN", "")
+            if (self.command == "GET" and monitor_token
+                    and urlsplit(self.path).path in {"/api/ops/health", "/api/stats"}
+                    and self.headers.get("Authorization", "").startswith("Bearer ")):
+                supplied = self.headers["Authorization"].removeprefix("Bearer ")
+                if hmac.compare_digest(supplied.encode(), monitor_token.encode()):
+                    return True
             if not password:
                 return True
             try:
@@ -543,6 +550,9 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
             if runtime is not None and self.path == "/migration":
                 from .railway_runtime import MIGRATION_PAGE
                 self._send(MIGRATION_PAGE.encode(), "text/html; charset=utf-8")
+                return
+            if runtime is not None and self.path == "/api/ops/health":
+                self._send(json.dumps(runtime.maintenance.health()).encode(), "application/json")
                 return
             if runtime is not None and urlsplit(self.path).path == "/api/ops/status":
                 try:

@@ -16,7 +16,7 @@ import time
 import zipfile
 
 JOB_ID = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
-ACTIONS = frozenset({"backup", "verify_providers", "test_notification"})
+ACTIONS = frozenset({"backup", "verify_providers", "test_notification", "pause_reede"})
 
 
 def stamp():
@@ -99,6 +99,8 @@ class Maintenance:
         try:
             if result["action"] == "backup":
                 result["result"] = self._backup(result["id"])
+            elif result["action"] == "pause_reede":
+                result["result"] = self._pause_reede()
             else:
                 result["result"] = asyncio.run(
                     self._providers() if result["action"] == "verify_providers" else self._notification())
@@ -123,16 +125,29 @@ class Maintenance:
         env_path = Path(os.environ.get("ARB_ENV_FILE", str(self.runtime.directory / ".env")))
         if not cfg_path.is_file() or not env_path.is_file():
             raise ValueError("Recovery configuration missing")
-        # DB + worst-case ZIP + margin; never fill the production volume.
+        # Remove only local duplicates already verified in independent storage.
+        # The remote recovery objects and operation manifests remain intact.
+        for previous in self.directory.glob("*.json"):
+            try:
+                state = json.loads(previous.read_text(encoding="utf-8"))
+                if state.get("result", {}).get("storage", {}).get("success"):
+                    (self.directory / (state["id"] + ".zip")).unlink(missing_ok=True)
+            except (OSError, ValueError, KeyError):
+                continue
+        # Use disposable container scratch when the persistent volume is tight.
+        # The final archive is moved to /data only after its exact size is known.
         needed = db_path.stat().st_size * 2 + 256 * 1024**2
-        if shutil.disk_usage(self.directory).free < needed:
+        scratch = self.directory
+        if shutil.disk_usage(scratch).free < needed:
+            scratch = Path(tempfile.gettempdir())
+        if shutil.disk_usage(scratch).free < needed:
             raise ValueError("Insufficient backup scratch space")
         destination = self.directory / (job_id + ".zip")
         deadline = time.monotonic() + 600
         def progress(*_):
             if time.monotonic() > deadline:
                 raise TimeoutError("Backup deadline reached")
-        with tempfile.TemporaryDirectory(prefix="backup-", dir=self.directory) as work:
+        with tempfile.TemporaryDirectory(prefix="stockx-backup-", dir=scratch) as work:
             work = Path(work)
             snapshot = work / "state.db"
             with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
@@ -150,11 +165,22 @@ class Maintenance:
             with archive.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(block)
-            os.chmod(archive, 0o600)
-            os.replace(archive, destination)
-        return {"sha256": digest.hexdigest(), "bytes": destination.stat().st_size,
-                "snapshot_at": stamp(), "baseline": baseline,
-                "contents": ["state.db", ".env", "config.yaml"]}
+            if shutil.disk_usage(self.directory).free < archive.stat().st_size + 256 * 1024**2:
+                raise ValueError("Insufficient space for completed recovery archive")
+            incoming = destination.with_suffix(".incoming")
+            try:
+                shutil.copyfile(archive, incoming)
+                os.chmod(incoming, 0o600)
+                os.replace(incoming, destination)
+            finally:
+                incoming.unlink(missing_ok=True)
+        result = {"sha256": digest.hexdigest(), "bytes": destination.stat().st_size,
+                  "snapshot_at": stamp(), "baseline": baseline,
+                  "contents": ["state.db", ".env", "config.yaml"]}
+        from . import recovery_storage
+        if recovery_storage.configured():
+            result["storage"] = recovery_storage.upload(destination, job_id, result)
+        return result
 
     def backup_file(self, job_id):
         result = self.status(job_id)
@@ -210,3 +236,85 @@ class Maintenance:
         result["provider_reads"] = await asyncio.wait_for(provider_probes(cfg), 180)
         return result
 
+
+    def health(self):
+        completed = []
+        failed = []
+        for path in self.directory.glob("*.json"):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                if record.get("action") != "backup":
+                    continue
+                if record.get("status") == "completed":
+                    completed.append(record)
+                elif record.get("status") == "failed":
+                    failed.append(record)
+            except (OSError, ValueError):
+                continue
+        last = max(completed, key=lambda r: r["finished_at"], default=None)
+        verified_stock = []
+        if self.runtime.cfg.db_file.exists():
+            with closing(sqlite3.connect(self.runtime.cfg.db_file.as_uri()+"?mode=ro", uri=True)) as conn:
+                verified_stock = [{"retailer": row[0], "last_success_at": row[1]} for row in conn.execute(
+                    "SELECT retailer,max(stock_checked_at) FROM inventory_state "
+                    "WHERE stock_error IS NULL AND stock_checked_at IS NOT NULL GROUP BY retailer")]
+        from .recovery_storage import configured
+        return {"runtime": self.runtime.status(),
+                "verified_stock": verified_stock,
+                "automatic_backups": os.environ.get("ARB_BACKUP_AUTOMATIC") == "1",
+                "independent_storage": configured(),
+                "last_backup": ({"id": last["id"], "finished_at": last["finished_at"],
+                                 "storage_verified": bool(last["result"].get("storage", {}).get("success"))}
+                                if last else None),
+                "last_backup_failure": max((r["finished_at"] for r in failed), default=None),
+                "volume_free_bytes": shutil.disk_usage(self.runtime.directory).free}
+
+    def start_scheduler(self):
+        if os.environ.get("ARB_BACKUP_AUTOMATIC") != "1":
+            return
+        def loop():
+            while not self.runtime.stopping.wait(60):
+                if not self.runtime.imported.exists() or self.runtime.importing:
+                    continue
+                job_id = "daily-" + datetime.now(timezone.utc).strftime("%Y%m%d")
+                try:
+                    result = self.start("backup", job_id)
+                    if result.get("status") == "failed":
+                        print("BACKUP_FAILED " + job_id, flush=True)
+                except ValueError:
+                    continue  # Another bounded operation owns the lock; retry next minute.
+                if self.runtime.stopping.wait(3540):
+                    return
+        threading.Thread(target=loop, daemon=True).start()
+
+    def _pause_reede(self):
+        """One approved configuration change; never delete retailer history."""
+        import yaml
+        from .config import AppConfig
+        path = Path(os.environ.get("ARB_CONFIG_PATH", str(self.runtime.directory / "config.yaml")))
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if "reede" not in raw.get("retailers", {}):
+            raise ValueError("Reede is not configured")
+        was_enabled = raw["retailers"]["reede"].get("enabled", True)
+        raw["retailers"]["reede"]["enabled"] = False
+        AppConfig.model_validate(raw)
+        previous = self.runtime.directory / "config.before-reede-pause-20261127.yaml"
+        if not previous.exists():
+            shutil.copyfile(path, previous)
+            os.chmod(previous, 0o600)
+        incoming = path.with_suffix(".pause.tmp")
+        try:
+            incoming.write_text("# Reede paused with Markus approval, 2026-11-27.\n" +
+                                yaml.safe_dump(raw, sort_keys=False, allow_unicode=True),
+                                encoding="utf-8")
+            os.chmod(incoming, 0o600)
+            os.replace(incoming, path)
+        finally:
+            incoming.unlink(missing_ok=True)
+        self.runtime.cfg.retailers["reede"].enabled = False
+        with closing(sqlite3.connect(self.runtime.cfg.db_file.as_uri()+"?mode=ro", uri=True)) as conn:
+            inventory = conn.execute("SELECT count(*) FROM inventory_state WHERE retailer='reede'").fetchone()[0]
+            products = conn.execute("SELECT count(*) FROM retail_products WHERE retailer='reede'").fetchone()[0]
+        return {"retailer": "reede", "enabled": False, "was_enabled": bool(was_enabled),
+                "inventory_rows_retained": inventory, "product_rows_retained": products,
+                "restart_required": True}
