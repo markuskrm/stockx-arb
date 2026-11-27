@@ -20,6 +20,10 @@ import time
 from .config import Secrets, data_dir, load_config
 from .db import Database
 
+MAX_DATABASE_BYTES = 4 * 1024**3
+MAX_UPLOAD_BYTES = 1024**3
+IMPORT_DISK_RESERVE = 256 * 1024**2
+
 MIGRATION_PAGE = '''<!doctype html><html lang="et"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>StockX scanner</title><style>body{font:17px system-ui;max-width:720px;margin:60px auto;padding:20px;line-height:1.6}button,input{font:inherit;margin:10px 0;padding:8px}pre{white-space:pre-wrap}a{color:#167c52}</style>
@@ -51,10 +55,15 @@ class Runtime:
         self.imported = directory / 'migration.json'
         self.child = None
         self.lock = threading.Lock()
+        self.import_lock = threading.Lock()
+        self.importing = False
         self.last_tick = time.monotonic()
         self.stopping = threading.Event()
 
     def status(self):
+        if self.importing:
+            return {'mode': 'importing', 'database_imported': False,
+                    'database_bytes': 0, 'scanner_running': False}
         with self.lock:
             running = self.child is not None and self.child.poll() is None
             return {'mode': 'running' if running else ('starting' if self.marker.exists() else 'awaiting_migration'),
@@ -67,12 +76,22 @@ class Runtime:
                 and (self.child is None or self.child.poll() is None))
 
     def import_database(self, stream, length):
+        if not self.import_lock.acquire(blocking=False):
+            raise ValueError('Migration already in progress; check runtime status')
+        self.importing = True
+        try:
+            return self._import_database(stream, length)
+        finally:
+            self.importing = False
+            self.import_lock.release()
+
+    def _import_database(self, stream, length):
         with self.lock:
             if self.marker.exists() or self.child is not None:
                 raise ValueError('Scanner is enabled; database import is disabled')
             if self.imported.exists() or self.cfg.db_file.exists():
                 raise ValueError('Database already imported; existing state is preserved')
-            if not 16 <= length <= 1024 * 1024 * 1024:
+            if not 16 <= length <= MAX_UPLOAD_BYTES:
                 raise ValueError('Migration backup must be between 16 bytes and 1 GiB')
             temporary = self.directory / 'migration-upload.tmp'
             clean = self.directory / 'migration-clean.tmp'
@@ -93,9 +112,12 @@ class Runtime:
                     with zipfile.ZipFile(temporary) as archive:
                         if set(archive.namelist()) != {'state.db', '.env', 'config.yaml'}:
                             raise ValueError('Migration ZIP must contain state.db, .env and config.yaml only')
-                        limits = {'state.db': 1024 * 1024 * 1024, '.env': 65536, 'config.yaml': 1024 * 1024}
+                        limits = {'state.db': MAX_DATABASE_BYTES, '.env': 65536, 'config.yaml': 1024 * 1024}
                         if any(archive.getinfo(name).file_size > limit for name, limit in limits.items()):
                             raise ValueError('Migration ZIP contains an oversized file')
+                        required = archive.getinfo('state.db').file_size + IMPORT_DISK_RESERVE
+                        if shutil.disk_usage(self.directory).free < required:
+                            raise ValueError('Insufficient volume space for database import')
                         imported_env = archive.read('.env').decode('utf-8-sig')
                         imported_config = archive.read('config.yaml').decode('utf-8-sig')
                         from .config import AppConfig
@@ -112,8 +134,9 @@ class Runtime:
                     tables = {r[0] for r in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if not {'kv', 'retail_products', 'opportunities', 'api_requests'} <= tables:
                         raise ValueError('Backup does not contain the scanner database')
-                    with closing(sqlite3.connect(clean)) as target:
-                        source.backup(target)
+                # The received file is already a validated, standalone SQLite backup.
+                # Move it instead of making a second multi-gigabyte copy on the volume.
+                os.replace(database_source, clean)
                 # Apply compatible application migrations before committing the import.
                 db = Database(clean)
                 from .inventory_store import InventoryStore
@@ -158,6 +181,8 @@ class Runtime:
             return {'enabled': True}
 
     def start_scanner(self):
+        if self.importing:
+            return
         with self.lock:
             if self.child is not None or not self.marker.exists():
                 return

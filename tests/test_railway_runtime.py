@@ -154,3 +154,66 @@ def test_zip_import_preserves_live_configuration_and_credentials(runtime, tmp_pa
     assert (runtime.directory / 'config.yaml').exists()
     assert Secrets(_env_file=runtime.directory / '.env').stockx_configured
     assert not runtime.marker.exists()
+
+def test_import_keeps_status_and_supervisor_responsive(runtime, tmp_path):
+    payload = backup_bytes(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    errors = []
+
+    class SlowUpload(io.BytesIO):
+        def read(self, count=-1):
+            entered.set()
+            assert release.wait(5)
+            return super().read(count)
+
+    def upload():
+        try:
+            runtime.import_database(SlowUpload(payload), len(payload))
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=upload)
+    worker.start()
+    try:
+        assert entered.wait(3)
+        assert runtime.status()['mode'] == 'importing'
+        runtime.start_scanner()  # Must return instead of blocking the supervisor.
+        assert runtime.healthy()
+        with pytest.raises(ValueError, match='in progress'):
+            runtime.import_database(io.BytesIO(payload), len(payload))
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive() and not errors
+    assert runtime.status()['database_imported']
+
+
+def migration_zip(tmp_path):
+    import zipfile
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('state.db', backup_bytes(tmp_path))
+        z.writestr('.env', 'STOCKX_API_KEY=test-key\n')
+        z.writestr('config.yaml', 'notifications:\n  method: console\n')
+    return archive.getvalue()
+
+
+def test_zip_import_checks_expanded_size_before_extraction(runtime, tmp_path, monkeypatch):
+    payload = migration_zip(tmp_path)
+    monkeypatch.setattr('arb.railway_runtime.MAX_DATABASE_BYTES', 100)
+    with pytest.raises(ValueError, match='oversized'):
+        runtime.import_database(io.BytesIO(payload), len(payload))
+    assert not runtime.cfg.db_file.exists()
+    assert not runtime.imported.exists()
+    assert not runtime.importing
+
+
+def test_zip_import_checks_available_volume_space(runtime, tmp_path, monkeypatch):
+    payload = migration_zip(tmp_path)
+    monkeypatch.setattr('arb.railway_runtime.shutil.disk_usage', lambda _: SimpleNamespace(free=1))
+    with pytest.raises(ValueError, match='volume space'):
+        runtime.import_database(io.BytesIO(payload), len(payload))
+    assert not runtime.cfg.db_file.exists()
+    assert not (runtime.directory / 'migration-upload.tmp').exists()
+    assert not runtime.marker.exists()
