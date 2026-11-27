@@ -1,0 +1,136 @@
+"""Maintenance export consistency, private routes, bounded actions and replay safety."""
+import asyncio
+from contextlib import closing
+import hashlib
+import json
+import sqlite3
+import time
+import zipfile
+import pytest
+
+from arb.db import Database
+from arb.inventory_store import InventoryStore
+from arb.goat.operations import PacketOperations
+from arb.live_verification import audit_baseline
+from test_railway_runtime import runtime, server_for, request
+
+
+def seeded(runtime, monkeypatch):
+    db = Database(runtime.cfg.db_file)
+    InventoryStore(db)
+    PacketOperations(db)
+    db.conn.execute("INSERT INTO opportunities(key,first_alerted) VALUES (?,?)",
+                    ("existing-alert", "2026-11-27T18:00:00+00:00"))
+    db.conn.commit()
+    db.close()
+    runtime.imported.write_text("{}")
+    env = runtime.directory / ".env"
+    env.write_text("PACKET_API_KEY=private-test-secret")
+    config = runtime.directory / "config.yaml"
+    config.write_text("{}")
+    monkeypatch.setenv("ARB_ENV_FILE", str(env))
+    monkeypatch.setenv("ARB_CONFIG_PATH", str(config))
+
+
+def finished(ops, job_id):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = ops.status(job_id)
+        if result["status"] not in {"running", "interrupted"}:
+            return result
+        time.sleep(0.01)
+    pytest.fail("Maintenance did not complete")
+
+
+def test_export_is_consistent_and_restore_preserves_alerts(runtime, monkeypatch, tmp_path):
+    seeded(runtime, monkeypatch)
+    result = runtime.maintenance._backup("export-test-001")
+    path = runtime.maintenance.directory / "export-test-001.zip"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == result["sha256"]
+    assert "private-test-secret" not in json.dumps(result)
+    restore = tmp_path / "isolated"
+    restore.mkdir()
+    with zipfile.ZipFile(path) as archive:
+        assert set(archive.namelist()) == {"state.db", ".env", "config.yaml"}
+        archive.extract("state.db", restore)
+    with closing(sqlite3.connect(restore / "state.db")) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT key FROM opportunities").fetchone()[0] == "existing-alert"
+        audit = audit_baseline(conn, result["baseline"])
+        assert all(r["preserved"] for r in audit.values() if "preserved" in r)
+
+
+def test_private_routes_and_explicit_intent_are_required(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    calls = []
+    monkeypatch.setattr(runtime.maintenance, "start",
+                        lambda action, job: calls.append((action, job)) or {"status": "running"})
+    with server_for(runtime, monkeypatch) as server:
+        assert request(server, "POST", "/api/ops/test_notification", auth=False)[0] == 401
+        assert request(server, "POST", "/api/ops/test_notification")[0] == 400
+        assert request(server, "POST", "/api/ops/test_notification",
+                       **{"X-Arb-Operation": "confirmed", "Idempotency-Key": "test-id-001"},
+                       Origin="https://other.test")[0] == 403
+        assert not calls
+        status, body = request(server, "POST", "/api/ops/test_notification",
+                               **{"X-Arb-Operation": "confirmed", "Idempotency-Key": "test-id-001"})
+        assert status == 200 and json.loads(body)["status"] == "running"
+        assert calls == [("test_notification", "test-id-001")]
+        for path in ("/api/ops/status?id=test-id-001", "/api/ops/backup?id=test-id-001"):
+            assert request(server, "GET", path, auth=False)[0] == 401
+
+
+def test_replay_never_resends_and_does_not_write_alert_history(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    sends = []
+    async def notify():
+        sends.append(True)
+        return {"provider_accepted": True}
+    monkeypatch.setattr(runtime.maintenance, "_notification", notify)
+    runtime.maintenance.start("test_notification", "notification-001")
+    first = finished(runtime.maintenance, "notification-001")
+    assert first["status"] == "completed"
+    runtime.maintenance.start("test_notification", "notification-001")
+    assert len(sends) == 1
+    with closing(sqlite3.connect(runtime.cfg.db_file)) as conn:
+        assert conn.execute("SELECT count(*) FROM opportunities").fetchone()[0] == 1
+    with pytest.raises(ValueError):
+        runtime.maintenance.start("backup", "notification-001")
+    with pytest.raises(ValueError):
+        runtime.maintenance.start("arbitrary_command", "command-001")
+    with pytest.raises(ValueError):
+        runtime.maintenance.start("backup", "../escape")
+
+
+def test_exception_text_never_leaks_secrets(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    def fail(_):
+        raise RuntimeError("private-test-secret")
+    monkeypatch.setattr(runtime.maintenance, "_backup", fail)
+    runtime.maintenance.start("backup", "failed-export-001")
+    result = finished(runtime.maintenance, "failed-export-001")
+    assert result["status"] == "failed" and result["error_type"] == "RuntimeError"
+    assert "private-test-secret" not in json.dumps(result)
+
+
+def test_backup_range_is_exact_and_cannot_traverse(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    ops = runtime.maintenance
+    (ops.directory / "backup-range-001.zip").write_bytes(bytes(range(100)))
+    ops._save({"id": "backup-range-001", "action": "backup", "status": "completed"})
+    with server_for(runtime, monkeypatch) as server:
+        status, data = request(server, "GET", "/api/ops/backup?id=backup-range-001", Range="bytes=10-19")
+        assert status == 206 and data == bytes(range(10, 20))
+        assert request(server, "GET", "/api/ops/backup?id=backup-range-001", Range="bytes=999-")[0] == 400
+        assert request(server, "GET", "/api/ops/backup?id=../escape")[0] == 400
+
+
+def test_interrupted_notification_is_not_automatically_retried(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    ops = runtime.maintenance
+    ops._save({"id": "interrupted-001", "action": "test_notification", "status": "running"})
+    sends = []
+    monkeypatch.setattr(ops, "_notification", lambda: sends.append(True))
+    assert ops.start("test_notification", "interrupted-001")["status"] == "interrupted"
+    assert not sends
+

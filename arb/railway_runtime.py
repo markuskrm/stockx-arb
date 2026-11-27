@@ -61,6 +61,8 @@ class Runtime(ResumableUpload):
         self._init_upload()
         self.last_tick = time.monotonic()
         self.stopping = threading.Event()
+        from .maintenance import Maintenance
+        self.maintenance = Maintenance(self)
 
     def status(self):
         if self.importing:

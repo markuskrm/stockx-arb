@@ -544,6 +544,51 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 from .railway_runtime import MIGRATION_PAGE
                 self._send(MIGRATION_PAGE.encode(), "text/html; charset=utf-8")
                 return
+            if runtime is not None and urlsplit(self.path).path == "/api/ops/status":
+                try:
+                    job_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                    result = runtime.maintenance.status(job_id)
+                    self._send(json.dumps(result).encode(), "application/json")
+                except ValueError:
+                    self._send(b'{"error":"Unknown operation"}', "application/json", 400)
+                return
+            if runtime is not None and urlsplit(self.path).path == "/api/ops/backup":
+                try:
+                    job_id = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                    path = runtime.maintenance.backup_file(job_id)
+                    size = path.stat().st_size
+                    start, end = 0, size - 1
+                    partial = self.headers.get("Range")
+                    if partial:
+                        import re
+                        match = re.fullmatch(r"bytes=(\d+)-(\d*)", partial)
+                        if not match:
+                            raise ValueError("Invalid range")
+                        start = int(match[1])
+                        end = min(int(match[2]), size - 1) if match[2] else size - 1
+                        if start > end or start >= size:
+                            raise ValueError("Invalid range")
+                    self.send_response(206 if partial else 200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Disposition", 'attachment; filename="stockx-recovery.zip"')
+                    if partial:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.end_headers()
+                    with path.open("rb") as stream:
+                        stream.seek(start)
+                        left = end - start + 1
+                        while left:
+                            block = stream.read(min(left, 1024 * 1024))
+                            if not block:
+                                break
+                            self.wfile.write(block)
+                            left -= len(block)
+                except ValueError:
+                    self._send(b'{"error":"Invalid backup or range"}', "application/json", 400)
+                return
             if runtime is not None and self.path == "/api/runtime":
                 self._send(json.dumps(runtime.status()).encode(), "application/json")
                 return
@@ -583,7 +628,13 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 self.send_error(403)
                 return
             try:
-                if self.path == "/api/runtime/import":
+                if self.path.startswith("/api/ops/"):
+                    if self.headers.get("X-Arb-Operation") != "confirmed":
+                        raise ValueError("Explicit operation header required")
+                    action = self.path.removeprefix("/api/ops/")
+                    job_id = self.headers.get("Idempotency-Key", "")
+                    result = runtime.maintenance.start(action, job_id)
+                elif self.path == "/api/runtime/import":
                     if self.headers.get("Content-Type") != "application/octet-stream":
                         raise ValueError("Upload a SQLite backup as application/octet-stream")
                     result = runtime.import_database(self.rfile, int(self.headers.get("Content-Length", "0")))
