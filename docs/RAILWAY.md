@@ -21,8 +21,10 @@ The Docker build runs the entire pytest suite. Local Windows sandbox networking 
 
 ## Retrying a large upload
 
-The client streams ZIP bytes with curl rather than Windows PowerShell 5.1 web-request buffering, with a 60-minute total timeout. Authentication is passed over curl stdin, never in process arguments. Keep the original private ZIP.
+Use `./deploy/migrate-from-vps.ps1 -ResumeUpload` from the directory containing the original private ZIP. It checks SSH and Railway state, verifies that the VPS scanner remains inactive, and skips export and SCP. An already confirmed import is preserved.
 
-After a failed upload, use `./deploy/migrate-from-vps.ps1 -ResumeUpload` from the same directory. This checks SSH and Railway state, verifies the VPS scanner is still inactive without stopping it, skips export and SCP, and uploads the existing ZIP only when import has not been confirmed. If import already completed, it preserves the database and proceeds to enable after verifying the VPS is stopped. An ambiguous HTTP result is reconciled against runtime state before enablement. Never restart the VPS scanner while Railway might be enabled.
+The helper `deploy/upload-railway-backup.ps1` sends at most 4 MiB per request with a 240-second bound, below the observed 300-second connection cutoff. SHA-256 identifies the archive and verifies every chunk. Confirmed offsets persist on the volume across retries and restarts; a lost response is reconciled before continuing. Authentication goes through curl stdin, never process arguments. Temporary local chunk files are removed in a finally block.
 
-The importer accepts ZIP uploads up to 1 GiB and expanded SQLite files up to 4 GiB, checks free disk space before extraction, and moves the validated SQLite backup into the migration staging file rather than duplicating it. Runtime status stays responsive with `mode=importing`; the supervisor does not start a scanner or stall while import is in progress. These server changes must be deployed before retrying an archive whose expanded database exceeds the old 1 GiB limit.
+Once all bytes are received, an immediate acknowledgement starts background verification/import. The client polls authenticated runtime status before enabling the scanner. A checksum failure, failed import, or uncertain state never enables it. Keep the ZIP and VPS until live verification succeeds.
+
+The importer accepts ZIP archives up to 1 GiB and expanded databases up to 4 GiB. It checks free space and moves the validated database instead of creating a second full-size copy. Runtime status and the supervisor remain responsive during import. Legacy single-request imports remain supported for smaller backups; use the chunked helper for this migration.

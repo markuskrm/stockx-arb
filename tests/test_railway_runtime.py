@@ -217,3 +217,80 @@ def test_zip_import_checks_available_volume_space(runtime, tmp_path, monkeypatch
     assert not runtime.cfg.db_file.exists()
     assert not (runtime.directory / 'migration-upload.tmp').exists()
     assert not runtime.marker.exists()
+
+def test_chunk_upload_resumes_across_runtime_restart_and_retries(runtime, tmp_path):
+    import hashlib
+    payload = migration_zip(tmp_path)
+    digest = hashlib.sha256(payload).hexdigest()
+    first = payload[:64]
+    assert runtime.start_upload(len(payload), digest)['offset'] == 0
+    assert runtime.upload_chunk(digest, 0, io.BytesIO(first), len(first), hashlib.sha256(first).hexdigest())['offset'] == 64
+    second = Runtime(runtime.cfg, runtime.directory)
+    assert second.start_upload(len(payload), digest)['offset'] == 64
+    assert second.upload_chunk(digest, 0, io.BytesIO(first), len(first), hashlib.sha256(first).hexdigest())['offset'] == 64
+    with pytest.raises(ValueError, match='Conflicting'):
+        data = b'x' * 64
+        second.upload_chunk(digest, 0, io.BytesIO(data), 64, hashlib.sha256(data).hexdigest())
+    tail = payload[64:]
+    second.upload_chunk(digest, 64, io.BytesIO(tail), len(tail), hashlib.sha256(tail).hexdigest())
+    assert second.finish_upload(digest)['processing']
+    deadline = time.monotonic() + 5
+    while second.importing and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert second.status()['database_imported'] and not second.import_error
+    assert not second.marker.exists()
+    assert not second.upload_part.exists()
+    with pytest.raises(ValueError, match='preserved'):
+        second.start_upload(len(payload), digest)
+
+
+def test_chunk_validation_and_full_archive_hash_gate(runtime, tmp_path):
+    import hashlib
+    payload = migration_zip(tmp_path)
+    wrong_hash = '0' * 64
+    runtime.start_upload(len(payload), wrong_hash)
+    with pytest.raises(ValueError, match='SHA-256'):
+        runtime.upload_chunk(wrong_hash, 0, io.BytesIO(payload), len(payload), wrong_hash)
+    assert not runtime.upload_part.exists()
+    with pytest.raises(ValueError, match='incomplete'):
+        runtime.finish_upload(wrong_hash)
+    runtime.upload_chunk(wrong_hash, 0, io.BytesIO(payload), len(payload), hashlib.sha256(payload).hexdigest())
+    runtime.finish_upload(wrong_hash)
+    deadline = time.monotonic() + 5
+    while runtime.importing and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert 'SHA-256' in runtime.import_error
+    assert not runtime.cfg.db_file.exists() and not runtime.marker.exists()
+    assert not runtime.upload_part.exists()
+
+
+def test_chunk_routes_are_authenticated_and_commit_in_background(runtime, tmp_path, monkeypatch):
+    import hashlib
+    payload = migration_zip(tmp_path)
+    digest = hashlib.sha256(payload).hexdigest()
+    manifest = json.dumps({'size': len(payload), 'sha256': digest}).encode()
+    with server_for(runtime, monkeypatch) as server:
+        assert request(server, 'POST', '/api/runtime/upload/start', manifest, auth=False)[0] == 401
+        code, body = request(server, 'POST', '/api/runtime/upload/start', manifest)
+        assert code == 200 and json.loads(body)['offset'] == 0
+        headers = {'X-Upload-ID': digest, 'X-Upload-Offset': '0', 'X-Chunk-SHA256': digest}
+        code, body = request(server, 'POST', '/api/runtime/upload/chunk', payload, **headers)
+        assert code == 200 and json.loads(body)['offset'] == len(payload)
+        code, body = request(server, 'POST', '/api/runtime/upload/finish', **{'X-Upload-ID': digest})
+        assert code == 200 and json.loads(body)['processing']
+        deadline = time.monotonic() + 5
+        while runtime.importing and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert request(server, 'GET', '/api/runtime')[0] == 200
+        assert runtime.status()['database_imported'] and not runtime.marker.exists()
+
+
+def test_chunks_are_bounded_before_reading_or_allocating(runtime):
+    from arb.migration_upload import CHUNK_BYTES
+    class Unreadable:
+        def read(self, count):
+            raise AssertionError('Oversized body must not be read')
+    with pytest.raises(ValueError, match='size'):
+        runtime.upload_chunk('0' * 64, 0, Unreadable(), CHUNK_BYTES + 1, '0' * 64)
+    with pytest.raises(ValueError, match='archive'):
+        runtime.start_upload(2 * 1024**3, '0' * 64)

@@ -80,31 +80,7 @@ Write-Host ('Saved: ' + $OutputPath)
     if ($LASTEXITCODE -ne 0) { throw 'VPS scanner is not confirmed stopped. Nothing was uploaded or enabled.' }
 }
 if (-not $Before.database_imported) {
-    Write-Host 'Streaming the private migration backup to Railway (up to 60 minutes)...'
-    # Keep credentials out of the process command line; curl reads this config from stdin.
-    $CurlConfig = 'header = "Authorization: {0}"' -f $Headers.Authorization
-    $PreviousErrorAction = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue' # Native stderr must not bypass state reconciliation on PS 5.1.
-    try {
-        $Response = $CurlConfig | & curl.exe --config - --proto '=https' --http1.1 --silent --show-error --fail-with-body --connect-timeout 30 --max-time 3600 --header 'Expect:' --header 'Content-Type: application/octet-stream' --data-binary ('@' + $OutputPath) ($DashboardUrl + '/api/runtime/import')
-        $UploadExit = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $PreviousErrorAction
-    }
-    $ImportConfirmed = $false
-    if ($UploadExit -eq 0) {
-        try { $ImportConfirmed = (($Response -join "`n") | ConvertFrom-Json).imported -eq $true } catch { }
-    }
-    if (-not $ImportConfirmed) {
-        # A lost HTTP response is ambiguous: read state before any repeat or enable.
-        $After = Invoke-RestMethod -Uri ($DashboardUrl + '/api/runtime') -Headers $Headers -TimeoutSec 60
-        if (-not $After.database_imported) {
-            throw 'Upload was not confirmed. Keep the ZIP and VPS. Use -ResumeUpload after checking Railway runtime status; do not rerun the full migration.'
-        }
-        if ($After.scanner_running -or $After.mode -ne 'awaiting_migration') {
-            throw 'Railway state changed during upload. Inspect runtime status before continuing.'
-        }
-    }
+    & (Join-Path $PSScriptRoot 'upload-railway-backup.ps1') -BackupPath $OutputPath -DashboardUrl $DashboardUrl -Headers $Headers
 } else {
     Write-Host 'Railway already confirms import; preserving it and skipping the upload.'
 }

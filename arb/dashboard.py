@@ -587,6 +587,22 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                     if self.headers.get("Content-Type") != "application/octet-stream":
                         raise ValueError("Upload a SQLite backup as application/octet-stream")
                     result = runtime.import_database(self.rfile, int(self.headers.get("Content-Length", "0")))
+                elif self.path == "/api/runtime/upload/start":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 1 <= length <= 4096:
+                        raise ValueError("Invalid upload manifest size")
+                    manifest = json.loads(self.rfile.read(length))
+                    if not isinstance(manifest, dict):
+                        raise ValueError("Invalid upload manifest")
+                    result = runtime.start_upload(manifest.get("size"), manifest.get("sha256"))
+                elif self.path == "/api/runtime/upload/chunk":
+                    result = runtime.upload_chunk(
+                        self.headers.get("X-Upload-ID", ""),
+                        int(self.headers.get("X-Upload-Offset", "-1")), self.rfile,
+                        int(self.headers.get("Content-Length", "0")),
+                        self.headers.get("X-Chunk-SHA256", ""))
+                elif self.path == "/api/runtime/upload/finish":
+                    result = runtime.finish_upload(self.headers.get("X-Upload-ID", ""))
                 elif self.path == "/api/runtime/enable":
                     if self.headers.get("X-VPS-Scanner-Stopped") != "yes":
                         raise ValueError("Confirm the VPS scanner is stopped first")

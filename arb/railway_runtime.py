@@ -19,6 +19,7 @@ import time
 
 from .config import Secrets, data_dir, load_config
 from .db import Database
+from .migration_upload import ResumableUpload
 
 MAX_DATABASE_BYTES = 4 * 1024**3
 MAX_UPLOAD_BYTES = 1024**3
@@ -44,7 +45,7 @@ refresh();setInterval(refresh,10000);
 </script></html>'''
 
 
-class Runtime:
+class Runtime(ResumableUpload):
     def __init__(self, cfg, directory: Path):
         self.cfg = cfg
         self.directory = directory
@@ -57,19 +58,20 @@ class Runtime:
         self.lock = threading.Lock()
         self.import_lock = threading.Lock()
         self.importing = False
+        self._init_upload()
         self.last_tick = time.monotonic()
         self.stopping = threading.Event()
 
     def status(self):
         if self.importing:
             return {'mode': 'importing', 'database_imported': False,
-                    'database_bytes': 0, 'scanner_running': False}
+                    'database_bytes': 0, 'scanner_running': False, 'import_error': self.import_error}
         with self.lock:
             running = self.child is not None and self.child.poll() is None
             return {'mode': 'running' if running else ('starting' if self.marker.exists() else 'awaiting_migration'),
                     'database_imported': self.imported.exists(),
                     'database_bytes': self.cfg.db_file.stat().st_size if self.cfg.db_file.exists() else 0,
-                    'scanner_running': running}
+                    'scanner_running': running, 'import_error': self.import_error}
 
     def healthy(self):
         return (not self.stopping.is_set() and time.monotonic() - self.last_tick < 30
@@ -85,7 +87,7 @@ class Runtime:
             self.importing = False
             self.import_lock.release()
 
-    def _import_database(self, stream, length):
+    def _import_database(self, stream, length, prepared_path=None):
         with self.lock:
             if self.marker.exists() or self.child is not None:
                 raise ValueError('Scanner is enabled; database import is disabled')
@@ -93,20 +95,21 @@ class Runtime:
                 raise ValueError('Database already imported; existing state is preserved')
             if not 16 <= length <= MAX_UPLOAD_BYTES:
                 raise ValueError('Migration backup must be between 16 bytes and 1 GiB')
-            temporary = self.directory / 'migration-upload.tmp'
+            temporary = prepared_path or self.directory / 'migration-upload.tmp'
             clean = self.directory / 'migration-clean.tmp'
             extracted = self.directory / 'migration-source.tmp'
             imported_env = imported_config = None
             try:
-                with temporary.open('wb') as target:
-                    os.chmod(temporary, 0o600)
-                    remaining = length
-                    while remaining:
-                        block = stream.read(min(1024 * 1024, remaining))
-                        if not block:
-                            raise ValueError('Incomplete database upload')
-                        target.write(block)
-                        remaining -= len(block)
+                if prepared_path is None:
+                    with temporary.open('wb') as target:
+                        os.chmod(temporary, 0o600)
+                        remaining = length
+                        while remaining:
+                            block = stream.read(min(1024 * 1024, remaining))
+                            if not block:
+                                raise ValueError('Incomplete database upload')
+                            target.write(block)
+                            remaining -= len(block)
                 database_source = temporary
                 if zipfile.is_zipfile(temporary):
                     with zipfile.ZipFile(temporary) as archive:
@@ -165,6 +168,8 @@ class Runtime:
                     path.unlink(missing_ok=True)
 
     def enable(self):
+        if self.importing:
+            raise ValueError('Wait for migration import to finish')
         with self.lock:
             if not self.imported.exists() or not self.cfg.db_file.exists():
                 raise ValueError('Import the current VPS database first')
