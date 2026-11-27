@@ -33,3 +33,17 @@ test("real loss of scanner raises one new alert", async () => {
   assert.ok(sent[0].includes("scanner_not_running"));
 });
 
+
+test("new backup failure and stuck catalog are visible before stale deadlines", () => {
+  const failed={...healthy,last_backup_failure:"2026-11-27T19:30:00Z"};
+  const stuck={...stats,retailers:[{...stats.retailers[0],scanning:true,scanning_for_s:8000}]};
+  assert.deepEqual(evaluateHealth(failed,stuck,now),["recovery_backup_failed","retailer:ballzy:catalog_stuck"]);
+});
+test("provider staleness respects budget and explicit Alias provider pause", () => {
+  const stale={...stats,market:{fresh:0},api:{budget:100,used_24h:50},
+    goat:{enabled:true,last_success_at:"2026-11-27T10:00:00Z",usage:{}}};
+  assert.deepEqual(evaluateHealth(healthy,stale,now),["packet_alias_live_checks_stale","stockx_market_quotes_stale"]);
+  stale.api.used_24h=99;
+  stale.goat.usage.provider_pause_until="2026-11-27T21:00:00Z";
+  assert.deepEqual(evaluateHealth(healthy,stale,now),[]);
+});

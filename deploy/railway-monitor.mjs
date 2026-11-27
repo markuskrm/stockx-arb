@@ -7,12 +7,24 @@ export function evaluateHealth(health, stats, now = Date.now()) {
   if (!health.last_backup?.storage_verified || age(health.last_backup?.finished_at) > 30 * 3600)
     issues.push("recovery_backup_missing_or_stale");
   if (health.volume_free_bytes < 500 * 1024 * 1024) issues.push("volume_space_critical");
+  if (health.last_backup_failure && (!health.last_backup?.finished_at ||
+      Date.parse(health.last_backup_failure) > Date.parse(health.last_backup.finished_at)))
+    issues.push("recovery_backup_failed");
+  const apiHasHeadroom = !stats.api?.budget || stats.api.used_24h < stats.api.budget * 0.95;
+  if (stats.market && stats.market.fresh === 0 && apiHasHeadroom)
+    issues.push("stockx_market_quotes_stale");
+  const aliasPaused = stats.goat?.usage?.provider_pause_until &&
+    Date.parse(stats.goat.usage.provider_pause_until) > now;
+  if (stats.goat?.enabled && !aliasPaused && age(stats.goat.last_success_at) > 6 * 3600)
+    issues.push("packet_alias_live_checks_stale");
   for (const retailer of (stats.retailers || []).filter(r => r.enabled)) {
     const prefix = "retailer:" + retailer.name;
     if (["blocked", "failed", "partial", "empty"].includes(retailer.last_status))
       issues.push(prefix + ":" + retailer.last_status);
     const latest = (health.verified_stock || []).find(r => r.retailer === retailer.name);
     if (age(latest?.last_success_at) > 2 * 3600) issues.push(prefix + ":stock_stale");
+    if (retailer.scanning && retailer.scanning_for_s > 2 * 3600)
+      issues.push(prefix + ":catalog_stuck");
     if (!retailer.scanning && retailer.last_scan_age_s > 2 * 3600) issues.push(prefix + ":catalog_stale");
   }
   return issues.sort();
