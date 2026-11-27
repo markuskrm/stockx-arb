@@ -171,3 +171,38 @@ def test_approved_reede_pause_changes_only_configuration_and_retains_inventory(r
     assert result["inventory_rows_retained"] == 1 and result["restart_required"]
     with closing(sqlite3.connect(runtime.cfg.db_file)) as conn:
         assert conn.execute("SELECT count(*) FROM opportunities").fetchone()[0] == 1
+
+
+def test_live_writes_do_not_restart_or_change_the_recovery_snapshot(runtime, monkeypatch, tmp_path):
+    seeded(runtime, monkeypatch)
+    import arb.maintenance as maintenance
+    original_connect = sqlite3.connect
+    with closing(original_connect(runtime.cfg.db_file)) as conn:
+        conn.execute("CREATE TABLE backup_padding(data BLOB)")
+        conn.execute("INSERT INTO backup_padding VALUES (zeroblob(6291456))")
+        conn.commit()
+    writes = []
+    class SnapshotConnection(sqlite3.Connection):
+        def backup(self, target, **kwargs):
+            callback = kwargs["progress"]
+            def progress(status, remaining, total):
+                if remaining and not writes:
+                    with closing(original_connect(runtime.cfg.db_file)) as writer:
+                        writer.execute("UPDATE opportunities SET key='changed-during-export'")
+                        writer.commit()
+                    writes.append(True)
+                callback(status, remaining, total)
+            return super().backup(target, **{**kwargs, "progress": progress})
+    def connect(*args, **kwargs):
+        if args and "?mode=ro" in str(args[0]):
+            kwargs["factory"] = SnapshotConnection
+        return original_connect(*args, **kwargs)
+    monkeypatch.setattr(maintenance.sqlite3, "connect", connect)
+    runtime.maintenance._backup("concurrent-export-001")
+    assert writes
+    with zipfile.ZipFile(runtime.maintenance.directory/"concurrent-export-001.zip") as archive:
+        archive.extract("state.db", tmp_path/"restore-concurrent")
+    with closing(original_connect(tmp_path/"restore-concurrent"/"state.db")) as conn:
+        assert conn.execute("SELECT key FROM opportunities").fetchone()[0] == "existing-alert"
+    with closing(original_connect(runtime.cfg.db_file)) as conn:
+        assert conn.execute("SELECT key FROM opportunities").fetchone()[0] == "changed-during-export"

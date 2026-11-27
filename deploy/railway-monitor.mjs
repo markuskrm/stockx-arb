@@ -32,7 +32,8 @@ export async function checkOnce(deps) {
   const changed = previous && previous.signature !== signature;
   // Persist intent before sending, avoiding duplicate webhook delivery on replay.
   const state = {signature, issues, checked_at: new Date(now).toISOString(),
-                 last_notification_at: previous?.last_notification_at || null};
+                 last_notification_at: previous?.last_notification_at || null,
+                 test_sent_at: previous?.test_sent_at || null};
   if (changed) state.last_notification_at = state.checked_at;
   await deps.saveState(state);
   if (changed) {
@@ -79,6 +80,16 @@ async function main() {
       if (!response.ok) throw new Error("Monitor notification failed");
     }
   });
+  if (env.MONITOR_SEND_TEST === "1" && !result.test_sent_at) {
+    result.test_sent_at = new Date().toISOString();
+    await file.write(JSON.stringify(result), {type:"application/json"});
+    const testResponse = await fetch(env.DISCORD_WEBHOOK_URL, {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({content:"TEST: stockx-arb soltumatu Railway monitori teavituse kontroll.",allowed_mentions:{parse:[]}}),
+      signal:AbortSignal.timeout(30000)});
+    if (!testResponse.ok) throw new Error("Monitor test notification failed");
+    console.log("MONITOR_TEST_ACCEPTED");
+  }
   console.log("SCANNER_MONITOR " + JSON.stringify(result));
 }
 if (typeof Bun !== "undefined") {

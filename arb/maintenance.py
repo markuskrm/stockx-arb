@@ -151,6 +151,10 @@ class Maintenance:
             work = Path(work)
             snapshot = work / "state.db"
             with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=10)) as source:
+                # Pin one WAL read snapshot while the scanner keeps writing.
+                # Without this, incremental backup can restart after every commit.
+                source.execute("BEGIN")
+                source.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
                 with closing(sqlite3.connect(snapshot)) as target:
                     source.backup(target, pages=512, progress=progress, sleep=0.02)
                     if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
