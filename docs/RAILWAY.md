@@ -8,7 +8,7 @@ Required Railway variables: DASHBOARD_USERNAME, DASHBOARD_PASSWORD, ARB_DATA_DIR
 
 ## Cutover
 
-1. Keep the VPS powered on. Run deploy/migrate-from-vps.ps1 from a local PowerShell terminal with working SSH access. This stops the VPS scanner, creates a SQLite backup using the SQLite backup API, packages state.db, .env and config.yaml and downloads stockx-railway-migration.zip. The ZIP contains secrets and must remain private.
+1. Keep the VPS powered on. Run deploy/migrate-from-vps.ps1 from a local PowerShell terminal with working SSH access. Enter DASHBOARD_PASSWORD from the Railway service Variables tab when prompted. The script verifies the Railway target, stops the VPS scanner, creates a SQLite backup using the SQLite backup API, packages state.db, .env and config.yaml, downloads stockx-railway-migration.zip, uploads it over authenticated HTTPS and enables the Railway scanner. The ZIP contains secrets and must remain private.
 2. Sign into the Railway /migration page and upload the ZIP. Import checks SQLite integrity, applies compatible schema migrations and preserves alert history and API accounting. Existing imported state cannot be overwritten through this endpoint.
 3. Confirm that the VPS scanner is stopped and enable the Railway scanner. The enable marker persists across redeploys. Do not restart the VPS scanner while Railway is enabled.
 4. Verify live retailer discovery and stock checks, StockX authentication and bids, Packet Alias region-2 bids, dashboard inventory and alert delivery. Inspect actual check timestamps and errors. A successful build and HTTP healthcheck alone do not establish live scanner health.

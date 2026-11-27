@@ -1,6 +1,18 @@
-param([string]$Vps = 'debian@217.146.76.59')
+param(
+    [string]$Vps = 'debian@217.146.76.59',
+    [string]$DashboardUrl = 'https://scanner-dashboard-production-717335a5.up.railway.app'
+)
 $ErrorActionPreference = 'Stop'
 $OutputPath = Join-Path (Get-Location) 'stockx-railway-migration.zip'
+if (-not $DashboardUrl.StartsWith('https://')) { throw 'HTTPS dashboard URL required.' }
+$Password = Read-Host 'Railway DASHBOARD_PASSWORD (service Variables tab)' -AsSecureString
+$Credential = [pscredential]::new('markus', $Password)
+$Encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('markus:' + $Credential.GetNetworkCredential().Password))
+$Headers = @{Authorization = 'Basic ' + $Encoded}
+$Before = Invoke-RestMethod -Uri ($DashboardUrl + '/api/runtime') -Headers $Headers -TimeoutSec 30
+if ($Before.database_imported -or $Before.scanner_running -or $Before.mode -ne 'awaiting_migration') {
+    throw 'Railway already has imported state or an enabled scanner. Existing data will not be replaced.'
+}
 Write-Host 'Stopping the VPS scanner before creating the final migration backup...'
 & ssh $Vps 'sudo -n systemctl stop stockx-arb-scanner'
 if ($LASTEXITCODE -ne 0) { throw 'Could not stop the VPS scanner. Nothing was copied.' }
@@ -35,5 +47,14 @@ if ($LASTEXITCODE -ne 0) { throw 'Backup failed. Restart the VPS scanner with: s
 & scp ($Vps + ':/home/debian/stockx-railway-migration.zip') $OutputPath
 if ($LASTEXITCODE -ne 0) { throw 'Backup exists on the VPS, but download failed. Retry scp before shutting down the VPS.' }
 Write-Host ('Saved: ' + $OutputPath)
-Write-Host 'Upload this private ZIP on the Railway /migration page. It contains API credentials; do not commit or share it.'
+Write-Host 'Uploading the private migration backup to Railway...'
+$Imported = Invoke-RestMethod -Uri ($DashboardUrl + '/api/runtime/import') -Method Post -Headers $Headers -InFile $OutputPath -ContentType 'application/octet-stream' -TimeoutSec 600
+if (-not $Imported.imported) { throw 'Railway did not confirm the database import. Keep the VPS powered on.' }
+$Headers['X-VPS-Scanner-Stopped'] = 'yes'
+$Enabled = Invoke-RestMethod -Uri ($DashboardUrl + '/api/runtime/enable') -Method Post -Headers $Headers -TimeoutSec 30
+if (-not $Enabled.enabled) { throw 'Railway did not confirm scanner enablement. Keep the VPS powered on.' }
+Write-Host 'Database, credentials and configuration transferred. Railway scanner enabled.'
+Write-Host ('Dashboard: ' + $DashboardUrl)
+Write-Host 'Tell Codex the transfer completed so live retailer/API/alert checks can continue.'
+Write-Host 'The backup ZIP contains API credentials; keep it private.'
 Write-Host 'Keep the VPS powered on until the Railway scanner has been verified.'
