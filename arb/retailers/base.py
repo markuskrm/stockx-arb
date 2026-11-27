@@ -47,7 +47,9 @@ USER_AGENT = ("sneaker-arb-scanner/0.1 (personal hobby price comparison; "
 # This caps simultaneous outbound requests for the entire process. It is
 # deliberately low: the work is IO-bound and already delay-paced, so the cost
 # is a slightly longer cycle, and the benefit is not looking like a bot.
-MAX_CONCURRENT_REQUESTS = 2
+# Serialize retailer HTTP requests to avoid cross-host bursts. Existing robots
+# rules and persisted refusal cooldowns still apply unchanged.
+MAX_CONCURRENT_REQUESTS = 1
 _REQUEST_SLOT = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 _HOST_LOCKS = WeakKeyDictionary()
 _HOST_STATE: dict[str, dict[str, float]] = {}
