@@ -116,6 +116,10 @@ class Runtime:
                         source.backup(target)
                 # Apply compatible application migrations before committing the import.
                 db = Database(clean)
+                from .inventory_store import InventoryStore
+                from .goat.operations import PacketOperations
+                InventoryStore(db)
+                PacketOperations(db)
                 db.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
                 db.close()
                 os.chmod(clean, 0o600)
