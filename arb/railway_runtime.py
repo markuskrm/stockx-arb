@@ -236,6 +236,8 @@ def main():
     thread.start()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: runtime.stopping.set())
+    from .live_verification import start_verification
+    start_verification(runtime, int(os.environ.get('PORT', '8080')))
     print('Railway runtime ready; scanner starts only after database import and VPS-stop confirmation', flush=True)
     try:
         while not runtime.stopping.wait(1):
