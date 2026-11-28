@@ -360,18 +360,39 @@ class GoatMarket:
             self.deferred_reason = 'Outside the bounded GOAT pilot cohort'
             return None
         cache_key = sx_product.product_id if sx_product else "sku:" + (codes[0] if codes else "")
-        cached = self.db.get_goat_product(cache_key,
-                                          self.cfg.negative_cache_days)
-        canonical_key = 'sku:' + (codes[0] if codes else sx_product.style_id if sx_product else '')
+        requested = [c for c in codes if c] or ([sx_product.style_id] if sx_product and sx_product.style_id else [])
+        if not requested:
+            self.last_error = 'Missing product SKU; GOAT match UNKNOWN'
+            return None
+        canonical_key = 'sku:' + requested[0]
+
+        def exact(product):
+            return any(style_ids_match(code, product.sku, product.name) for code in requested)
+
+        # StockX sometimes groups several manufacturer codes under one id.
+        # GOAT's seller listing must match the actual retailer code, so a
+        # per-SKU result takes precedence over the grouped StockX cache.
+        cached = self.db.get_goat_product(canonical_key, self.cfg.negative_cache_days)
+        if cached is not None and cached[0] is not None and not exact(cached[0]):
+            cached = None
         if cached is None and canonical_key != cache_key:
-            cached = self.db.get_goat_product(canonical_key, self.cfg.negative_cache_days)
+            legacy = self.db.get_goat_product(cache_key, self.cfg.negative_cache_days)
+            if legacy is not None:
+                if legacy[0] is not None and exact(legacy[0]):
+                    cached = legacy
+                elif (legacy[0] is None and sx_product and sx_product.style_id
+                      and not re.search(r'[/,]', sx_product.style_id)
+                      and any(style_ids_match(code, sx_product.style_id, sx_product.title) for code in requested)):
+                    cached = legacy  # retain safe, identity-specific negative-cache savings
         if cached is not None:
             self.operations.reuse('catalog')
             return cached[0]
         if not self.active:
             return None
         tried: list[str] = []
-        for code in [c for c in codes if c] + [sx_product.style_id or "" if sx_product else ""]:
+        # Do not fall back from the retailer SKU to another code inside a
+        # grouped StockX listing when GOAT has no listing for the actual SKU.
+        for code in requested:
             for part in re.split(r"[/,]", code):
                 part = part.strip()
                 if part and part not in tried:

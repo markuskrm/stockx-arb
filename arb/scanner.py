@@ -704,7 +704,9 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
         return None, {}, False
     try:
         gp = await goat.resolve(sx_product, codes)
-        if gp is None:
+        if gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes):
+            if gp is not None:
+                goat.last_error = 'GOAT product SKU does not match the retailer SKU; offers UNKNOWN'
             return None, {}, False
         if ttl > 0 and retail_product is not None:
             ttl = _goat_quote_ttl(goat, gp, retail_product, cfg, variants)
