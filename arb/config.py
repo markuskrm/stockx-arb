@@ -231,6 +231,7 @@ class InventoryConfig(BaseModel):
     stock_batch: int = Field(default=12, ge=1, le=100)
     market_batch: int = Field(default=100, ge=1, le=2000)
     stock_refresh_minutes: int = Field(default=60, ge=1)
+    cold_stock_refresh_minutes: int = Field(default=360, ge=1)
     unmatched_refresh_minutes: int = Field(default=360, ge=1)
     bid_refresh_minutes: int = Field(default=30, ge=1)
     hot_bid_minutes: int = Field(default=5, ge=1)

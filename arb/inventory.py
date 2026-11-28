@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from .goat.market import GoatMarket
 from .matching import style_ids_match
 from .inventory_store import InventoryStore, digest, inventory_summary, now
+from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
 
@@ -227,7 +228,8 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
                             continue
                         raise ValueError('Current price/stock/identity could not be confirmed')
                     wait = unmatched_wait(confirmed, cfg, store.db)
-                    store.detail(confirmed, wait if wait is not None else cfg.inventory.stock_refresh_minutes * 60)
+                    store.detail(confirmed, wait if wait is not None else background_stock_wait(
+                        apply_policy(confirmed.model_copy(deep=True), cfg), cfg, store.db))
                     checked += 1
                 except Exception as error:
                     store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
@@ -361,6 +363,12 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 negative_wait = unmatched_wait(product, cfg, store.db)
                 if negative_wait is not None:
                     wait = negative_wait
+            if not error and not profitable and status in ('available', 'no_offer', 'no_match'):
+                market_wait = cached_market_wait(product, cfg, store.db)
+                if market_wait is not None:
+                    # An already-due cache retains the usual queue interval;
+                    # missing/error data never acquires a cold-book deadline.
+                    wait = max(wait, market_wait)
             store.priced(item, status, error, wait, profitable)
             store.db.kv_set('scanner_heartbeat', now())
             store.db.kv_set('inventory:last_bid_progress', json.dumps({
@@ -393,6 +401,7 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         raise ValueError('No supported pickup retailers enabled')
     store = InventoryStore(db)
     store.seed(names)
+    sync_pricing_policy(cfg, store)
     secrets = Secrets()
     market_cfg = cfg.model_copy(deep=True)
     # Respect shared product caches and the configured negative-catalog lifetime.
