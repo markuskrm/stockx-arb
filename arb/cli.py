@@ -23,12 +23,6 @@ from typing import Optional
 # TLS session keys anyway, so drop it before any SSL context exists.
 os.environ.pop("SSLKEYLOGFILE", None)
 
-try:
-    import truststore
-    truststore.inject_into_ssl()      # this machine TLS-intercepts; trust OS store
-except ImportError:
-    pass
-
 from .config import AppConfig, Secrets, load_config
 from .db import Database
 from .notify import ConsoleNotifier, DiscordNotifier, Notifier, TelegramNotifier

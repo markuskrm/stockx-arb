@@ -228,6 +228,8 @@ class Runtime(ResumableUpload):
 
 
 def main():
+    from .tls import configure_system_trust
+    configure_system_trust()
     os.umask(0o077)
     if not os.environ.get('DASHBOARD_USERNAME') or not os.environ.get('DASHBOARD_PASSWORD'):
         raise SystemExit('Railway requires dashboard credentials')
