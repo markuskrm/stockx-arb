@@ -81,8 +81,10 @@ def test_one_of_five_selections_keeps_the_normal_queue_moving():
             if len(selected) >= 5:
                 raise asyncio.CancelledError()
             return [], False
-        # Make GLOBAL the ordinary queue's first due item.
-        db.conn.execute("UPDATE inventory_state SET next_bid_at='2000-01-01' WHERE product_key='GLOBAL'")
+        # The reserved fairness turn follows oldest actual assessment, so a
+        # newly dirty priority flag cannot continually overtake GLOBAL.
+        db.conn.execute("UPDATE inventory_state SET next_bid_at='2000-01-01',"
+                        "bid_checked_at='2000-01-01' WHERE product_key='GLOBAL'")
         db.conn.commit()
         with patch('arb.inventory.create_scraper',return_value=scraper), patch('arb.scanner._evaluate_product',side_effect=evaluate):
             try:

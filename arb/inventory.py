@@ -144,8 +144,10 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                       and now() < pilot.get('ends_at', '') else [])
         for name in names[cursor:] + names[:cursor]:
             # One listing per store per round keeps a large catalog from starving others.
-            # Bound pilot latency without starving the normal StockX queue.
-            items = store.due_bids(name, 1, preferred_keys=pilot_keys if selections % 5 != 4 else ())
+            # Four priority turns, then one oldest-assessment turn independent
+            # of sample membership, profitability and ongoing stock churn.
+            items = store.due_bids(name, 1, preferred_keys=pilot_keys,
+                                   fair=selections % 5 == 4)
             if not items:
                 continue
             did_work = True

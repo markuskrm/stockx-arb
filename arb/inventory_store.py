@@ -180,13 +180,20 @@ class InventoryStore:
             ORDER BY (stock_error IS NOT NULL),coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?""",
             (retailer, now(), limit)).fetchall()
 
-    def due_bids(self, retailer, limit, preferred_keys=()):
+    def due_bids(self, retailer, limit, preferred_keys=(), *, fair=False):
+        # A reserved fairness turn ignores changing priority flags. Sorting by
+        # the last actual assessment prevents stock/catalog churn from keeping
+        # an already-due listing behind dirty or profitable work forever.
+        order = ("coalesce(bid_checked_at,''),next_bid_at,url" if fair else
+                 "(product_key IN (SELECT value FROM json_each(?))) DESC,"
+                 "profitable DESC,backfill_pending DESC,"
+                 "(revision!=priced_revision) DESC,next_bid_at,url")
+        params = ((retailer, now(), limit) if fair else
+                  (retailer, now(), json.dumps(list(preferred_keys)), limit))
         return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_bid_at<=?
             AND (backfill_pending=1 OR bid_checked_at IS NOT NULL
                  OR NOT EXISTS (SELECT 1 FROM inventory_state WHERE backfill_pending=1))
-            ORDER BY (product_key IN (SELECT value FROM json_each(?))) DESC,
-                profitable DESC,backfill_pending DESC,(revision!=priced_revision) DESC,next_bid_at,url LIMIT ?""",
-            (retailer, now(), json.dumps(list(preferred_keys)), limit)).fetchall()
+            ORDER BY """ + order + " LIMIT ?", params).fetchall()
 
     def priced(self, item, status, error, refresh_seconds, profitable=False):
         """A concurrent stock revision remains dirty for an immediate recheck."""
