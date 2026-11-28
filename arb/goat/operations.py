@@ -44,6 +44,8 @@ class PacketOperations:
 
     def allowed(self, codes):
         pilot = self.pilot()
+        if pilot.get('scope') == 'eligible_inventory':
+            return True  # stock/identity/size gates still run before market requests
         if pilot.get('phase') not in {'pilot', 'review'}:
             return True
         allowed = set(pilot.get('codes', []))
@@ -56,11 +58,25 @@ class PacketOperations:
         try:
             pilot = self.pilot()
             if pilot.get('phase') in {'pilot', 'review'}:
-                if pilot.get('phase') == 'review' or utcnow() >= pilot['ends_at']:
+                if (pilot.get('phase') == 'review' or
+                        (pilot.get('scope') != 'eligible_inventory' and utcnow() >= pilot['ends_at'])):
                     raise PilotDeferred('GOAT pilot completed; awaiting measured expansion review')
+            # Expanding coverage or completing the observation window must
+            # never discard an explicitly established cumulative allowance.
+            if (pilot.get('scope') == 'eligible_inventory'
+                    or pilot.get('phase') in {'pilot', 'review', 'expanded', 'operating'}
+                    or 'started_at' in pilot or 'credit_limit' in pilot):
+                try:
+                    limit = float(pilot['credit_limit'])
+                    started = datetime.fromisoformat(pilot['started_at'])
+                    if (not math.isfinite(limit) or limit <= 0 or started.tzinfo is None
+                            or datetime.now(timezone.utc)-started >= timedelta(days=90)):
+                        raise ValueError('invalid or retention-expired accounting window')
+                except (KeyError, ValueError, TypeError):
+                    raise PilotDeferred('GOAT spending bound needs review; no paid request made') from None
                 used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
                     'WHERE started_at>=?', (pilot['started_at'],)).fetchone()[0]
-                if used + cost > pilot['credit_limit']:
+                if used + cost > limit:
                     raise PilotDeferred('GOAT pilot credit allowance reached; remaining account credit preserved')
             cur = conn.execute('INSERT INTO packet_usage(started_at,endpoint,purpose,identity,estimated_credits) '
                 'VALUES (?,?,?,?,?)', (utcnow(), endpoint[:120], purpose[:40], str(identity or '')[:200], cost))

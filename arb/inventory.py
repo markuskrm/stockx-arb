@@ -138,7 +138,9 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
     while True:
         did_work = False
         pilot = goat.operations.pilot() if goat is not None else {}
-        pilot_keys = (pilot.get('codes', []) if pilot.get('phase') == 'pilot'
+        sample_keys = (pilot.get('measurement_codes', pilot.get('codes', []))
+                       if pilot.get('scope') == 'eligible_inventory' else pilot.get('codes', []))
+        pilot_keys = (sample_keys if pilot.get('phase') == 'pilot'
                       and now() < pilot.get('ends_at', '') else [])
         for name in names[cursor:] + names[:cursor]:
             # One listing per store per round keeps a large catalog from starving others.
