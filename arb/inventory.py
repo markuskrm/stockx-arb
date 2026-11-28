@@ -132,16 +132,22 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                           *, once=False, dry_run=False):
     from .scanner import (_cheap_screen, _evaluate_product, _maybe_alert, ScanStats)
     cursor = 0
+    selections = 0
     processed, market_calls = 0, 0
     while True:
         did_work = False
+        pilot = goat.operations.pilot() if goat is not None else {}
+        pilot_keys = (pilot.get('codes', []) if pilot.get('phase') == 'pilot'
+                      and now() < pilot.get('ends_at', '') else [])
         for name in names[cursor:] + names[:cursor]:
             # One listing per store per round keeps a large catalog from starving others.
-            items = store.due_bids(name, 1)
+            # Bound pilot latency without starving the normal StockX queue.
+            items = store.due_bids(name, 1, preferred_keys=pilot_keys if selections % 5 != 4 else ())
             if not items:
                 continue
             did_work = True
             item = items[0]
+            selections += 1
             try:
                 product = apply_policy(store.product(name, item['url']), cfg)
             except (ValueError, TypeError) as error:
@@ -164,7 +170,9 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                 stock_fresh = (checked_at and not item['stock_error'] and
                     (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
                     < cfg.inventory.stock_refresh_minutes*60)
-                if not stock_fresh:
+                goat_allowed = goat is not None and goat.operations.allowed([product.style_code])
+                goat_screen = goat_allowed and goat.active
+                if goat_screen and not stock_fresh:
                     if host_wait(store, name):
                         store.priced(item, 'stock_unverified', 'Shop cooldown; no market credit spent',
                                      cfg.inventory.retry_minutes*60)
@@ -181,14 +189,16 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                     store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes*60)
                     continue
                 # GOAT needs an exact stocked size. StockX may still support a sizeless item.
-                product_goat = goat if any(s.in_stock is True for s in product.sizes) else None
+                product_goat = goat if goat_screen and any(s.in_stock is True for s in product.sizes) else None
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
                     provider, scraper, market_calls < cfg.stockx.market_calls_per_scan,
                     force_fresh=False, goat=product_goat, dry_run=dry_run)
                 market_calls += int(used)
                 status = goat.observed_status if goat is not None else 'disabled'
                 error = goat.observed_error if goat is not None else 'GOAT is not configured'
-                if goat is not None and product_goat is None:
+                if goat is not None and not goat_allowed:
+                    status, error = 'pilot_deferred', None
+                elif goat_screen and product_goat is None:
                     status, error = 'size_unverified', None
                 if status in ('unavailable', 'matched') and not error:
                     error = 'GOAT bid response could not be checked'
