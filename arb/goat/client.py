@@ -287,15 +287,33 @@ class PacketClient:
     async def alias_prices(self, slug: str) -> AliasPrices:
         """Alias EU Sell Now bids, new + good box, in USD cents."""
         path = "/v1/alias/prices"
-        response = await self.get(path, {
-            "slug": slug, "product_condition": ALIAS_NEW,
-            "packaging_condition": ALIAS_GOOD_BOX, "region": ALIAS_EU}, include_metadata=True)
+        unknown_key = self._unknown_price_key(slug)
+        deferred = self.db.kv_get(unknown_key)
+        if deferred:
+            try:
+                retry_at = datetime.fromisoformat(json.loads(deferred)['retry_at'])
+                if retry_at > datetime.now(timezone.utc):
+                    raise PacketResponseError(200, "product response remains UNKNOWN; "
+                        f"retry after {retry_at.isoformat()}", path)
+            except (ValueError, TypeError, KeyError):
+                pass
+        try:
+            response = await self.get(path, {
+                "slug": slug, "product_condition": ALIAS_NEW,
+                "packaging_condition": ALIAS_GOOD_BOX, "region": ALIAS_EU}, include_metadata=True)
+        except PacketResponseError:
+            self._defer_unknown_price(slug, 'invalid_transport_response', 15)
+            raise
         if not isinstance(response, PacketResponse):
+            self._defer_unknown_price(slug, 'missing_metadata', 15)
             raise PacketResponseError(200, "missing response metadata; offers UNKNOWN", path)
         try:
             raw = validate_alias_prices(response.body, slug)
-        except PacketResponseError:
+        except PacketResponseError as error:
             self._invalid_response()
+            missing = error.message.startswith('missing availability;')
+            self._defer_unknown_price(slug, 'missing_availability' if missing else 'invalid_market',
+                                      360 if missing else 15)
             raise
         try:
             date = parsedate_to_datetime(response.date)
@@ -305,10 +323,23 @@ class PacketClient:
                 raise ValueError("stale response")
         except (ValueError, TypeError, OverflowError):
             self._invalid_response()
+            self._defer_unknown_price(slug, 'stale_http_metadata', 15)
             raise PacketResponseError(200, "missing/stale HTTP date; offers UNKNOWN", path) from None
+        if deferred:
+            self.db.kv_set(unknown_key, '')
         self.db.kv_set('packet:last_price_success_at', response.received_at.isoformat())
         self.db.kv_set('packet:last_error', '')
         return AliasPrices(raw, slug, response.received_at, date)
+
+    @staticmethod
+    def _unknown_price_key(slug):
+        return 'packet:unknown:alias-eu-new-good-v1:' + slug
+
+    def _defer_unknown_price(self, slug, reason, minutes):
+        observed = datetime.now(timezone.utc)
+        self.db.kv_set(self._unknown_price_key(slug), json.dumps({
+            'observed_at': observed.isoformat(), 'reason': reason,
+            'retry_at': (observed + timedelta(minutes=minutes)).isoformat()}))
 
     def _invalid_response(self):
         request_id = getattr(self, '_last_usage_id', None)
