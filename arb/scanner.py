@@ -444,7 +444,8 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
                             us_size=v.size, in_stock=None)
                  for v in variants if v.size]
 
-    opportunities = []
+    matched_sizes = []
+    refresh_goat = False
     by_id = {v.variant_id: v for v in variants}
     for size in sizes:
         if size.in_stock is False:      # None = unknown -> still a candidate,
@@ -485,14 +486,29 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         if market is None:
             continue
         priced = product.for_size(size)
-        # The page or this size may be cheaper than the earlier parent price.
-        # Only THIS final cost decides whether a cached GOAT quote needs live
-        # confirmation. One refresh replaces all sizes (or removes them on error).
+        matched_sizes.append((size, variant, market, priced, method))
+        # A current stocked-size StockX purchase also needs a current GOAT
+        # comparison, even when the cached GOAT book was empty. Wait until all
+        # exact sizes are checked, then refresh the product once and rebuild
+        # every size against the same response (including earlier sizes).
         q = goat_quotes.get(variant.variant_id)
         g = _goat_refresh_estimate(q, priced.landed_cost, cfg) if q else None
-        if g is not None and g.profit >= floor and not goat_live:
-            goat_product, goat_quotes, goat_live = await _goat_offers(
-                goat, sx_product, variants, fresh, candidates, 0, cfg)
+        if g is not None and g.profit >= floor:
+            refresh_goat = True
+        if (size.in_stock is True and product.price_verified and product.in_stock
+                and not product.size_stock_unverified):
+            sx_opp = _build_opportunity(priced, size.label,
+                size.us_size or variant.size or "?", sx_product, variant,
+                market, confidence, cfg)
+            if sx_opp is not None and sx_opp.sell_now is not None \
+                    and sx_opp.sell_now.profit > 0 and sx_opp.sell_now.profit >= floor:
+                refresh_goat = True
+
+    if refresh_goat and not goat_live:
+        goat_product, goat_quotes, goat_live = await _goat_offers(
+            goat, sx_product, variants, fresh, candidates, 0, cfg)
+    opportunities = []
+    for size, variant, market, priced, method in matched_sizes:
         opp = _build_opportunity(priced, size.label,
                                  size.us_size or variant.size or "?",
                                  sx_product, variant, market, confidence, cfg,
