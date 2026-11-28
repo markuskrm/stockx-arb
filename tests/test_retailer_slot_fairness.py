@@ -32,3 +32,34 @@ def test_waiting_host_releases_global_slot_for_ready_host(monkeypatch):
         finally:
             await cold.close(); await ready.close()
     asyncio.run(run())
+
+
+def test_independent_hosts_overlap_but_actual_http_stays_bounded(monkeypatch):
+    async def run():
+        monkeypatch.setattr(base, '_REQUEST_SLOT', asyncio.Semaphore(base.MAX_CONCURRENT_REQUESTS))
+        monkeypatch.setattr(base, '_HOST_STATE', {})
+        active, peak = 0, 0
+        async def response(request):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(.02)
+                return httpx.Response(200, text='ok')
+            finally:
+                active -= 1
+        rp = urllib.robotparser.RobotFileParser()
+        rp.parse(['User-agent: *', 'Allow: /'])
+        fetchers = [base.PoliteFetcher(0) for _ in range(3)]
+        try:
+            for i, f in enumerate(fetchers):
+                await f._http.aclose()
+                f._http = httpx.AsyncClient(transport=httpx.MockTransport(response))
+                f._robots[f'overlap{i}.test'] = rp
+            assert await asyncio.gather(*(f.get(f'https://overlap{i}.test/p')
+                                         for i, f in enumerate(fetchers))) == ['ok'] * 3
+            assert peak == 2
+        finally:
+            for f in fetchers:
+                await f.close()
+    asyncio.run(run())

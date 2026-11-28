@@ -192,7 +192,7 @@ class InventoryStore:
                 (item['retailer'], item['url']))
 
     def due_stock(self, retailer, limit, *, fair=False):
-        priority = ("" if fair else """(goat_status='stock_pending') DESC,
+        priority = ("" if fair else """profitable DESC,(goat_status='stock_pending') DESC,
             EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||product_key AND g.found=1) DESC,
             EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
         return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
