@@ -44,7 +44,9 @@ def test_reede_bounds_fresh_and_backlog_requests_and_rotates_both():
                 scraper = ReedeScraper(cfg, db)
                 await scraper.fetcher._http.aclose()
                 scraper.fetcher._http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-                scraper.fetcher._wait_turn = AsyncMock()
+                # The HTTP slot now calls the non-sleeping atomic turn claim;
+                # this request-plan test mocks pacing, not the HTTP transport.
+                scraper.fetcher._claim_turn = lambda *args: 0
                 before = len(calls)
                 try:
                     products = await scraper.scan()

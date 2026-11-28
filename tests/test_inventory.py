@@ -213,9 +213,15 @@ def test_market_worker_rechecks_inventory_without_running_a_catalog_crawl(store)
     goat = ObservedGoat(fake,store.db,c.goat)
     scraper = AsyncMock()
     scraper.enrich.return_value = p
+    scraper.enrich_many.return_value = [(p, p)]
     notifier = AsyncMock()
     notifier.send.return_value = True
     with patch('arb.inventory.create_scraper',return_value=scraper):
+        asyncio.run(price_inventory(c,store,CatalogResolver(None,store.db,3),
+            FixtureProvider(fixtures.market_data()),goat,notifier,['ballzy'],once=True))
+        assert fake.price_calls == 0 and notifier.send.await_count == 0
+        assert store.state('ballzy',p.url)['goat_status'] == 'stock_pending'
+        asyncio.run(refresh_stock('ballzy', c, store, scraper))
         asyncio.run(price_inventory(c,store,CatalogResolver(None,store.db,3),
             FixtureProvider(fixtures.market_data()),goat,notifier,['ballzy'],once=True))
     assert fake.price_calls == 1 and notifier.send.await_count == 1

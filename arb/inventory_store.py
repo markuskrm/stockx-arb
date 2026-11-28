@@ -48,9 +48,15 @@ def product_key(p):
 
 
 def facts(p):
-    return {'code': p.style_code, 'price': p.price, 'currency': p.currency,
+    # SQLite/Pydantic round-trip whole prices as floats. Equal money values
+    # must not become stock changes solely because one caller supplied an int.
+    sizes = [s.model_dump() for s in p.sizes]
+    for size in sizes:
+        if size['price'] is not None:
+            size['price'] = float(size['price'])
+    return {'code': p.style_code, 'price': float(p.price), 'currency': p.currency,
             'in_stock': p.in_stock, 'sizes': sorted(
-                [s.model_dump() for s in p.sizes], key=lambda s: (s['system'], s['label']))}
+                sizes, key=lambda s: (s['system'], s['label']))}
 
 
 def digest(p):
@@ -161,7 +167,9 @@ class InventoryStore:
         self.db.upsert_retail_product(p)
         with self.db.conn:
             self.db.conn.execute("""UPDATE inventory_state SET stock_checked_at=?,stock_hash=?,stock_error=NULL,
-                next_stock_at=?,revision=revision+?,next_bid_at=CASE WHEN ? THEN '' ELSE next_bid_at END
+                next_stock_at=?,revision=revision+?,
+                next_bid_at=CASE WHEN ? OR goat_status IN ('stock_pending','stock_unverified') THEN '' ELSE next_bid_at END,
+                goat_status=CASE WHEN goat_status IN ('stock_pending','stock_unverified') THEN 'stock_ready' ELSE goat_status END
                 WHERE retailer=? AND url=?""", (now(), digest(p), later(refresh_seconds),
                     int(changed), changed, p.retailer, p.url))
             self._sizes(p, 'product_page', not p.size_stock_unverified)
@@ -175,9 +183,20 @@ class InventoryStore:
             self.db.conn.execute('UPDATE inventory_state SET stock_error=?,next_stock_at=? '
                 'WHERE retailer=? AND url=?', (str(error)[:300], later(retry_seconds), retailer, url))
 
-    def due_stock(self, retailer, limit):
+    def request_stock(self, item):
+        """Queue source work; never bypass a failed page's retry deadline."""
+        with self.db.conn:
+            self.db.conn.execute("""UPDATE inventory_state SET
+                next_stock_at=CASE WHEN stock_error IS NULL THEN '' ELSE next_stock_at END,
+                goat_status='stock_pending' WHERE retailer=? AND url=?""",
+                (item['retailer'], item['url']))
+
+    def due_stock(self, retailer, limit, *, fair=False):
+        priority = ("" if fair else """(goat_status='stock_pending') DESC,
+            EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||product_key AND g.found=1) DESC,
+            EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
         return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
-            ORDER BY (stock_error IS NOT NULL),coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?""",
+            ORDER BY """ + priority + "(stock_error IS NOT NULL),coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?",
             (retailer, now(), limit)).fetchall()
 
     def due_bids(self, retailer, limit, preferred_keys=(), *, fair=False):
@@ -185,6 +204,7 @@ class InventoryStore:
         # the last actual assessment prevents stock/catalog churn from keeping
         # an already-due listing behind dirty or profitable work forever.
         order = ("coalesce(bid_checked_at,''),next_bid_at,url" if fair else
+                 "(goat_status='stock_ready') DESC,"
                  "(product_key IN (SELECT value FROM json_each(?))) DESC,"
                  "profitable DESC,backfill_pending DESC,"
                  "(revision!=priced_revision) DESC,next_bid_at,url")
@@ -199,13 +219,22 @@ class InventoryStore:
         """A concurrent stock revision remains dirty for an immediate recheck."""
         error = str(error)[:300] if error else None
         with self.db.conn:
+            # A stock batch can finish while a StockX-only evaluation awaits
+            # network I/O. Its wakeup must survive the older pending result,
+            # including an unchanged stock hash/revision.
+            current = self.state(item['retailer'], item['url'])
+            completed = (status in ('stock_pending', 'stock_unverified') and
+                (current['goat_status'] == 'stock_ready' or
+                 current['stock_checked_at'] != item['stock_checked_at']))
+            if completed:
+                status, error = 'stock_ready', None
             self.db.conn.execute("""UPDATE inventory_state SET bid_checked_at=?,goat_status=?,bid_error=?,
                 bid_attempts=bid_attempts+1,profitable=CASE WHEN ? IS NULL THEN ? ELSE profitable END,
                 backfill_pending=CASE WHEN ? IS NULL OR bid_attempts>=1 THEN 0 ELSE backfill_pending END,
                 priced_revision=CASE WHEN revision=? AND ? IS NULL THEN ? ELSE priced_revision END,
-                next_bid_at=CASE WHEN revision=? THEN ? ELSE '' END WHERE retailer=? AND url=?""",
+                next_bid_at=CASE WHEN ? OR revision!=? THEN '' ELSE ? END WHERE retailer=? AND url=?""",
                 (now(), status, error, error, int(profitable), error,
-                 item['revision'], error, item['revision'], item['revision'],
+                 item['revision'], error, item['revision'], completed, item['revision'],
                  later(refresh_seconds), item['retailer'], item['url']))
 
     def prune(self, days=30):

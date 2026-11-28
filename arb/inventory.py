@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
 
 from .goat.market import GoatMarket
-from .inventory_store import InventoryStore, inventory_summary, now
+from .matching import style_ids_match
+from .inventory_store import InventoryStore, digest, inventory_summary, now
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
 
@@ -17,6 +19,88 @@ log = logging.getLogger(__name__)
 SUPPORTED = frozenset({'sportland', 'ballzy', 'teamsport', 'reede'})
 HOSTS = {'sportland':'sportland.ee','ballzy':'ballzy.eu',
          'teamsport':'www.teamsport.ee','reede':'reede.ee'}
+
+
+class ScraperPool:
+    """Reuse connections/robots for five minutes; retire failed sessions."""
+    def __init__(self, cfg, store):
+        self.cfg, self.store, self.items = cfg, store, {}
+
+    async def get(self, name):
+        entry = self.items.get(name)
+        if entry is not None and time.monotonic() - entry[0] >= 300:
+            await self.discard(name)
+        if name not in self.items:
+            self.items[name] = (time.monotonic(), create_scraper(name, self.cfg.retailers[name], self.store.db))
+        return self.items[name][1]
+
+    async def discard(self, name):
+        entry = self.items.pop(name, None)
+        if entry is not None:
+            await entry[1].close()
+
+    async def close(self):
+        for name in list(self.items):
+            await self.discard(name)
+
+
+class CoalescingProvider:
+    """Concurrent stores share a just-completed StockX product read."""
+    def __init__(self, provider):
+        self.provider, self.locks, self.recent = provider, {}, {}
+
+    async def get_market_data(self, product_id):
+        async with self.locks.setdefault(product_id, asyncio.Lock()):
+            cached = self.recent.get(product_id)
+            if cached is not None and time.monotonic() - cached[0] < 1:
+                return cached[1]
+            result = await self.provider.get_market_data(product_id)
+            if result:
+                self.recent[product_id] = time.monotonic(), result
+                if len(self.recent) > 2048:
+                    self.recent.pop(next(iter(self.recent)))
+            return result
+
+
+def cached_goat_absence(product, cfg, db):
+    """Only the actual SKU's fresh negative catalog observation is absence."""
+    if not product.style_code:
+        return False
+    cached = db.get_goat_product('sku:' + product.style_code, cfg.goat.negative_cache_days)
+    if cached is None:
+        sx = db.get_resolution(product.style_code, cfg.stockx.negative_cache_days)
+        if (sx is not None and sx[0] is not None and sx[1] >= cfg.filters.alert_min_confidence
+                and sx[0].style_id and not re.search(r'[/,]', sx[0].style_id)
+                and style_ids_match(product.style_code, sx[0].style_id, sx[0].title)):
+            legacy = db.get_goat_product(sx[0].product_id, cfg.goat.negative_cache_days)
+            if legacy is not None and legacy[0] is None:
+                cached = legacy
+    return cached is not None and cached[0] is None
+
+
+def goat_sized_stock(product):
+    """The current Alias contract exposes numeric sizes, never guessed letters."""
+    return any(s.in_stock is True and (s.ean or
+        (s.us_size and re.fullmatch(r'\d+(?:[.,]\d+)?', s.us_size.strip())) or
+        (s.system.upper() in {'EU', 'US', 'UK'} and re.match(r'^\d', s.label)))
+        for s in product.sizes)
+
+
+def unmatched_wait(product, cfg, db):
+    """Avoid repeating source work for two valid catalog misses; honor expiry."""
+    if not cached_goat_absence(product, cfg, db):
+        return None
+    sx = db.get_resolution(product.style_code, cfg.stockx.negative_cache_days)
+    if sx is None or sx[0] is not None:
+        return None
+    seconds = cfg.inventory.unmatched_refresh_minutes * 60
+    for table, key, ttl in (('stockx_products', 'cache_key', cfg.stockx.negative_cache_days),
+                            ('goat_products', 'stockx_product_id', cfg.goat.negative_cache_days)):
+        identity = product.style_code if table == 'stockx_products' else 'sku:' + product.style_code
+        row = db.conn.execute('SELECT resolved_at FROM ' + table + ' WHERE ' + key + '=?', (identity,)).fetchone()
+        expires = datetime.fromisoformat(row[0]).timestamp() + ttl * 86400
+        seconds = min(seconds, max(1, expires - time.time()))
+    return seconds
 
 
 def host_wait(store, name):
@@ -93,9 +177,13 @@ async def sync_catalog(name, cfg, store, scraper=None):
         await scraper.close()
 
 
-async def refresh_stock(name, cfg, store, scraper=None, limit=None):
+async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=False):
+    owned = scraper is None
     scraper = scraper or create_scraper(name, cfg.retailers[name], store.db)
-    items = store.due_stock(name, limit or cfg.inventory.stock_batch)
+    advertised = getattr(scraper, 'detail_batch_size', 1)
+    batch_size = max(cfg.inventory.stock_batch, advertised if isinstance(advertised, int) else 1)
+    items = store.due_stock(name, limit or min(100, batch_size), fair=fair)
+    started = time.monotonic()
     checked = 0
     try:
         if host_wait(store, name):
@@ -119,18 +207,33 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None):
                 if (confirmed is None or not confirmed.price_verified
                         or not same_identity(old, confirmed) or not valid_price(confirmed, cfg)):
                     raise ValueError('Current price/stock/identity could not be confirmed')
-                store.detail(confirmed, cfg.inventory.stock_refresh_minutes * 60)
+                wait = unmatched_wait(confirmed, cfg, store.db)
+                store.detail(confirmed, wait if wait is not None else cfg.inventory.stock_refresh_minutes * 60)
                 checked += 1
             except Exception as error:
                 store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
             store.db.kv_set('scanner_heartbeat', now())
         return checked
     finally:
-        await scraper.close()
+        store.db.kv_set('inventory:stock_batch:' + name, json.dumps({
+            'at': now(), 'attempted': len(items), 'confirmed': checked,
+            'elapsed_seconds': round(time.monotonic()-started, 3), 'fair': fair}))
+        if owned:
+            await scraper.close()
 
 
 async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                           *, once=False, dry_run=False):
+    pool = ScraperPool(cfg, store)
+    try:
+        return await _price_inventory(cfg, store, resolver, provider, goat, notifier, names,
+                                      pool, once=once, dry_run=dry_run)
+    finally:
+        await pool.close()
+
+
+async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names, pool,
+                           *, once=False, dry_run=False):
     from .scanner import (_cheap_screen, _evaluate_product, _maybe_alert, ScanStats)
     cursor = 0
     selections = 0
@@ -160,8 +263,10 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                 continue
             if not _cheap_screen(product, cfg):
                 store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes * 60)
+                await asyncio.sleep(0)
                 continue
-            scraper = ConfirmingScraper(create_scraper(name, cfg.retailers[name], store.db), cfg, store)
+            scraper = ConfirmingScraper(await pool.get(name), cfg, store)
+            started = time.monotonic()
             stats = ScanStats(dry_run)
             if goat is not None:
                 goat.begin()
@@ -169,40 +274,37 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                     goat.observed_status = 'unavailable'
                     goat.observed_error = 'GOAT is temporarily unavailable; StockX continues'
             error, status, profitable = None, 'not_checked', False
+            stock_pending = False
             try:
                 # Do not spend market credits on a shop page that cannot establish stock.
                 checked_at = item['stock_checked_at']
                 stock_fresh = (checked_at and not item['stock_error'] and
                     (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
-                    < cfg.inventory.stock_refresh_minutes*60)
+                    < cfg.inventory.stock_refresh_minutes*60 and item['stock_hash'] == digest(product))
                 goat_allowed = goat is not None and goat.operations.allowed([product.style_code])
-                goat_screen = goat_allowed and goat.active
-                if goat_screen and not stock_fresh:
-                    if host_wait(store, name):
-                        store.priced(item, 'stock_unverified', 'Shop cooldown; no market credit spent',
-                                     cfg.inventory.retry_minutes*60)
-                        continue
-                    confirmed = await scraper.enrich(product)
-                    if (confirmed is None or not confirmed.price_verified or not same_identity(product, confirmed)
-                            or not valid_price(confirmed, cfg)):
-                        store.priced(item, 'stock_unverified', 'Shop price/stock unavailable; no market credit spent',
-                                     cfg.inventory.retry_minutes*60)
-                        continue
-                    product = apply_policy(confirmed, cfg)
-                    item = store.state(name, item['url'])
+                no_goat_match = cached_goat_absence(product, cfg, store.db) if goat_allowed else False
+                goat_screen = goat_allowed and goat.active and not no_goat_match
+                no_routes = unmatched_wait(product, cfg, store.db) if no_goat_match else None
+                stock_pending = goat_allowed and goat.active and not stock_fresh and no_routes is None
+                if stock_pending:
+                    store.request_stock(item)
                 if not product.in_stock:
                     store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes*60)
                     continue
                 # GOAT needs an exact stocked size. StockX may still support a sizeless item.
-                product_goat = goat if goat_screen and any(s.in_stock is True for s in product.sizes) else None
+                product_goat = goat if goat_screen and stock_fresh and goat_sized_stock(product) else None
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
-                    provider, scraper, market_calls < cfg.stockx.market_calls_per_scan,
+                    provider, scraper, market_calls < cfg.stockx.market_calls_per_scan and not stock_pending,
                     force_fresh=False, goat=product_goat, dry_run=dry_run)
                 market_calls += int(used)
                 status = goat.observed_status if goat is not None else 'disabled'
                 error = goat.observed_error if goat is not None else 'GOAT is not configured'
                 if goat is not None and not goat_allowed:
                     status, error = 'pilot_deferred', None
+                elif stock_pending:
+                    status, error = 'stock_pending', None
+                elif no_goat_match:
+                    status, error = 'no_match', None
                 elif goat_screen and product_goat is None:
                     status, error = 'size_unverified', None
                 if status in ('unavailable', 'matched') and not error:
@@ -217,18 +319,28 @@ async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                 if stats.error:
                     error = stats.error
             except Exception as exc:
-                error, status = str(exc)[:300], 'unavailable'
+                error, status = str(exc)[:300], 'stock_pending' if stock_pending else 'unavailable'
                 log.warning('inventory bids %s %s failed: %s', name, product.style_code, error)
             finally:
-                await scraper.close()
+                failures = getattr(getattr(scraper.scraper, 'fetcher', None), '_given_up', None)
+                if isinstance(failures, set) and failures:
+                    await pool.discard(name)
             wait = (cfg.inventory.retry_minutes if error else cfg.inventory.hot_bid_minutes
                     if profitable else cfg.inventory.bid_refresh_minutes) * 60
+            if status == 'stock_pending':
+                wait = cfg.inventory.retry_minutes * 60
+            if status == 'no_match':
+                negative_wait = unmatched_wait(product, cfg, store.db)
+                if negative_wait is not None:
+                    wait = negative_wait
             store.priced(item, status, error, wait, profitable)
             store.db.kv_set('scanner_heartbeat', now())
             store.db.kv_set('inventory:last_bid_progress', json.dumps({
                 'at': now(), 'retailer': name, 'sku': product.style_code, 'goat_status': status,
-                'alerts_sent': stats.alerts_sent, 'error': error}))
+                'alerts_sent': stats.alerts_sent, 'error': error,
+                'elapsed_seconds': round(time.monotonic()-started, 3)}))
             processed += 1
+            await asyncio.sleep(0)
             if processed >= cfg.inventory.market_batch:
                 # An explicit bounded batch, with the same global daily budget
                 # and request pacing as the scanner. Catalog caps reset per batch.
@@ -257,6 +369,7 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
     market_cfg = cfg.model_copy(deep=True)
     # Respect shared product caches and the configured negative-catalog lifetime.
     client, resolver, provider = _build_stockx(market_cfg, secrets, db)
+    provider = CoalescingProvider(provider)
     goat = (ObservedGoat(PacketClient(secrets.packet_api_key, db, market_cfg.goat), db, market_cfg.goat)
             if secrets.packet_configured and market_cfg.goat.enabled else None)
 
@@ -288,17 +401,28 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
             await asyncio.sleep(cfg.retailers[name].scan_interval_minutes * 60)
 
     async def stocks(name):
-        while True:
-            try:
-                wait = host_wait(store, name)
-                if wait:
-                    await asyncio.sleep(min(60, wait))
-                    continue
-                await refresh_stock(name, cfg, store)
-            except Exception as error:
-                if not retry_contention(error, "stock " + name):
-                    log.exception('inventory stock %s failed; retrying', name)
-            await asyncio.sleep(cfg.inventory.idle_seconds)
+        pool = ScraperPool(cfg, store)
+        batches = 0
+        try:
+            while True:
+                try:
+                    wait = host_wait(store, name)
+                    if wait:
+                        await asyncio.sleep(min(60, wait))
+                        continue
+                    await refresh_stock(name, cfg, store, await pool.get(name), fair=batches % 5 == 4)
+                    batches += 1
+                    entry = pool.items.get(name)
+                    failures = getattr(getattr(entry[1], 'fetcher', None), '_given_up', None) if entry else None
+                    if isinstance(failures, set) and failures:
+                        await pool.discard(name)
+                except Exception as error:
+                    if not retry_contention(error, "stock " + name):
+                        log.exception('inventory stock %s failed; retrying', name)
+                        await pool.discard(name)
+                await asyncio.sleep(cfg.inventory.idle_seconds)
+        finally:
+            await pool.close()
 
     async def health():
         while True:
@@ -311,10 +435,10 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                     raise
             await asyncio.sleep(30)
 
-    async def prices():
+    async def prices(name, local_goat):
         while True:
             try:
-                await price_inventory(market_cfg, store, resolver, provider, goat, notifier, names,
+                await price_inventory(market_cfg, store, resolver, provider, local_goat, notifier, [name],
                                       dry_run=dry_run)
                 return
             except sqlite3.OperationalError as error:
@@ -323,8 +447,13 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                 await asyncio.sleep(cfg.inventory.idle_seconds)
 
     try:
+        # Observer status is per worker; transport, leases, quote cache and
+        # accounting remain shared. A slow retailer/StockX read cannot hold
+        # every other store's bid queue behind it.
+        workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
+                   for name in names}
         await asyncio.gather(*(catalogs(n) for n in names), *(stocks(n) for n in names),
-                             prices(), health())
+                             *(prices(n, workers[n]) for n in names), health())
     finally:
         await client.close()
         if goat is not None:

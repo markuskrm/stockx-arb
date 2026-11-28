@@ -69,6 +69,10 @@ class SportlandScraper(RetailerScraper):
     base = "https://sportland.ee"
     sitemap_path = "/media/sitemap_EE.xml"
 
+    @property
+    def detail_batch_size(self):
+        return max(1, min(100, self.cfg.graphql_batch_size))
+
     async def _graphql(self, query: str) -> Optional[dict]:
         raw = await self.fetcher.get(f"{self.base}/graphql?query=" + quote(query))
         if not raw:

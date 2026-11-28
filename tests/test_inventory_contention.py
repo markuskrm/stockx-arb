@@ -50,7 +50,7 @@ def test_transient_contention_retries_worker_without_closing_the_shared_db(monke
                 raise sqlite3.OperationalError("database is locked")
             return 0
         monkeypatch.setattr(inventory, "host_wait", wait)
-        async def stocks(*args):
+        async def stocks(*args, **kwargs):
             if worker == "stock":
                 retried.set()
             await never.wait()
@@ -62,6 +62,7 @@ def test_transient_contention_retries_worker_without_closing_the_shared_db(monke
                 retried.set()
             await never.wait()
         monkeypatch.setattr(inventory, "refresh_stock", stocks)
+        monkeypatch.setattr(inventory, "create_scraper", lambda *args: AsyncMock())
         monkeypatch.setattr(inventory, "price_inventory", prices)
         task = asyncio.create_task(inventory.run_inventory_loop(cfg, db, AsyncMock()))
         try:

@@ -167,7 +167,8 @@ def test_unknown_shop_stock_spends_no_market_credit(setup):
         asyncio.run(price_inventory(cfg, store, CatalogResolver(None, db, 3), provider,
             ObservedGoat(LiveAliasPacket(), db, cfg.goat), notifier, ['ballzy'], once=True))
     provider.get_market_data.assert_not_awaited()
-    assert store.state('ballzy', product.url)['goat_status'] == 'stock_unverified'
+    assert store.state('ballzy', product.url)['goat_status'] == 'stock_pending'
+    scraper.enrich.assert_not_awaited()  # the dedicated stock worker handles this
 
 
 def test_blocked_reede_pages_do_not_dominate_pilot_cost_sample(setup):

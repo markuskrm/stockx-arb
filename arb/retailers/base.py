@@ -112,10 +112,9 @@ class PoliteFetcher:
             return self._robots[host]
         rp = urllib.robotparser.RobotFileParser()
         try:
-            async with _REQUEST_SLOT:
-                if await self._wait_turn(host, None) is False:
-                    return None
-                resp = await self._http.get(f"https://{host}/robots.txt")
+            resp = await self._request(f"https://{host}/robots.txt", host, None)
+            if resp is None:
+                return None
             if resp.status_code in (401, 403, 429):
                 self._refused(host, resp)
             if resp.status_code in (401, 403):
@@ -142,28 +141,55 @@ class PoliteFetcher:
         return rp
 
     async def _wait_turn(self, host: str, rp) -> bool:
+        """Compatibility helper for callers only waiting on a host's pace."""
+        delay = self._delay(rp)
+        while True:
+            if self._cooldown(host) > time.time():
+                return False
+            wait = self._claim_turn(host, delay)
+            if wait <= 0:
+                return True
+            await asyncio.sleep(wait)
+
+    def _delay(self, rp):
         delay = self.base_delay_s
         if rp is not None:
             crawl_delay = rp.crawl_delay(USER_AGENT) or rp.crawl_delay("*")
             if crawl_delay:
                 delay = max(delay, float(crawl_delay))
-        delay *= 1 + random.random() * 0.3      # jitter, always slower not faster
+        return delay * (1 + random.random() * 0.3)
+
+    def _claim_turn(self, host, delay):
+        now = time.time()
+        if self.db is not None:
+            return self.db.retailer_host_turn(host, delay, now)
+        state = _HOST_STATE.setdefault(host, {})
+        delay = max(delay, state.get("delay", 0))
+        wait = state.get("last", 0) + delay - now
+        if wait <= 0:
+            state["last"] = now
+            state["delay"] = delay
+        return wait
+
+    async def _request(self, url, host, rp):
+        """Serialize actual HTTP, while a host's quiet period blocks only it.
+
+        Claim the persisted turn immediately before sending, not before
+        waiting for the global slot, so pacing also holds across processes.
+        """
+        delay = self._delay(rp)
         while True:
-            now = time.time()
-            if self._cooldown(host) > now:
+            if self._cooldown(host) > time.time():
                 self._note_failure(host, "shared host cooldown")
-                return False
-            if self.db is not None:
-                wait = self.db.retailer_host_turn(host, delay, now)
-            else:
-                state = _HOST_STATE.setdefault(host, {})
-                delay = max(delay, state.get("delay", 0))
-                wait = state.get("last", 0) + delay - now
+                return None
+            async with _REQUEST_SLOT:
+                # A different process can establish a refusal while this
+                # task waits for the slot; do not send through that cooldown.
+                if self._cooldown(host) > time.time():
+                    return None
+                wait = self._claim_turn(host, delay)
                 if wait <= 0:
-                    state["last"] = now
-                    state["delay"] = delay
-            if wait <= 0:
-                return True
+                    return await self._http.get(url)
             await asyncio.sleep(wait)
 
     async def get(self, url: str) -> Optional[str]:
@@ -188,10 +214,9 @@ class PoliteFetcher:
             log.info("robots.txt disallows %s — skipping", path)
             return None
         try:
-            async with _REQUEST_SLOT:
-                if await self._wait_turn(host, rp) is False:
-                    return None
-                resp = await self._http.get(url)
+            resp = await self._request(url, host, rp)
+            if resp is None:
+                return None
         except httpx.HTTPError as e:
             log.warning("request failed for %s: %s", url, e)
             self._note_failure(host, str(e)[:60])
@@ -221,6 +246,7 @@ class RetailerScraper(ABC):
     """One instance per retailer per scan cycle."""
 
     name: str = "unnamed"
+    detail_batch_size: int = 1
 
     async def iter_catalog(self):
         for product in await self.scan():
