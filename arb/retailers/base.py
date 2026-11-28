@@ -269,6 +269,7 @@ class RetailerScraper(ABC):
     def __init__(self, cfg: RetailerConfig, db: "Optional[Database]" = None):
         self.cfg = cfg
         self.db = db          # for sitemap caches / rotation state; may be None
+        self.detail_errors: dict[str, str] = {}
         self.fetcher = PoliteFetcher(cfg.request_delay_seconds, db)
 
     # -- sitemap helpers (for retailers whose catalog comes from sitemaps) ----

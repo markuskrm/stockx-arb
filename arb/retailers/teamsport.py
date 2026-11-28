@@ -196,12 +196,20 @@ class TeamsportScraper(RetailerScraper):
         )
 
     async def enrich(self, product: Product) -> Optional[Product]:
+        self.detail_errors.pop(product.url, None)
         html = await self.fetcher.get(product.url)
         if not html:
             return None
+        own = _own_price_block(html)
+        if not own and re.search(r'<title[^>]*>\s*(?:Otsingu tulemused|Search results)', html, re.I):
+            # Removed URL rewrites can land on search pages with OTHER shoes'
+            # jsonConfig. Keep this UNKNOWN and avoid downloading that large
+            # search page every short retry interval.
+            self.detail_errors[product.url] = 'Product URL returned search results; availability UNKNOWN'
+            return None
         enriched = product.model_copy(deep=True)
 
-        prices = [float(p) for p in _PRICE_RE.findall(_own_price_block(html))
+        prices = [float(p) for p in _PRICE_RE.findall(own)
                   if float(p) > 0]
         if prices:
             enriched.price = min(prices)

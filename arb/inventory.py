@@ -214,6 +214,17 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
                 try:
                     if (confirmed is None or not confirmed.price_verified
                             or not same_identity(old, confirmed) or not valid_price(confirmed, cfg)):
+                        errors = getattr(scraper, 'detail_errors', {})
+                        reason = errors.get(old.url) if isinstance(errors, dict) else None
+                        if reason:
+                            store.stock_failed(name, old.url, reason,
+                                max(cfg.inventory.retry_minutes, cfg.inventory.unmatched_refresh_minutes) * 60)
+                            finished.add(old.url)
+                            store.db.kv_set('inventory:stock_progress:' + name, json.dumps({
+                                'at': now(), 'planned': len(items), 'attempted': attempted,
+                                'confirmed': checked, 'sku': old.style_code, 'error': reason,
+                                'elapsed_seconds': round(time.monotonic()-started, 3)}))
+                            continue
                         raise ValueError('Current price/stock/identity could not be confirmed')
                     wait = unmatched_wait(confirmed, cfg, store.db)
                     store.detail(confirmed, wait if wait is not None else cfg.inventory.stock_refresh_minutes * 60)
