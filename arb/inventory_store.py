@@ -211,8 +211,6 @@ class InventoryStore:
         params = ((retailer, now(), limit) if fair else
                   (retailer, now(), json.dumps(list(preferred_keys)), limit))
         return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_bid_at<=?
-            AND (backfill_pending=1 OR bid_checked_at IS NOT NULL
-                 OR NOT EXISTS (SELECT 1 FROM inventory_state WHERE backfill_pending=1))
             ORDER BY """ + order + " LIMIT ?", params).fetchall()
 
     def priced(self, item, status, error, refresh_seconds, profitable=False):

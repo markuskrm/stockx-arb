@@ -181,13 +181,14 @@ def test_stock_change_during_bid_request_is_not_lost(store):
     assert current['revision'] != current['priced_revision'] and current['next_bid_at'] == ''
 
 
-def test_existing_first_pass_precedes_unseen_products_and_survives_restart(store):
+def test_existing_backfill_does_not_block_new_products_at_other_stores(store):
     p = product()
     store.db.upsert_retail_product(p)
     store.seed(['ballzy'])
     new = product('teamsport')
     store.catalog(new)
-    assert store.due_bids('teamsport',1) == []
+    assert store.due_bids('teamsport',1)[0]['url'] == new.url
+    assert store.state(p.retailer, p.url)['backfill_pending'] == 1
     store.priced(store.state(p.retailer,p.url),'no_match',None,1800)
     reopened = InventoryStore(store.db)
     assert reopened.due_bids('teamsport',1)

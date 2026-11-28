@@ -177,6 +177,17 @@ async def sync_catalog(name, cfg, store, scraper=None):
         await scraper.close()
 
 
+async def detail_results(scraper, products):
+    # Concrete adapters stream pages; small test/third-party adapters exposing
+    # only the original batch interface remain compatible.
+    if getattr(type(scraper), 'iter_details', None) is not None:
+        async for pair in scraper.iter_details(products):
+            yield pair
+    else:
+        for pair in await scraper.enrich_many(products):
+            yield pair
+
+
 async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=False):
     owned = scraper is None
     scraper = scraper or create_scraper(name, cfg.retailers[name], store.db)
@@ -184,7 +195,8 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
     batch_size = max(cfg.inventory.stock_batch, advertised if isinstance(advertised, int) else 1)
     items = store.due_stock(name, limit or min(100, batch_size), fair=fair)
     started = time.monotonic()
-    checked = 0
+    checked, attempted = 0, 0
+    finished = set()
     try:
         if host_wait(store, name):
             return 0
@@ -195,28 +207,33 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
             except (ValueError, TypeError) as error:
                 store.stock_failed(name, item['url'], error, cfg.inventory.retry_minutes * 60)
         try:
-            results = await scraper.enrich_many(products)
+            async for old, confirmed in detail_results(scraper, products):
+                attempted += 1
+                if confirmed is None and host_wait(store, name):
+                    break  # host refusal is not a failed check of every queued item
+                try:
+                    if (confirmed is None or not confirmed.price_verified
+                            or not same_identity(old, confirmed) or not valid_price(confirmed, cfg)):
+                        raise ValueError('Current price/stock/identity could not be confirmed')
+                    wait = unmatched_wait(confirmed, cfg, store.db)
+                    store.detail(confirmed, wait if wait is not None else cfg.inventory.stock_refresh_minutes * 60)
+                    checked += 1
+                except Exception as error:
+                    store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
+                finished.add(old.url)
+                store.db.kv_set('scanner_heartbeat', now())
+                store.db.kv_set('inventory:stock_progress:' + name, json.dumps({
+                    'at': now(), 'planned': len(items), 'attempted': attempted,
+                    'confirmed': checked, 'sku': old.style_code,
+                    'elapsed_seconds': round(time.monotonic()-started, 3)}))
         except Exception as error:
             for item in items:
-                store.stock_failed(name, item['url'], error, cfg.inventory.retry_minutes * 60)
-            return 0
-        for old, confirmed in results:
-            if confirmed is None and host_wait(store, name):
-                break  # host refusal is not a separate failed check of every queued item
-            try:
-                if (confirmed is None or not confirmed.price_verified
-                        or not same_identity(old, confirmed) or not valid_price(confirmed, cfg)):
-                    raise ValueError('Current price/stock/identity could not be confirmed')
-                wait = unmatched_wait(confirmed, cfg, store.db)
-                store.detail(confirmed, wait if wait is not None else cfg.inventory.stock_refresh_minutes * 60)
-                checked += 1
-            except Exception as error:
-                store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
-            store.db.kv_set('scanner_heartbeat', now())
+                if item['url'] not in finished:
+                    store.stock_failed(name, item['url'], error, cfg.inventory.retry_minutes * 60)
         return checked
     finally:
         store.db.kv_set('inventory:stock_batch:' + name, json.dumps({
-            'at': now(), 'attempted': len(items), 'confirmed': checked,
+            'at': now(), 'planned': len(items), 'attempted': attempted, 'confirmed': checked,
             'elapsed_seconds': round(time.monotonic()-started, 3), 'fair': fair}))
         if owned:
             await scraper.close()

@@ -255,6 +255,15 @@ class RetailerScraper(ABC):
     async def enrich_many(self, products):
         return [(p, await self.enrich(p)) for p in products]
 
+    async def iter_details(self, products):
+        """Publish each page immediately; true bulk adapters keep their batch."""
+        if self.detail_batch_size > 1:
+            for pair in await self.enrich_many(products):
+                yield pair
+        else:
+            for p in products:
+                yield p, await self.enrich(p)
+
     def __init__(self, cfg: RetailerConfig, db: "Optional[Database]" = None):
         self.cfg = cfg
         self.db = db          # for sitemap caches / rotation state; may be None

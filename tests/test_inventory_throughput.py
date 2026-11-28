@@ -145,6 +145,23 @@ def test_stock_worker_uses_advertised_bounded_detail_batch(flow):
     assert len(scraper.enrich_many.await_args.args[0]) == 8
 
 
+def test_streamed_stock_wakes_pricing_before_next_page_and_survives_later_failure(flow):
+    store, cfg, p, _ = flow
+    second = p.model_copy(update={'url': p.url + '/second'})
+    store.catalog(second)
+    store.request_stock(store.state(p.retailer, p.url))
+    class Stream:
+        detail_batch_size = 1
+        async def iter_details(self, products):
+            yield p, p
+            assert store.state(p.retailer, p.url)['goat_status'] == 'stock_ready'
+            assert store.state(p.retailer, p.url)['stock_checked_at']
+            raise RuntimeError('later page failed')
+    assert asyncio.run(refresh_stock('ballzy', cfg, store, Stream())) == 1
+    assert store.state(p.retailer, p.url)['stock_error'] is None
+    assert store.state(second.retailer, second.url)['stock_error'] == 'later page failed'
+
+
 def test_market_reuses_scraper_session_and_closes_it_on_cancellation(flow):
     store, cfg, p, goat = flow
     store.detail(p, 3600)
