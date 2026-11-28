@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from datetime import datetime, timezone
 
@@ -255,43 +256,71 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
     goat = (ObservedGoat(PacketClient(secrets.packet_api_key, db, market_cfg.goat), db, market_cfg.goat)
             if secrets.packet_configured and market_cfg.goat.enabled else None)
 
+    def retry_contention(error, worker):
+        code = getattr(error, "sqlite_errorcode", None)
+        busy = (code is not None and (code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
+        if not isinstance(error, sqlite3.OperationalError) or not (
+                busy or str(error).lower() in {"database is locked", "database table is locked"}):
+            return False
+        db.conn.rollback()
+        log.warning("inventory %s temporarily blocked by SQLite; retrying", worker)
+        return True
+
     async def catalogs(name):
         while True:
-            wait = host_wait(store, name)
-            if wait:
-                db.kv_set(f'scan_status:{name}', 'blocked')
-                db.kv_set(f'scan_error:{name}', 'Shop cooldown; existing inventory retained')
-                await asyncio.sleep(min(60, wait))
-                continue
             try:
+                wait = host_wait(store, name)
+                if wait:
+                    db.kv_set(f'scan_status:{name}', 'blocked')
+                    db.kv_set(f'scan_error:{name}', 'Shop cooldown; existing inventory retained')
+                    await asyncio.sleep(min(60, wait))
+                    continue
                 await sync_catalog(name, cfg, store)
-            except Exception:
+            except Exception as error:
+                if retry_contention(error, "catalog " + name):
+                    await asyncio.sleep(cfg.inventory.idle_seconds)
+                    continue
                 log.exception('inventory catalog %s failed; retaining last known facts', name)
             await asyncio.sleep(cfg.retailers[name].scan_interval_minutes * 60)
 
     async def stocks(name):
         while True:
-            wait = host_wait(store, name)
-            if wait:
-                await asyncio.sleep(min(60, wait))
-                continue
             try:
+                wait = host_wait(store, name)
+                if wait:
+                    await asyncio.sleep(min(60, wait))
+                    continue
                 await refresh_stock(name, cfg, store)
-            except Exception:
-                log.exception('inventory stock %s failed; retrying', name)
+            except Exception as error:
+                if not retry_contention(error, "stock " + name):
+                    log.exception('inventory stock %s failed; retrying', name)
             await asyncio.sleep(cfg.inventory.idle_seconds)
 
     async def health():
         while True:
-            db.kv_set('inventory:progress', json.dumps(inventory_summary(db.conn)))
-            db.kv_set('inventory:worker_heartbeat', now())
-            store.prune(cfg.retention.scan_log_days)
+            try:
+                db.kv_set('inventory:progress', json.dumps(inventory_summary(db.conn)))
+                db.kv_set('inventory:worker_heartbeat', now())
+                store.prune(cfg.retention.scan_log_days)
+            except sqlite3.OperationalError as error:
+                if not retry_contention(error, "health"):
+                    raise
             await asyncio.sleep(30)
+
+    async def prices():
+        while True:
+            try:
+                await price_inventory(market_cfg, store, resolver, provider, goat, notifier, names,
+                                      dry_run=dry_run)
+                return
+            except sqlite3.OperationalError as error:
+                if not retry_contention(error, "prices"):
+                    raise
+                await asyncio.sleep(cfg.inventory.idle_seconds)
 
     try:
         await asyncio.gather(*(catalogs(n) for n in names), *(stocks(n) for n in names),
-            price_inventory(market_cfg, store, resolver, provider, goat, notifier, names,
-                            dry_run=dry_run), health())
+                             prices(), health())
     finally:
         await client.close()
         if goat is not None:

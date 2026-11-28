@@ -722,6 +722,8 @@ class Database:
 
     def retailer_host_cooldown(self, host: str, until: float = 0) -> float:
         key = f"retailer:host:{host}"
+        if not until:
+            return json.loads(self.kv_get(key) or "{}").get("until", 0)
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             state = json.loads(self.kv_get(key) or "{}")
