@@ -78,6 +78,22 @@ class PacketOperations:
                     'WHERE started_at>=?', (pilot['started_at'],)).fetchone()[0]
                 if used + cost > limit:
                     raise PilotDeferred('GOAT pilot credit allowance reached; remaining account credit preserved')
+                # Catalog catch-up must not consume the funds reserved for
+                # refreshing known markets. This optional sublimit shares the
+                # original accounting window and counts pending physical calls.
+                if endpoint == '/v1/alias/search' and 'discovery_credit_limit' in pilot:
+                    try:
+                        discovery_limit = float(pilot['discovery_credit_limit'])
+                        if not math.isfinite(discovery_limit) or discovery_limit < 0:
+                            raise ValueError('invalid discovery bound')
+                    except (TypeError, ValueError):
+                        raise PilotDeferred('GOAT catalog spending bound needs review') from None
+                    discovery_used = conn.execute(
+                        'SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
+                        'WHERE started_at>=? AND endpoint=?',
+                        (pilot['started_at'], '/v1/alias/search')).fetchone()[0]
+                    if discovery_used + cost > discovery_limit:
+                        raise PilotDeferred('GOAT catalog allowance reached; known-market credits preserved')
             cur = conn.execute('INSERT INTO packet_usage(started_at,endpoint,purpose,identity,estimated_credits) '
                 'VALUES (?,?,?,?,?)', (utcnow(), endpoint[:120], purpose[:40], str(identity or '')[:200], cost))
             conn.commit()
