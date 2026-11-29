@@ -14,6 +14,11 @@ async def check_goat_only(product, size, paid, cfg, goat) -> "SellNowCheck":
     result.goat_status = 'unavailable'
     if goat is None or not cfg.goat.enabled or not cfg.alias.enabled or not goat.active:
         return result
+    from types import SimpleNamespace
+    context = SimpleNamespace(style_code=product.sku, sizes=[size.model_copy(update={'in_stock': True})])
+    product = await goat.prepare_product(product, context)
+    if product is None:
+        return result
     quotes, live = await goat.quotes(product, 0)
     if not live or quotes is None:
         return result

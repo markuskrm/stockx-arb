@@ -732,6 +732,21 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
             gp = await goat.prepare_product(gp, retail_product)
             if gp is None:
                 return None, {}, False
+        else:
+            # Owned-position checks have real variant identities but no shop
+            # Product. This context requests metadata, never creates stock facts.
+            from types import SimpleNamespace
+            from .models import RetailSize
+            from .goat.sizes import label_key
+            apparel = (sx_product.product_type or '').lower() in {'apparel', 'clothing', 'streetwear', 'accessories', 'bags'}
+            labels = [v.size for v in variants if label_key(v.size, numeric=apparel)]
+            if labels:
+                context = SimpleNamespace(style_code=next(code for code in codes
+                    if style_ids_match(code, gp.sku, gp.name)),
+                    sizes=[RetailSize(label=label, system='letter', in_stock=True) for label in labels])
+                gp = await goat.prepare_product(gp, context)
+                if gp is None:
+                    return None, {}, False
         if ttl > 0 and retail_product is not None:
             ttl = _goat_quote_ttl(goat, gp, retail_product, cfg, variants)
         quotes, live = await goat.quotes(gp, ttl)

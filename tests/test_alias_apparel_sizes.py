@@ -56,6 +56,18 @@ def test_bag_one_size_requires_its_explicit_provider_identifier():
     assert '/sneakers/' not in mapped.url
 
 
+def test_numeric_garment_labels_use_metadata_not_footwear_gender_conversion():
+    from arb.goat.sizes import label_key
+    gp,p,raw=setup();p.sizes=[RetailSize(label='32',system='letter',in_stock=True)]
+    raw['product']['size_options']=[{'name':'32','value':117}]
+    mapped=gp.model_copy(update=declared_sizes(raw,gp,p));q=GoatSizeQuote(size='117')
+    assert label_key('42') is None  # Ordinary EU shoes must not request apparel metadata.
+    assert quote_for_retail_size(p.sizes[0],[q],mapped) is q
+    assert quote_for_variant(StockXVariant(product_id='a',variant_id='b',size='32'),[q],
+                             'women',mapped.size_map) is q
+    assert quote_for_retail_size(RetailSize(label='34',system='letter'),[q],mapped) is None
+
+
 def test_metadata_expiry_does_not_extend_on_read_and_refreshes_only_when_due():
     from datetime import datetime,timedelta,timezone
     import json
@@ -106,6 +118,28 @@ def test_only_the_actual_stocked_apparel_size_can_produce_a_live_alert():
             assert len(found)==1 and found[0].size_label=='M' and found[0].us_size=='M'
             message=format_opportunity(found[0],'new',cfg)
             assert 'US 104' not in message and '/apparel/' in message and 'Müü GOAT:' in message
+            assert client.alias_product.await_count==1
+        finally:db.close()
+    asyncio.run(run())
+
+
+def test_owned_position_checks_preserve_exact_apparel_route():
+    from arb.models import StockXProduct,MarketData
+    from arb.venues import check_sell_now,check_goat_only
+    async def run():
+        gp,p,raw=setup();db=Database(':memory:');cfg=AppConfig();cfg.goat.enabled=True
+        client=LiveAliasPacket();client.alias_product=AsyncMock(return_value=raw)
+        client.alias_search=AsyncMock(return_value=[{'product_template_id':gp.product_id,
+            'slug':gp.slug,'sku':gp.sku,'gender':['men']}])
+        client.prices={'availability':[_row(104,_usd_cents_for_eur(160))]}
+        market=GoatMarket(client,db,cfg.goat)
+        sx=StockXProduct(product_id='sx',style_id=p.style_code,product_type='apparel',retail_price=200)
+        variant=StockXVariant(product_id='sx',variant_id='m',size='M')
+        try:
+            result=await check_sell_now(sx,variant,50,cfg,None,market,markets={'m':MarketData(variant_id='m')})
+            assert result.goat_status=='available' and result.goat.profit>0
+            result=await check_goat_only(gp,RetailSize(label='M',system='letter'),50,cfg,market)
+            assert result.goat_status=='available' and result.goat.profit>0
             assert client.alias_product.await_count==1
         finally:db.close()
     asyncio.run(run())

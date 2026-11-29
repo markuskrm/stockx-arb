@@ -21,6 +21,8 @@ DISCORD_MSG_LIMIT = 2000
 def size_text(o: "Opportunity") -> str:
     """Show the retailer's size system, with exact known conversions only."""
     system = (o.size_system or "EU").upper()
+    if system == 'LETTER':
+        return o.size_label or ''
     if system == "US":
         eu = (o.variant.conversions or {}).get("eu") if o.variant else None
         if eu and not eu.upper().startswith("EU"):

@@ -254,6 +254,13 @@ def quote_for_variant(variant: StockXVariant, quotes: Iterable[GoatSizeQuote],
     the Alias product's (GoatProduct.gender)."""
     if (variant.size_system or "US").upper() not in {"US", "LETTER"}:
         return None
+    if size_map:
+        from .sizes import label_key
+        want = label_key(variant.size, numeric=True)
+        if want is None:
+            return None
+        hits = [q for q in quotes if label_key(size_map.get(q.size), numeric=True) == want]
+        return hits[0] if len(hits) == 1 else None
     want = _stockx_key_for(variant, gender)
     if want is None:
         return None
@@ -266,11 +273,11 @@ def quote_for_retail_size(size: RetailSize, quotes: Iterable[GoatSizeQuote],
     """Exact retailer-published US size on the same SKU, without an EU guess."""
     system = (size.system or "").upper().replace(" ", "")
     from .sizes import label_key
-    want = label_key(size.label)
+    want = label_key(size.label, numeric=system == 'LETTER')
     if want is not None:
         if not product.size_map:
             return None
-        hits = [q for q in quotes if label_key(product.size_map.get(q.size)) == want]
+        hits = [q for q in quotes if label_key(product.size_map.get(q.size), numeric=True) == want]
         return hits[0] if len(hits) == 1 else None
     label = size.us_size or (size.label if system in {"US", "USM", "USW"} else None)
     if not label or product.gender not in (None, "men", "women", "unisex"):

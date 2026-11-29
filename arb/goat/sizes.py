@@ -8,10 +8,15 @@ from datetime import datetime, timedelta, timezone
 from ..matching import _letter, style_ids_match
 
 
-def label_key(label):
+def label_key(label, numeric=False):
     text = str(label or '').strip().upper()
-    return _letter(text) or ('OS' if re.sub(r'[\s_-]', '', text) in
-                            {'ONESIZE', '1SIZE', 'OS', 'OSFA', 'OSFM'} else None)
+    letter = _letter(text) or ('OS' if re.sub(r'[\s_-]', '', text) in
+                              {'ONESIZE', '1SIZE', 'OS', 'OSFA', 'OSFM'} else None)
+    if letter:
+        return letter
+    if numeric and re.fullmatch(r'\d{1,3}(?:[.,]\d{1,2})?(?:[-/]\d{1,3}(?:[.,]\d{1,2})?)?', text):
+        return text.replace(',', '.')  # Literal garment labels; no shoe conversion.
+    return None
 
 
 def declared_sizes(raw, gp, retail):
@@ -27,7 +32,7 @@ def declared_sizes(raw, gp, retail):
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError('Invalid Alias size option')
-        value, label = row.get('value'), label_key(row.get('name'))
+        value, label = row.get('value'), label_key(row.get('name'), numeric=True)
         if label is None:
             continue  # Unsupported labels stay unmatched.
         if (isinstance(value, bool) or not isinstance(value, (int, float)) or
@@ -43,7 +48,7 @@ def declared_sizes(raw, gp, retail):
 
 
 async def prepare_sizes(market, gp, retail):
-    if not any(s.in_stock is True and label_key(s.label) for s in retail.sizes):
+    if not any(s.in_stock is True and label_key(s.label, numeric=s.system.upper() == 'LETTER') for s in retail.sizes):
         return gp
     key = 'alias:size-options:' + str(gp.slug)
     now = datetime.now(timezone.utc)
