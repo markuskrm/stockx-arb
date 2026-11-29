@@ -1,0 +1,878 @@
+{
+  "sportland_lv": {
+    "data": {
+      "products": {
+        "items": [
+          {
+            "__typename": "ConfigurableProduct",
+            "sku": "415445_102",
+            "name": "NIKE AIR MONARCH IV WORKOUT SHOES",
+            "url_key": "nike_air_monarch_iv_415445_102",
+            "stock_status": "IN_STOCK",
+            "price_range": {
+              "minimum_price": {
+                "final_price": {
+                  "value": 71.99,
+                  "currency": "EUR"
+                },
+                "regular_price": {
+                  "value": 89.99
+                }
+              }
+            },
+            "configurable_options": [
+              {
+                "attribute_code": "footwear_size",
+                "values": [
+                  {
+                    "label": "45",
+                    "value_index": 6378
+                  },
+                  {
+                    "label": "45.5",
+                    "value_index": 6379
+                  },
+                  {
+                    "label": "46",
+                    "value_index": 6387
+                  },
+                  {
+                    "label": "43",
+                    "value_index": 6374
+                  },
+                  {
+                    "label": "42",
+                    "value_index": 6372
+                  },
+                  {
+                    "label": "42.5",
+                    "value_index": 6373
+                  },
+                  {
+                    "label": "47",
+                    "value_index": 6390
+                  },
+                  {
+                    "label": "41",
+                    "value_index": 6371
+                  },
+                  {
+                    "label": "47.5",
+                    "value_index": 6370
+                  },
+                  {
+                    "label": "44",
+                    "value_index": 6375
+                  },
+                  {
+                    "label": "44.5",
+                    "value_index": 6377
+                  }
+                ]
+              }
+            ],
+            "variants": [
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692212",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6374",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692218",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6390",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692216",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6379",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692211",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6373",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692213",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6375",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692209",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6371",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692217",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6387",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692214",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6377",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692210",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6372",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692215",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6378",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692320",
+                  "stock_status": "OUT_OF_STOCK",
+                  "footwear_size": "6370",
+                  "clothing_size": null
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "sportland_lt": {
+    "data": {
+      "products": {
+        "items": [
+          {
+            "__typename": "ConfigurableProduct",
+            "sku": "415445_102",
+            "name": "NIKE AIR MONARCH IV WORKOUT SHOES",
+            "url_key": "nike_air_monarch_iv_415445_102",
+            "stock_status": "IN_STOCK",
+            "price_range": {
+              "minimum_price": {
+                "final_price": {
+                  "value": 71.99,
+                  "currency": "EUR"
+                },
+                "regular_price": {
+                  "value": 89.99
+                }
+              }
+            },
+            "configurable_options": [
+              {
+                "attribute_code": "footwear_size",
+                "values": [
+                  {
+                    "label": "45",
+                    "value_index": 6378
+                  },
+                  {
+                    "label": "45.5",
+                    "value_index": 6379
+                  },
+                  {
+                    "label": "46",
+                    "value_index": 6387
+                  },
+                  {
+                    "label": "43",
+                    "value_index": 6374
+                  },
+                  {
+                    "label": "42",
+                    "value_index": 6372
+                  },
+                  {
+                    "label": "42.5",
+                    "value_index": 6373
+                  },
+                  {
+                    "label": "47",
+                    "value_index": 6390
+                  },
+                  {
+                    "label": "41",
+                    "value_index": 6371
+                  },
+                  {
+                    "label": "47.5",
+                    "value_index": 6370
+                  },
+                  {
+                    "label": "44",
+                    "value_index": 6375
+                  },
+                  {
+                    "label": "44.5",
+                    "value_index": 6377
+                  }
+                ]
+              }
+            ],
+            "variants": [
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692212",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6374",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692218",
+                  "stock_status": "OUT_OF_STOCK",
+                  "footwear_size": "6390",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692216",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6379",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692211",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6373",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692213",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6375",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692209",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6371",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692217",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6387",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692214",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6377",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692210",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6372",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692215",
+                  "stock_status": "IN_STOCK",
+                  "footwear_size": "6378",
+                  "clothing_size": null
+                }
+              },
+              {
+                "attributes": null,
+                "product": {
+                  "sku": "01740692320",
+                  "stock_status": "OUT_OF_STOCK",
+                  "footwear_size": "6370",
+                  "clothing_size": null
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "beamhill": {
+    "page_evidence": "<meta property=\"og:price:currency\" content=\"EUR\"><p class=\"mechanic-model-number\">U204LMMC MMC</p><span>The size chart is in Men's US sizes.</span>",
+    "product": {
+      "handle": "new-balance-u204lmmc-timberwood-linen",
+      "title": "New Balance U204LMMC, Timberwood/Linen",
+      "vendor": "New Balance",
+      "options": [
+        {
+          "name": "Shoe size",
+          "position": 1,
+          "values": [
+            "4,5",
+            "5",
+            "5,5",
+            "6",
+            "6,5",
+            "7",
+            "7,5",
+            "8",
+            "8,5",
+            "9",
+            "9,5",
+            "10",
+            "10,5",
+            "11",
+            "11,5",
+            "12"
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": 55646681170255,
+          "title": "4,5",
+          "option1": "4,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845043",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 4,5",
+          "public_title": "4,5",
+          "options": [
+            "4,5"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845043",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681203023,
+          "title": "5",
+          "option1": "5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845050",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 5",
+          "public_title": "5",
+          "options": [
+            "5"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845050",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681235791,
+          "title": "5,5",
+          "option1": "5,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845067",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 5,5",
+          "public_title": "5,5",
+          "options": [
+            "5,5"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845067",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681268559,
+          "title": "6",
+          "option1": "6",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845074",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 6",
+          "public_title": "6",
+          "options": [
+            "6"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845074",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681301327,
+          "title": "6,5",
+          "option1": "6,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845081",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 6,5",
+          "public_title": "6,5",
+          "options": [
+            "6,5"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845081",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681334095,
+          "title": "7",
+          "option1": "7",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845098",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 7",
+          "public_title": "7",
+          "options": [
+            "7"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845098",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681366863,
+          "title": "7,5",
+          "option1": "7,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845104",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 7,5",
+          "public_title": "7,5",
+          "options": [
+            "7,5"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845104",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 55646681399631,
+          "title": "8",
+          "option1": "8",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845111",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": true,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 8",
+          "public_title": "8",
+          "options": [
+            "8"
+          ],
+          "price": 15000,
+          "weight": 1000,
+          "compare_at_price": null,
+          "inventory_management": "shopify",
+          "barcode": "0198686845111",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258072834383,
+          "title": "8,5",
+          "option1": "8,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845128",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 8,5",
+          "public_title": "8,5",
+          "options": [
+            "8,5"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845128",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258074341711,
+          "title": "9",
+          "option1": "9",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845135",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 9",
+          "public_title": "9",
+          "options": [
+            "9"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845135",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258073293135,
+          "title": "9,5",
+          "option1": "9,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845142",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 9,5",
+          "public_title": "9,5",
+          "options": [
+            "9,5"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845142",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258074440015,
+          "title": "10",
+          "option1": "10",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845159",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 10",
+          "public_title": "10",
+          "options": [
+            "10"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845159",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258073653583,
+          "title": "10,5",
+          "option1": "10,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845166",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 10,5",
+          "public_title": "10,5",
+          "options": [
+            "10,5"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845166",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258074702159,
+          "title": "11",
+          "option1": "11",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845173",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 11",
+          "public_title": "11",
+          "options": [
+            "11"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845173",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258074276175,
+          "title": "11,5",
+          "option1": "11,5",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845180",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 11,5",
+          "public_title": "11,5",
+          "options": [
+            "11,5"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845180",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        },
+        {
+          "id": 57258074800463,
+          "title": "12",
+          "option1": "12",
+          "option2": null,
+          "option3": null,
+          "sku": "0198686845197",
+          "requires_shipping": true,
+          "taxable": true,
+          "featured_image": null,
+          "available": false,
+          "name": "New Balance U204LMMC, Timberwood/Linen - 12",
+          "public_title": "12",
+          "options": [
+            "12"
+          ],
+          "price": 15000,
+          "weight": 0,
+          "compare_at_price": 15000,
+          "inventory_management": "shopify",
+          "barcode": "0198686845197",
+          "quantity_rule": {
+            "min": 1,
+            "max": null,
+            "increment": 1
+          },
+          "quantity_price_breaks": [],
+          "requires_selling_plan": false,
+          "selling_plan_allocations": []
+        }
+      ],
+      "compare_at_price": 15000
+    }
+  },
+  "provenance": {
+    "observed_at": "2026-11-29",
+    "source": "Bounded public requests from Railway via existing PoliteFetcher; no marketplace API calls.",
+    "note": "Only factual fields and explicit size/currency/model evidence retained, not full page content."
+  }
+}

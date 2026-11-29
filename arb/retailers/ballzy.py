@@ -61,6 +61,9 @@ def _iter_json_objects(text: str, marker: str) -> Iterator[dict]:
 
 class BallzyScraper(RetailerScraper):
     name = "ballzy"
+    country_code = 'EE'
+    locale = 'en'
+    grid_marker = _GRID_ITEM_MARKER
 
     # -- catalog sweep -------------------------------------------------------
     async def scan(self) -> list[Product]:
@@ -75,7 +78,7 @@ class BallzyScraper(RetailerScraper):
                 if html is None:
                     break
                 items = list(_iter_json_objects(_decode_flight(html),
-                                                _GRID_ITEM_MARKER))
+                                                self.grid_marker))
                 if not items:
                     break
                 for item in items:
@@ -106,12 +109,13 @@ class BallzyScraper(RetailerScraper):
                  for lbl in size_labels]
 
         return Product(
+            country_code=self.country_code,
             retailer=self.name,
             name=(_first_str(item.get("name")) or sku).title(),
             brand=_first_str(item.get("brands_value")) or None,
             style_code=candidates[0] if candidates else None,
             colorway=_first_str(item.get("color_value")) or None,
-            url=f"{BASE}/en/product/{url_key}",
+            url=f"{BASE}/{self.locale}/product/{url_key}",
             price=price,
             currency="EUR",
             sizes=sizes,
@@ -239,3 +243,18 @@ def _first_str(value) -> str:
     if isinstance(value, list):
         value = next((v for v in value if v), "")
     return str(value).strip() if value is not None else ""
+
+
+class BallzyLVScraper(BallzyScraper):
+    name, country_code, locale = 'ballzy_lv', 'LV', 'lv'
+    grid_marker = '{"store_id":'
+
+
+class BallzyLTScraper(BallzyScraper):
+    name, country_code, locale = 'ballzy_lt', 'LT', 'lt'
+    grid_marker = '{"store_id":'
+
+
+class BallzyFIScraper(BallzyScraper):
+    name, country_code, locale = 'ballzy_fi', 'FI', 'fi'
+    grid_marker = '{"store_id":'

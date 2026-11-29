@@ -294,14 +294,11 @@ retailers:
   # the no-anti-detection guardrail means it stays out until they open up.
 
   # ---- Tier 2: Baltics ----
-  # DISABLED 2026-07-27: you cannot check out from the LV/LT storefronts from
-  # Estonia, so their alerts carry buy links you cannot use. They are also
-  # redundant â€” all three Sportland sites share one catalog at identical prices
-  # (verified: HF9190-001 is EUR69.99 in stock on .ee, .lv and .lt alike), so
-  # sportland.ee finds the same deals with a link you can actually buy from.
-  # Only per-country STOCK differs. Re-enable if you ever get LV/LT delivery.
+  # Regional inventory pilots. Country stock is independent even when SKUs
+  # overlap. No paid market checks/alerts until operator onboarding and rights.
   sportland_lv:
-    enabled: false
+    enabled: true
+    mode: inventory_only
     scan_interval_minutes: 90
     request_delay_seconds: 4.0
     sitemap_slice_per_scan: 800   # see sportland note: keep group volume modest
@@ -309,21 +306,41 @@ retailers:
     slug_filters: [nike, jordan, adidas, new_balance, puma, reebok]
 
   sportland_lt:
-    # ENABLED: a contact in Lithuania handles these under a profit-split
-    # arrangement — he buys and sells on your behalf, so there is NO per-unit
-    # cost to add. Profit figures for this source are correct as printed.
-    enabled: false
+    enabled: true
+    mode: inventory_only
     extra_cost_eur: 0.0
-    buy_note: "LT store - handled by your LT contact"
-    # .ee is always preferable, but LT is never suppressed: the storefronts
-    # share a catalog and price while stock differs per country, and LT
-    # routinely has sizes .ee does not.
-    prefer_retailer: sportland
     scan_interval_minutes: 90
     request_delay_seconds: 4.0
     sitemap_slice_per_scan: 800   # see sportland note: keep group volume modest
     graphql_batch_size: 40
     slug_filters: [nike, jordan, adidas, new_balance, puma, reebok]
+
+  beamhill_fi:
+    enabled: true
+    mode: inventory_only
+    scan_interval_minutes: 90
+    request_delay_seconds: 4.0
+    categories: [/collections/sneakers-2]
+    max_pages: 1
+    sitemap_slice_per_scan: 20
+    slug_filters: [nike, jordan, adidas, new-balance, asics, salomon, converse]
+
+  # Secondary candidates: delivery-only/locale facts are not branch stock.
+  sportland_fi:
+    enabled: false
+    mode: inventory_only
+  ballzy_lv:
+    enabled: false
+    mode: inventory_only
+    categories: [/lv/men/shoes]
+  ballzy_lt:
+    enabled: false
+    mode: inventory_only
+    categories: [/lt/men/shoes]
+  ballzy_fi:
+    enabled: false
+    mode: inventory_only
+    categories: [/fi/men/shoes]
 
   # ---- Tier 3: EU (least frequent; big robots crawl-delays honored) ----
   sns:

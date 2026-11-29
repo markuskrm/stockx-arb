@@ -232,6 +232,9 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
                             dry_run: bool = False
                             ) -> tuple[list[Opportunity], bool]:
     """All profitable size-level opportunities for one retail product."""
+    from .regions import can_price
+    if not can_price(product, cfg):
+        return [], False
     candidates = style_code_candidates_from_sku(product.style_code or "")
     if product.style_code and product.style_code not in candidates:
         candidates.insert(0, product.style_code)
@@ -972,6 +975,9 @@ def _attach_preferred_source(opp: Opportunity, cfg: AppConfig, db: Database) -> 
 
 async def _maybe_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppConfig,
                        db: Database, notifier: Notifier, stats: ScanStats) -> None:
+    from .regions import can_price
+    if not can_price(opp.retail, cfg):
+        return
     # Retailer and watch tasks can discover the same opportunity together.
     # Hold the per-key lock across delivery so both cannot pass dedup first.
     async with db.alert_lock(opp.key):
@@ -1072,9 +1078,11 @@ def _product_from_row(row: dict) -> Product:
     alert, so a delisted or repriced item is caught there rather than trusted.
     """
     from .models import RetailSize
+    from .regions import country_for
     sizes = [RetailSize(**s) for s in json.loads(row.get("sizes_json") or "[]")]
     if row.get("product_json"):
         product = Product.model_validate_json(row["product_json"])
+        product.country_code = country_for(row['retailer'])
         product.price = float(row["price"])
         product.currency = row.get("currency") or "EUR"
         product.in_stock = bool(row.get("in_stock", 1))
@@ -1084,6 +1092,7 @@ def _product_from_row(row: dict) -> Product:
         product.price_verified = False
         return product
     return Product(
+        country_code=country_for(row['retailer']),
         retailer=row["retailer"], url=row["url"], name=row["name"] or "",
         brand=row.get("brand"), style_code=row.get("style_code"),
         price=float(row["price"]), currency=row.get("currency") or "EUR",

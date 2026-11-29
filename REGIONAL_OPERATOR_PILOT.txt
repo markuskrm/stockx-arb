@@ -1,0 +1,147 @@
+BALTICS + FINLAND OPERATOR PILOT
+Research and implementation baseline: 29 November 2026.
+
+Business model selected by owner
+Operators buy with their own money, use their own seller accounts and keep
+their trading proceeds. We provide subscription software. No operator funds,
+marketplace passwords, automatic purchases or shared resale account are needed.
+
+Country rollout
+EE: preserve the existing private live service, fees and renewing credit budget.
+LV: start Sportland Latvia inventory; add its outlet after separate stock/price validation.
+LT: start Sportland Lithuania inventory; Sportpoint is the next distinct source.
+FI: start Beamhill inventory; investigate Beyond Store and Stadium next.
+Other countries wait until operators and demonstrated local economics exist.
+
+Verified sourcing facts (service policy, NOT exact-size pickup confirmation)
+
+LV / Sportland: advertises pickup targeting30minutes after order confirmation.
+https://sportland.lv/faq
+LV / Sportland Outlet: a separate outlet storefront with same-day pickup promotion;
+requires its own stock validation, not copying main-store availability.
+https://outlet.sportland.lv/visi-produkti
+LV / Ballzy: physical stores in Riga, but online delivery is1-7businessdays and
+can reach9during campaigns. A physical shop address does not prove web pickup.
+https://ballzy.eu/lv/shops
+https://ballzy.eu/lv/shopping-help
+LV / Sizeer: exclude online source; official site says online shop closed5June2025.
+https://sizeer.lv/
+
+LT / Sportland: advertises pickup targeting30minutes; wait for ready notification.
+https://sportland.lt/magazine/sportland-klientu-aptarnavimas-kaip-tai-veikia-ir-ko-tiketis/
+LT / Sportland Outlet: separate source, pickup service; not yet an adapter.
+https://outlet.sportland.lt/sportland-pick-up
+LT / Sportpoint: orders before15:00 on businessdays prepared for pickup same day;
+Lithuania delivery1-2businessdays. Good next-store candidate, not implemented yet.
+https://www.sportpoint.lt/en/delivery
+LT / Ballzy: online delivery2-7businessdays, up to9during campaigns; secondary.
+https://ballzy.eu/lt/delivery
+SiL: a relevant brand assortment candidate, but current delivery/technical access
+was not verified; not admitted as a proven fast-pickup source.
+
+FI / Beamhill: Finnish Posti pickup-point carrier service1-2businessdays after
+dispatch; handling can add time. Store pickup involves a transfer/ready notice,
+usually1-2businessdays in Finnish terms and 'a few days' in English terms.
+Do not label it instant pickup or promise next-day arrival end-to-end.
+https://beamhill.fi/pages/shipping
+FI / Beyond Store: Jyvaeskyla pickup next businessday; Helsinki about3businessdays.
+Carrier transit1-3days is separate from dispatch. Not implemented yet.
+https://www.beyondstore.fi/page/24/
+FI / Stadium: reserve-and-collect response in30minutes for eligible store stock;
+red-price items are excluded from store reservation. Ship-to-store is2-4businessdays
+(north2-6). These are two different fulfilment methods. Previous plain-client
+access issue needs rechecking before an adapter; no bypassing restrictions.
+https://www.stadium.fi/customer-service/faq/tuotteet-valikoima
+https://www.stadium.fi/customer-service/faq/tilaaminen-toimitus
+FI / Sportland: FAQ says no online store pickup,2-4businessday delivery/up to6
+in campaigns. English terms contain an inconsistent pickup statement; do not
+advertise pickup until product/checkout-specific evidence resolves it.
+https://sportland.fi/faq
+https://en.sportland.fi/e-commerce-terms-and-conditions
+FI / Ballzy: locale/physical presence not enough to verify local pickup;
+secondary adapter only, not an active fast-pickup monitor.
+https://ballzy.eu/fi/shops
+
+What is implemented
+Country tags and inventory filtering forEE/LV/LT/FI; separate retailer namespaces
+preserve independent country size/price/availability. Sportland LV/LT adapters
+reuse tested public GraphQL stock parsing. A new Beamhill adapter requires exact
+model-number evidence, EUR currency and explicit native size/gender labels.
+It stores each variant barcode, real stock and price, rather than guessing from
+the numeric size or treating a barcode as the manufacturer product code.
+Additional Sportland FI and Ballzy LV/LT/FI adapters are registered but secondary.
+
+Regional monitors run inventory-only. No paid StockX/Packet catalog/price calls
+or trade alerts for these pilot sources. The private Estonia fee configuration,
+quote cache, seller-region checks and renewable daily budget are preserved.
+Adding foreign sources/crawl tunables does not wake every Estonia price check.
+Country monitor catalog coverage ramps through sitemap rotation; enabled does
+not mean the whole regional catalog was already captured or price-checked.
+
+Operator backend foundation
+Profiles have country, actual seller fees, collection costs, FX policy and profit
+floor. Drafts cannot price as live operators. Commercial-data permission and
+seller/account verification are explicit requirements. Finland Alias reference
+fixed fee is10USD; EE/LV/LT12USD. Verify actual fees/rating in each seller account.
+https://www.alias.org/fees
+The shared quote FX policy currently requires an operator-matching spread;
+different bank conversion policies fail closed rather than using another user's
+EUR payout estimate. No operator preview reuses the owner's Discord destination.
+
+Soft claims protect both a source stock pool and the same EU venue/product/size
+bid from simultaneous allocation to our operators. Cross-locale Ballzy stock is
+conservatively treated as one pool. Claims expire; they do NOT reserve stock or
+hold a marketplace bid. Refresh price/stock before the operator purchases.
+Outcomes record actual purchase cost, net payout and extra costs per operator.
+Self-reported profits remain unverified and must not be sold as proven results.
+This is an internal admin backend, not a customer-authenticated SaaS or billing
+portal. No customers were enrolled, charged or sent feeds by this rollout.
+
+How to monetize without destroying the opportunity
+1. Recruit one funded pilot operator for each new country, with clear store
+coverage. Begin with a small territory cohort, not an unlimited signals group.
+2. Use a free or credited validation period. Measure actionable alerts, successful
+pickups, actual settled profit, bid disappearance, refunds and time per trade.
+3. Suggested TEST prices, not established market pricing:49EUR/month for a
+country pilot; test79EUR only once repeatable value supports it. No guarantees.
+4. Target at least3times the subscription fee in demonstrable monthly settled
+operator profit after purchase/selling/FX/collection costs, before personal tax.
+That means at least147EUR for49EUR/month,237EUR for79EUR/month. Include operator
+time/capital requirements separately. If the pilot cannot show that, fix sourcing
+or decline to charge, rather than selling more seats to the same scarce stock.
+5. Prefer flat subscriptions first. Profit-share billing needs independently
+verifiable settlement data and creates collection disputes with self-reporting.
+6. Limit concurrent operators to the stock and bid capacity actually observed.
+An exclusive territory is not a guarantee of profit; rotate soft claims fairly.
+7. Keep one shared EU product/size bid cache. Recalculate fees per operator, not
+one paid provider call per country or subscriber. Inventory is country-local;
+provider costs scale with unique monitored products, not blindly with seat count.
+Do not assume overlapping catalogs are fully identical; measure reuse.
+
+Unit economics to measure
+Gross contribution = net subscription revenue - data - hosting - support - credits/refunds.
+Use actual paid provider cost per credit, not an assumed plan price. At10operators
+paying49EUR, revenue490EUR is a scenario only. Do not confuse retail margin,
+operator settled profit and the software company's revenue.
+
+Commercial launch condition discovered in research
+StockX's standard Developer License Agreement currently limits licensed API
+materials to internal use and identifies commercial use as a material breach.
+Obtain a commercial agreement or a data source with explicitly sufficient rights
+before distributing paid StockX-based operator feeds. Operator-owned credentials
+alone are not evidence that commercial redistribution is authorized.
+https://developer.stockx.com/portal/license-agreement
+Packet terms require compliance with target-source obligations; an API plan does
+not itself prove downstream commercial rights. Ask for explicit written scope
+covering private subscription signals, derived profit calculations and operators.
+https://pckt.sh/terms
+No support message was sent, no paid customer feed launched and no billing
+integration was enabled. Country inventory and private development can proceed.
+
+Operator onboarding before alerts
+Country/store coverage; own funded seller account; actual seller fees and shipping;
+declared collection/delivery cost and tax handling; matching FX policy; verified
+EU Alias seller region if used; authorized data rights; separate authenticated
+notification destination. Then confirm exact SKU/size, branch stock, acquisition
+time and current executable bid. New-country public inventory alone is not a
+confirmed profitable purchase or same-day pickup guarantee.

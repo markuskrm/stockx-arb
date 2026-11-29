@@ -17,9 +17,9 @@ from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
 
 log = logging.getLogger(__name__)
-SUPPORTED = frozenset({'sportland', 'ballzy', 'teamsport', 'reede'})
-HOSTS = {'sportland':'sportland.ee','ballzy':'ballzy.eu',
-         'teamsport':'www.teamsport.ee','reede':'reede.ee'}
+from .regions import STORES
+SUPPORTED = frozenset(STORES)
+HOSTS = {name: store.host for name, store in STORES.items()}
 
 
 class ScraperPool:
@@ -166,6 +166,9 @@ async def sync_catalog(name, cfg, store, scraper=None):
             if not valid_price(product, cfg):
                 continue
             changes += int(store.catalog(product))
+            if cfg.retailers[name].mode == 'inventory_only':
+                with db.conn:
+                    db.conn.execute("UPDATE inventory_state SET goat_status='inventory_only' WHERE retailer=? AND url=?",(name,product.url))
             if product.price_verified:
                 store.detail(product, cfg.inventory.stock_refresh_minutes * 60)
             count += 1
@@ -236,9 +239,13 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
                                 'elapsed_seconds': round(time.monotonic()-started, 3)}))
                             continue
                         raise ValueError('Current price/stock/identity could not be confirmed')
-                    wait = unmatched_wait(confirmed, cfg, store.db)
-                    store.detail(confirmed, wait if wait is not None else background_stock_wait(
-                        apply_policy(confirmed.model_copy(deep=True), cfg), cfg, store.db))
+                    if cfg.retailers[name].mode == 'inventory_only':
+                        wait = cfg.inventory.stock_refresh_minutes * 60
+                    else:
+                        wait = unmatched_wait(confirmed, cfg, store.db)
+                        if wait is None:
+                            wait = background_stock_wait(apply_policy(confirmed.model_copy(deep=True), cfg), cfg, store.db)
+                    store.detail(confirmed, wait)
                     checked += 1
                 except Exception as error:
                     store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
@@ -302,6 +309,11 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 continue
             if not _cheap_screen(product, cfg):
                 store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes * 60)
+                await asyncio.sleep(0)
+                continue
+            from .regions import can_price
+            if not can_price(product, cfg):
+                store.priced(item, 'inventory_only', None, cfg.inventory.bid_refresh_minutes * 60)
                 await asyncio.sleep(0)
                 continue
             scraper = ConfirmingScraper(await pool.get(name), cfg, store)
@@ -496,10 +508,12 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         # Observer status is per worker; transport, leases, quote cache and
         # accounting remain shared. A slow retailer/StockX read cannot hold
         # every other store's bid queue behind it.
+        from .regions import pricing_retailers
+        price_names = pricing_retailers(market_cfg, names)
         workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
-                   for name in names}
+                   for name in price_names}
         await asyncio.gather(*(catalogs(n) for n in names), *(stocks(n) for n in names),
-                             *(prices(n, workers[n]) for n in names), health())
+                             *(prices(n, workers[n]) for n in price_names), health())
     finally:
         await client.close()
         if goat is not None:

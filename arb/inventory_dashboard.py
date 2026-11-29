@@ -26,7 +26,8 @@ code{font:13px Consolas,monospace}.available{color:#187649}.unknown{color:#9a5d1
 <div id="summary" class="summary"></div>
 <div id="packet" class="shop" role="status" aria-live="polite"></div>
 <form id="filters" class="controls"><label>Product or code<input id="search" type="search" placeholder="Name or product code"></label>
-<label>Shop<select id="shop"><option value="">All four shops</option><option value="sportland">Sportland</option><option value="ballzy">Ballzy</option>
+<label>Country<select id="country"><option value="EE">Estonia</option><option value="LV">Latvia</option><option value="LT">Lithuania</option><option value="FI">Finland</option><option value="">All pilot countries</option></select></label>
+<label>Shop<select id="shop"><option value="">All shops</option><option value="sportland">Sportland</option><option value="ballzy">Ballzy</option>
 <option value="teamsport">Teamsport</option><option value="reede">Reede</option></select></label><button type="submit">Search</button></form>
 <div id="shared" class="muted"></div><div id="error" role="alert"></div>
 <div class="scroll"><table><thead><tr><th>Product / code</th><th>Shop</th><th>Price</th><th>Stock</th><th>Sizes</th><th>Stock checked</th><th>Bids checked</th></tr></thead>
@@ -37,12 +38,15 @@ code{font:13px Consolas,monospace}.available{color:#187649}.unknown{color:#9a5d1
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const link=v=>{try{const u=new URL(v);return ['http:','https:'].includes(u.protocol)?esc(u.href):null}catch{return null}};
 const stamp=v=>v?new Date(v).toLocaleString():'Not checked yet';
-const shopName=v=>({sportland:'Sportland',ballzy:'Ballzy',teamsport:'Teamsport',reede:'Reede'}[v]||v);
+const shopName=v=>({sportland:'Sportland',ballzy:'Ballzy',teamsport:'Teamsport',reede:'Reede',sportland_lv:'Sportland Latvia',sportland_lt:'Sportland Lithuania',sportland_fi:'Sportland Finland',beamhill_fi:'Beamhill Finland',ballzy_lv:'Ballzy Latvia',ballzy_lt:'Ballzy Lithuania',ballzy_fi:'Ballzy Finland'}[v]||v);
 let offset=0,nextOffset=null,request=0;
 async function refresh(){const current=++request;const query=new URLSearchParams({q:document.getElementById('search').value,
- retailer:document.getElementById('shop').value,offset:String(offset),limit:'50'});
+ retailer:document.getElementById('shop').value,country:document.getElementById('country').value,offset:String(offset),limit:'50'});
  try{const response=await fetch('/api/inventory?'+query);if(!response.ok)throw new Error('Stock list unavailable. Check the monitor and retry.');
  const d=await response.json();if(current!==request)return;document.getElementById('error').textContent='';
+ const selectedShop=document.getElementById('shop').value;
+ document.getElementById('shop').innerHTML='<option value="">All shops</option>'+(d.retailers||[]).map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
+ document.getElementById('shop').value=selectedShop;
  const u=d.packet||{},pilot=u.pilot||{},balance=u.remaining;
  const paused=u.provider_pause_until&&new Date(u.provider_pause_until)>new Date();
  document.getElementById('packet').textContent=(d.goat_enabled===false?'GOAT paused':paused?'GOAT provider unavailable':pilot.phase==='pilot'?'GOAT pilot': 'GOAT monitoring')
@@ -66,6 +70,7 @@ async function refresh(){const current=++request;const query=new URLSearchParams
  }catch(e){if(current===request)document.getElementById('error').textContent=e.message}}
 document.getElementById('filters').addEventListener('submit',e=>{e.preventDefault();offset=0;refresh()});
 document.getElementById('shop').addEventListener('change',()=>{offset=0;refresh()});
+document.getElementById('country').addEventListener('change',()=>{offset=0;document.getElementById('shop').value='';refresh()});
 document.getElementById('previous').addEventListener('click',()=>{offset=Math.max(0,offset-50);refresh()});
 document.getElementById('next').addEventListener('click',()=>{if(nextOffset!==null){offset=nextOffset;refresh()}});
 document.getElementById('shared').addEventListener('click',e=>{if(e.target.dataset.code){document.getElementById('search').value=e.target.dataset.code;offset=0;refresh()}});

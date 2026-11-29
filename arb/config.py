@@ -186,6 +186,7 @@ class NotificationsConfig(BaseModel):
 
 class RetailerConfig(BaseModel):
     enabled: bool = True
+    mode: Literal['live', 'inventory_only'] = 'live'
     catalog_api: bool = False
     scan_interval_minutes: int = 30
     request_delay_seconds: float = 2.5
@@ -241,6 +242,9 @@ class InventoryConfig(BaseModel):
 
 class AppConfig(BaseModel):
     db_path: str = "state.db"
+    execution_country: Literal['EE', 'LV', 'LT', 'FI'] = 'EE'
+    operator_profile_verified: bool = False
+    operator_profile_id: Optional[str] = None
     profit: ProfitConfig = ProfitConfig()
     alias: AliasConfig = AliasConfig()
     goat: GoatConfig = GoatConfig()

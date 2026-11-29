@@ -274,7 +274,8 @@ def test_stock_map_only_contains_active_pickup_stores(store):
         collect_inventory(c,{'retailer':['sns']})
 
 
-def test_checked_in_scope_is_only_four_estonian_pickup_stores():
+def test_checked_in_scope_keeps_estonia_live_and_new_countries_inventory_only():
     c = load_config()
     assert c.inventory.enabled
-    assert {n for n,r in c.retailers.items() if r.enabled} == {'ballzy','teamsport','sportland','reede'}
+    assert {n for n,r in c.retailers.items() if r.enabled and r.mode=='live'} == {'ballzy','teamsport','sportland','reede'}
+    assert {n for n,r in c.retailers.items() if r.enabled and r.mode=='inventory_only'} == {'sportland_lv','sportland_lt','beamhill_fi'}

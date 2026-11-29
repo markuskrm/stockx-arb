@@ -64,8 +64,14 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
 def collect_inventory(cfg, params):
     """Paginated current stock list, scoped to the active pickup stores."""
     from .inventory_store import inventory_summary
+    from .regions import STORES, COUNTRIES, country_for
     scope = [n for n, rc in cfg.retailers.items() if rc.enabled
-             and n in {'sportland', 'ballzy', 'teamsport', 'reede'}]
+             and n in STORES]
+    country = params.get('country', [''])[0].upper()
+    if country and country not in COUNTRIES:
+        raise ValueError('Choose Estonia, Latvia, Lithuania or Finland')
+    if country:
+        scope = [n for n in scope if country_for(n) == country]
     retailer = params.get('retailer', [''])[0]
     if retailer and retailer not in scope:
         raise ValueError('Choose an active pickup retailer')
@@ -85,6 +91,11 @@ def collect_inventory(cfg, params):
             item = {key: row[key] for key in ('retailer','url','name','style_code','price','currency',
                 'in_stock','product_key','stock_checked_at','stock_error','bid_checked_at',
                 'bid_error','goat_status','catalog_seen_at')}
+            item['country_code'] = country_for(item['retailer'])
+            item['monitoring_mode'] = cfg.retailers[item['retailer']].mode
+            item['fulfilment_service'] = STORES[item['retailer']].fulfilment
+            # A shop-wide pickup service is not exact-size branch availability.
+            item['pickup_confirmed'] = False
             item['sizes'] = [dict(s) for s in conn.execute(
                 'SELECT system,label,in_stock,us_size,price,currency,observed_at,source FROM inventory_sizes '
                 'WHERE retailer=? AND url=? ORDER BY system,label', (row['retailer'],row['url']))]
@@ -94,7 +105,9 @@ def collect_inventory(cfg, params):
             GROUP BY product_key HAVING count(DISTINCT retailer)>1 ORDER BY shops DESC,product_key LIMIT 100""",
             (json.dumps(scope),))]
         from .goat.operations import usage_summary
-        return {'summary': [r for r in inventory_summary(conn) if r['retailer'] in scope],
+        return {'countries': COUNTRIES,
+                'retailers': [{'id': n, 'label': STORES[n].label, 'country': country_for(n)} for n in scope],
+                'summary': [r for r in inventory_summary(conn) if r['retailer'] in scope],
                 'packet': usage_summary(conn), 'goat_enabled': cfg.goat.enabled,
                 'items': items, 'overlaps': overlaps,
                 'offset': offset, 'limit': limit, 'next_offset': offset+len(items) if len(items)==limit else None}

@@ -66,6 +66,7 @@ class SportlandScraper(RetailerScraper):
     the whole Sportland group runs one ScandiPWA platform (verified 2026-07-27)."""
 
     name = "sportland"
+    country_code = 'EE'
     base = "https://sportland.ee"
     sitemap_path = "/media/sitemap_EE.xml"
 
@@ -136,6 +137,7 @@ class SportlandScraper(RetailerScraper):
         list_price = float(regular) if regular else None
         candidates = style_code_candidates_from_sku(sku)
         return Product(
+            country_code=self.country_code,
             retailer=self.name,
             name=(item.get("name") or url_key).strip().title(),
             style_code=candidates[0] if candidates else None,
@@ -325,11 +327,20 @@ class SportlandScraper(RetailerScraper):
 
 class SportlandLVScraper(SportlandScraper):
     name = "sportland_lv"
+    country_code = 'LV'
     base = "https://sportland.lv"
     sitemap_path = "/media/sitemap_LV.xml"
 
 
 class SportlandLTScraper(SportlandScraper):
     name = "sportland_lt"
+    country_code = 'LT'
     base = "https://sportland.lt"
     sitemap_path = "/media/sitemap_LT.xml"
+
+
+class SportlandFIScraper(SportlandScraper):
+    name = 'sportland_fi'
+    country_code = 'FI'
+    base = 'https://sportland.fi'
+    sitemap_path = '/media/sitemap_FI.xml'

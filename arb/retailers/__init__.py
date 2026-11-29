@@ -5,14 +5,15 @@ from __future__ import annotations
 from ..config import RetailerConfig
 from .apollo import ApolloScraper
 from .base import RetailerScraper
-from .ballzy import BallzyScraper
+from .ballzy import BallzyScraper, BallzyLVScraper, BallzyLTScraper, BallzyFIScraper
+from .beamhill import BeamhillScraper
 from .rademar import RademarScraper
 from .reede import ReedeScraper
 from .footshop import FootshopScraper
 from .klick import KlickScraper
 from .overkill import OverkillScraper
 from .sns import SnsScraper
-from .sportland import SportlandLTScraper, SportlandLVScraper, SportlandScraper
+from .sportland import SportlandLTScraper, SportlandLVScraper, SportlandFIScraper, SportlandScraper
 from .teamsport import TeamsportScraper
 from .weekend import WeekendScraper
 
@@ -30,6 +31,11 @@ _SCRAPERS: dict[str, type[RetailerScraper]] = {
     # rademar.lv/.lt and sneakerspoint.fi don't resolve — verified 2026-07-27)
     "sportland_lv": SportlandLVScraper,
     "sportland_lt": SportlandLTScraper,
+    'sportland_fi': SportlandFIScraper,
+    'ballzy_lv': BallzyLVScraper,
+    'ballzy_lt': BallzyLTScraper,
+    'ballzy_fi': BallzyFIScraper,
+    'beamhill_fi': BeamhillScraper,
     # Tier 3 — EU (least frequent; big robots crawl-delays honored)
     "sns": SnsScraper,                  # Shopify, per-size JSON-LD + GTINs
     "overkill": OverkillScraper,        # Shopify; ships EE EUR13 via DHL

@@ -32,6 +32,7 @@ class Product(BaseModel):
     """Normalized retail product record produced by a RetailerScraper."""
 
     retailer: str
+    country_code: Literal['EE', 'LV', 'LT', 'FI'] = 'EE'
     name: str
     brand: Optional[str] = None
     style_code: Optional[str] = None    # normalized manufacturer code, e.g. HQ2010-005

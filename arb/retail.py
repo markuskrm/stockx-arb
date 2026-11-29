@@ -9,6 +9,8 @@ from .models import Product
 def apply_policy(product: Product, cfg: AppConfig) -> Product:
     """Apply current policy; historical alert discounts are not current facts."""
     rcfg = cfg.retailers.get(product.retailer)
+    from .regions import country_for
+    product.country_code = country_for(product.retailer)
     product.discount_pct = rcfg.discount_pct if rcfg else 0.0
     product.sale_discount_pct = rcfg.sale_discount_pct if rcfg else 0.0
     product.extra_cost_eur = rcfg.extra_cost_eur if rcfg else 0.0
@@ -17,6 +19,8 @@ def apply_policy(product: Product, cfg: AppConfig) -> Product:
 
 
 def same_identity(original: Product, confirmed: Product) -> bool:
+    if original.country_code != confirmed.country_code:
+        return False
     if original.retailer != confirmed.retailer:
         return False
     if original.ean and confirmed.ean and original.ean != confirmed.ean:

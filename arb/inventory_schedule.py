@@ -108,13 +108,23 @@ def background_stock_wait(product, cfg, db):
 
 
 def sync_pricing_policy(cfg, store):
-    """Config fee/discount changes wake cached assessments without changing facts."""
-    fields = ('profit', 'alias', 'goat', 'vat', 'filters', 'stockx', 'retailers')
-    raw = cfg.model_dump(mode='json', include=set(fields))
-    fingerprint = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()
-    key = 'inventory:pricing_policy'
-    before = store.db.kv_get(key)
-    if before and before != fingerprint:
-        with store.db.conn:
-            store.db.conn.execute("UPDATE inventory_state SET next_bid_at=''")
-    store.db.kv_set(key, fingerprint)
+    """Wake only the affected pricing territory, never unrelated inventory pilots."""
+    from .regions import STORES, country_for
+    def fingerprint(raw):
+        return hashlib.sha256(json.dumps(raw,sort_keys=True).encode()).hexdigest()
+    global_fields={'profit','alias','goat','vat','filters','stockx'}
+    economic_fields={'enabled','mode','extra_cost_eur','discount_pct','sale_discount_pct','buy_note','prefer_retailer'}
+    current={'global':fingerprint(cfg.model_dump(mode='json',include=global_fields)),
+        'retailers':{n:fingerprint(r.model_dump(mode='json',include=economic_fields))
+            for n,r in cfg.retailers.items() if n in STORES and country_for(n)==cfg.execution_country}}
+    key='inventory:pricing_policy:v2:'+cfg.execution_country+':'+(cfg.operator_profile_id or 'owner')
+    before=json.loads(store.db.kv_get(key) or 'null')
+    # First observation establishes the scoped baseline. The historical v1
+    # fingerprint is retained; deployment does not manufacture a catch-up run.
+    if before:
+        changed=[n for n,value in current['retailers'].items()
+                 if before['global']!=current['global'] or before['retailers'].get(n)!=value]
+        if changed:
+            with store.db.conn:
+                store.db.conn.execute("UPDATE inventory_state SET next_bid_at='' WHERE retailer IN (SELECT value FROM json_each(?))",(json.dumps(changed),))
+    store.db.kv_set(key,json.dumps(current))
