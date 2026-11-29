@@ -111,7 +111,9 @@ def _sizes_from_jsonconfig(html: str) -> Optional[list[RetailSize]]:
             in_stock = bool(salable_for_attr.get(str(opt.get("id"))))
         else:
             in_stock = bool(products)
-        sizes.append(RetailSize(label=label, system="US", us_size=label,
+        from ..goat.sizes import label_key
+        letter = label_key(label) is not None
+        sizes.append(RetailSize(label=label, system='letter' if letter else 'US', us_size=None if letter else label,
                                 in_stock=in_stock))
     return sizes
 
@@ -199,6 +201,7 @@ class TeamsportScraper(RetailerScraper):
         self.detail_errors.pop(product.url, None)
         html = await self.fetcher.get(product.url)
         if not html:
+            self.note_missing_page(product.url)
             return None
         own = _own_price_block(html)
         if not own and re.search(r'<title[^>]*>\s*(?:Otsingu tulemused|Search results)', html, re.I):

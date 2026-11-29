@@ -556,6 +556,9 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
     gp = await goat.resolve(None, codes)
     if gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes):
         return []
+    gp = await goat.prepare_product(gp, product)
+    if gp is None:
+        return []
     quotes, live = await goat.quotes(gp, _goat_quote_ttl(goat, gp, product, cfg))
     if quotes is None:
         return []
@@ -600,8 +603,9 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
         if quote.sell_now is None:
             continue
         opportunities.append(Opportunity(retail=priced, size_label=size.label,
-            size_system=size.system.upper(), us_size=q.size, goat=quote,
-            match_confidence=1.0, size_match_method='retailer US size / exact GOAT SKU',
+            size_system=size.system.upper(), us_size=(size.label if gp.size_map else q.size), goat=quote,
+            match_confidence=1.0, size_match_method=('retailer size / explicit Alias metadata' if gp.size_map
+                else 'retailer US size / exact GOAT SKU'),
             score=result.profit))
     db.upsert_retail_product(product)
     if not dry_run:
@@ -684,7 +688,7 @@ def _goat_quote_ttl(goat, gp, product, cfg, variants=None):
             quote = quote_for_retail_size(size, historical, gp)
         else:
             variant, confidence = _match_retail_size(size, variants)
-            quote = quote_for_variant(variant, historical, gp.gender) if variant and confidence == 1 else None
+            quote = quote_for_variant(variant, historical, gp.gender, gp.size_map) if variant and confidence == 1 else None
         if quote is not None and quote.validated_sell_now_source:
             estimate = goat_estimate(quote, product.for_size(size).landed_cost, cfg.alias, cfg.vat)
             if estimate is not None:
@@ -724,6 +728,10 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
             if gp is not None:
                 goat.last_error = 'GOAT product SKU does not match the retailer SKU; offers UNKNOWN'
             return None, {}, False
+        if retail_product is not None:
+            gp = await goat.prepare_product(gp, retail_product)
+            if gp is None:
+                return None, {}, False
         if ttl > 0 and retail_product is not None:
             ttl = _goat_quote_ttl(goat, gp, retail_product, cfg, variants)
         quotes, live = await goat.quotes(gp, ttl)
@@ -742,7 +750,7 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
                               gp.slug or gp.product_id)
     by_variant = {}
     for v in variants:
-        q = quote_for_variant(v, quotes, gp.gender)
+        q = quote_for_variant(v, quotes, gp.gender, gp.size_map)
         if q is not None and q.highest_offer:
             by_variant[v.variant_id] = q
     return gp, by_variant, live

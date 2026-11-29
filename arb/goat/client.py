@@ -201,7 +201,8 @@ class PacketClient:
                         "credits) reached", 300)
                 usage_id = None
                 try:
-                    purpose = ('fx' if path == '/v1/yahoo/fx' else 'discovery' if path.endswith('/search')
+                    purpose = ('fx' if path == '/v1/yahoo/fx' else 'metadata' if path == '/v1/alias/product'
+                               else 'discovery' if path.endswith('/search')
                                else 'confirmation' if _CONFIRMATION.get() else 'refresh')
                     try:
                         usage_id = self.operations.begin(path, purpose,
@@ -283,6 +284,9 @@ class PacketClient:
             self._invalid_response()
             raise PacketResponseError(200, "missing search hits; match UNKNOWN", "/v1/alias/search")
         return hits
+
+    async def alias_product(self, slug: str):
+        return await self.get('/v1/alias/product', {'slug': slug})
 
     async def alias_prices(self, slug: str) -> AliasPrices:
         """Alias EU Sell Now bids, new + good box, in USD cents."""

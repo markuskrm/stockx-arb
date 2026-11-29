@@ -216,6 +216,7 @@ _LETTER_SIZES = {
     "XL": "XL", "1X": "XL",
     "XXL": "XXL", "2XL": "XXL", "2X": "XXL",
     "XXXL": "XXXL", "3XL": "XXXL", "3X": "XXXL",
+    "XXXXL": "XXXXL", "4XL": "XXXXL", "4X": "XXXXL",
     "OS": "OS", "ONE SIZE": "OS", "OSFA": "OS",
 }
 

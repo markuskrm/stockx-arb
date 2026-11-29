@@ -75,6 +75,7 @@ class PoliteFetcher:
         self._consecutive_failures: dict[str, int] = {}
         self._given_up: set[str] = set()
         self.failures: list[str] = []
+        self.last_status: dict[str, int] = {}
 
     def _cooldown(self, host: str, seconds: float = 0) -> float:
         until = time.time() + seconds if seconds else 0
@@ -219,6 +220,9 @@ class PoliteFetcher:
             resp = await self._request(url, host, rp)
             if resp is None:
                 return None
+            self.last_status[url] = resp.status_code
+            if len(self.last_status) > 512:
+                self.last_status.pop(next(iter(self.last_status)))
         except httpx.HTTPError as e:
             log.warning("request failed for %s: %s", url, e)
             self._note_failure(host, str(e)[:60])
@@ -249,6 +253,11 @@ class RetailerScraper(ABC):
 
     name: str = "unnamed"
     detail_batch_size: int = 1
+
+    def note_missing_page(self, url):
+        status = getattr(self.fetcher, 'last_status', {})
+        if isinstance(status, dict) and status.get(url) in (404, 410):
+            self.detail_errors[url] = f'HTTP {status[url]}: listing URL unavailable; stock UNKNOWN'
 
     async def iter_catalog(self):
         for product in await self.scan():

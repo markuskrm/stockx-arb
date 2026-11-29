@@ -142,9 +142,17 @@ class GoatProduct(BaseModel):
     # gender's system ("9" on a women's product is women's 9 = men's 7.5)
     gender: Optional[str] = None
 
+    category: Optional[str] = None
+    # Provider-declared size ID -> display label. Never an inferred size table.
+    size_map: dict[str, str] = Field(default_factory=dict)
+
     @property
     def url(self) -> str:
-        return (f"https://www.goat.com/sneakers/{self.slug}" if self.slug
+        if self.category in {'bags', 'accessories'}:
+            from urllib.parse import quote
+            return 'https://www.goat.com/search?query=' + quote(self.sku or self.slug or self.product_id)
+        section = 'apparel' if self.category in {'clothing', 'apparel'} else 'sneakers'
+        return (f"https://www.goat.com/{section}/{self.slug}" if self.slug
                 else f"https://www.goat.com/search?query={self.sku or self.product_id}")
 
 

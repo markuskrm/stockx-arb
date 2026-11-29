@@ -233,6 +233,9 @@ def _stockx_key_for(variant: StockXVariant, gender: Optional[str]) -> Optional[t
     7.5). So a women's product is compared against StockX's typed "us w"
     conversion, never against variantValue, whose gender is not explicit.
     Youth/kids products are not compared at all."""
+    primary = size_key(variant.size)
+    if primary and primary[0] == 'letter':
+        return primary
     if gender == "women":
         key = size_key(variant.conversions.get("us w"))
         if key is None or key[0] != "us" or key[2] not in ("", "W"):
@@ -244,17 +247,17 @@ def _stockx_key_for(variant: StockXVariant, gender: Optional[str]) -> Optional[t
 
 
 def quote_for_variant(variant: StockXVariant, quotes: Iterable[GoatSizeQuote],
-                      gender: Optional[str] = None) -> Optional[GoatSizeQuote]:
+                      gender: Optional[str] = None, size_map=None) -> Optional[GoatSizeQuote]:
     """The GOAT quote for exactly this StockX size, or None. Only US-system
     StockX variants are compared (Alias labels shoes in US); two GOAT labels
     that read as the same size are ambiguous and match nothing. `gender` is
     the Alias product's (GoatProduct.gender)."""
-    if (variant.size_system or "US").upper() != "US":
+    if (variant.size_system or "US").upper() not in {"US", "LETTER"}:
         return None
     want = _stockx_key_for(variant, gender)
     if want is None:
         return None
-    hits = [q for q in quotes if size_key(q.size) == want]
+    hits = [q for q in quotes if size_key((size_map or {}).get(q.size, q.size)) == want]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -262,6 +265,13 @@ def quote_for_retail_size(size: RetailSize, quotes: Iterable[GoatSizeQuote],
                           product: GoatProduct) -> Optional[GoatSizeQuote]:
     """Exact retailer-published US size on the same SKU, without an EU guess."""
     system = (size.system or "").upper().replace(" ", "")
+    from .sizes import label_key
+    want = label_key(size.label)
+    if want is not None:
+        if not product.size_map:
+            return None
+        hits = [q for q in quotes if label_key(product.size_map.get(q.size)) == want]
+        return hits[0] if len(hits) == 1 else None
     label = size.us_size or (size.label if system in {"US", "USM", "USW"} else None)
     if not label or product.gender not in (None, "men", "women", "unisex"):
         return None
@@ -321,6 +331,10 @@ class GoatMarket:
 
     async def close(self) -> None:
         await self.client.close()
+
+    async def prepare_product(self, product, retail):
+        from .sizes import prepare_sizes
+        return await prepare_sizes(self, product, retail)
 
     def _handle(self, e: Exception, what: str) -> None:
         self.last_error = str(e)

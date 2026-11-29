@@ -74,6 +74,16 @@ def cached_market_wait(product, cfg, db):
                 gp = gp[0]
                 if not style_ids_match(product.style_code, gp.sku, gp.name):
                     return None
+                from .goat.sizes import label_key, declared_sizes
+                if any(s.in_stock is True and label_key(s.label) for s in product.sizes):
+                    meta = json.loads(db.kv_get('alias:size-options:' + str(gp.slug)) or '{}')
+                    if not style_ids_match(product.style_code, meta.get('sku')) or meta.get('slug') != gp.slug or meta.get('error'):
+                        return None
+                    expires = datetime.fromisoformat(meta['expires_at'])
+                    if expires.tzinfo is None or expires.timestamp() > at + 7*86400 + 60:
+                        return None
+                    deadlines.append(expires.timestamp())
+                    gp = gp.model_copy(update=declared_sizes(meta['response'], gp, product))
                 snapshot_key = packet_snapshot_key(gp.product_id)
                 quotes = db.get_goat_snapshot(snapshot_key, 365 * 1440)
                 if quotes is None or any(not q.validated_sell_now_source for q in quotes):

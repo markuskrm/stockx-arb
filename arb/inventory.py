@@ -80,8 +80,10 @@ def cached_goat_absence(product, cfg, db):
 
 
 def goat_sized_stock(product):
-    """The current Alias contract exposes numeric sizes, never guessed letters."""
+    """Numeric sizes or labels that can use an explicit Alias metadata mapping."""
+    from .goat.sizes import label_key
     return any(s.in_stock is True and (s.ean or
+        label_key(s.label) or
         (s.us_size and re.fullmatch(r'\d+(?:[.,]\d+)?', s.us_size.strip())) or
         (s.system.upper() in {'EU', 'US', 'UK'} and re.match(r'^\d', s.label)))
         for s in product.sizes)
@@ -144,6 +146,12 @@ class ObservedGoat(GoatMarket):
         if self.last_error:
             self.observed_error = self.last_error
         return result, live
+
+    async def prepare_product(self, product, retail):
+        result = await super().prepare_product(product, retail)
+        if result is None:
+            self.observed_status, self.observed_error = 'unavailable', self.last_error
+        return result
 
 
 async def sync_catalog(name, cfg, store, scraper=None):

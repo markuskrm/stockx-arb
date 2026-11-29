@@ -20,7 +20,7 @@ import logging
 import re
 from typing import Iterator, Optional
 
-from ..matching import style_code_candidates_from_sku
+from ..matching import style_code_candidates_from_sku, style_ids_match
 from ..models import Product, RetailSize
 from .base import RetailerScraper
 
@@ -123,12 +123,14 @@ class BallzyScraper(RetailerScraper):
 
     # -- product-page confirmation ------------------------------------------
     async def enrich(self, product: Product) -> Optional[Product]:
+        self.detail_errors.pop(product.url, None)
         html = await self.fetcher.get(product.url)
         if html is None:
+            self.note_missing_page(product.url)
             return None
 
-        price, currency, offer_in_stock = self._parse_jsonld_offer(html)
-        sizes = self._parse_variant_sizes(_decode_flight(html))
+        price, currency, offer_in_stock = self._parse_jsonld_offer(html, product.style_code)
+        sizes = self._parse_variant_sizes(_decode_flight(html), product.style_code)
 
         enriched = product.model_copy(deep=True)
         if price is not None:
@@ -139,7 +141,7 @@ class BallzyScraper(RetailerScraper):
         if sizes:
             enriched.sizes = sizes
             enriched.in_stock = any(s.in_stock for s in sizes) and offer_in_stock is not False
-            enriched.size_stock_unverified = False
+            enriched.size_stock_unverified = any(s.in_stock is None for s in sizes)
         else:
             enriched.sizes = [s.model_copy(update={"in_stock": None})
                               for s in product.sizes]
@@ -150,7 +152,7 @@ class BallzyScraper(RetailerScraper):
         return enriched
 
     @staticmethod
-    def _parse_jsonld_offer(html: str) -> tuple[Optional[float], Optional[str],
+    def _parse_jsonld_offer(html: str, expected_sku=None) -> tuple[Optional[float], Optional[str],
                                                 Optional[bool]]:
         for m in _JSONLD_RE.finditer(html):
             try:
@@ -160,6 +162,9 @@ class BallzyScraper(RetailerScraper):
             nodes = data if isinstance(data, list) else [data]
             for node in nodes:
                 if not isinstance(node, dict) or node.get("@type") != "Product":
+                    continue
+                if expected_sku and not any(style_ids_match(expected_sku, candidate)
+                        for candidate in style_code_candidates_from_sku(str(node.get('sku') or ''))):
                     continue
                 offers = node.get("offers") or []
                 if isinstance(offers, dict):
@@ -175,7 +180,7 @@ class BallzyScraper(RetailerScraper):
         return None, None, None
 
     @staticmethod
-    def _parse_variant_sizes(flight: str) -> list[RetailSize]:
+    def _parse_variant_sizes(flight: str, expected_sku=None) -> list[RetailSize]:
         """Per-size rows from the ConfigurableProduct variants block:
         EU label from attributes, US size from the simple-product SKU suffix,
         stock from stock_status."""
@@ -187,18 +192,25 @@ class BallzyScraper(RetailerScraper):
                 variants, _ = decoder.raw_decode(flight, start)
             except json.JSONDecodeError:
                 continue
-            if not (isinstance(variants, list) and variants
-                    and isinstance(variants[0], dict)
-                    and "attributes" in variants[0]):
+            if not (isinstance(variants, list) and any(isinstance(v, dict) and 'attributes' in v
+                                                       for v in variants)):
                 continue
             for v in variants:
+                if not isinstance(v, dict):
+                    continue
                 label = None
                 for attr in v.get("attributes") or []:
-                    if attr.get("code") == "size":
+                    if isinstance(attr, dict) and attr.get("code") == "size":
                         label = str(attr.get("label") or "").strip()
                 simple = v.get("product") or {}
+                if not isinstance(simple, dict):
+                    continue
                 simple_sku = (simple.get("sku") or "").strip()
-                us = simple_sku.rsplit("_", 1)[-1] if "_" in simple_sku else ""
+                if expected_sku and not any(style_ids_match(expected_sku, candidate)
+                        for candidate in style_code_candidates_from_sku(simple_sku)):
+                    continue
+                stem = simple_sku[:-4] if simple_sku.upper().endswith('_CNF') else simple_sku
+                us = stem.rsplit("_", 1)[-1] if "_" in stem else ""
                 us_size = us if _US_SUFFIX_RE.match(us) else None
                 if not label:
                     continue
@@ -206,7 +218,8 @@ class BallzyScraper(RetailerScraper):
                     label=label,
                     system="EU" if _EU_LABEL_RE.match(label) else "letter",
                     us_size=us_size,
-                    in_stock=simple.get("stock_status") == "IN_STOCK",
+                    in_stock=(True if simple.get('stock_status') == 'IN_STOCK' else
+                              False if simple.get('stock_status') == 'OUT_OF_STOCK' else None),
                 ))
             if sizes:
                 break

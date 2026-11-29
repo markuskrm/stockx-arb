@@ -51,12 +51,12 @@ _LIST_QUERY = """
 # time and the API had been saying so.
 _DETAIL_QUERY = """
 { products(filter: {url_key: {eq: "%s"}}) { items {
-    sku name url_key stock_status
+    __typename sku name url_key stock_status
     price_range { minimum_price { final_price { value currency }
                                   regular_price { value } } }
     ... on ConfigurableProduct {
       configurable_options { attribute_code values { label value_index } }
-      variants { product { sku stock_status footwear_size } }
+      variants { attributes { code value_index label } product { sku stock_status footwear_size clothing_size } }
     }
 } } }"""
 
@@ -168,22 +168,36 @@ class SportlandScraper(RetailerScraper):
         if not products:
             return []
         slugs = [p.url.rsplit('/', 1)[-1] for p in products]
-        if any(not re.fullmatch(r'[a-z0-9_-]{3,160}', slug) for slug in slugs):
+        valid_slugs = list(dict.fromkeys(slug for slug in slugs
+                            if re.fullmatch(r'[a-z0-9_-]{3,160}', slug)))
+        if not valid_slugs:
             return [(p, None) for p in products]
         query = _DETAIL_QUERY.replace('filter: {url_key: {eq: "%s"}}',
             'filter: {url_key: {in: [%s]}}, pageSize: %d')
-        data = await self._graphql(query % (','.join(json.dumps(s) for s in slugs), len(slugs)))
+        data = await self._graphql(query % (','.join(json.dumps(s) for s in valid_slugs), len(valid_slugs)))
         items = (((data or {}).get('products') or {}).get('items')) or []
-        by_slug = {}
+        by_slug, ambiguous = {}, set()
         for item in items:
+            if not isinstance(item, dict):
+                continue
             slug = item.get('url_key')
             if slug in by_slug:
-                return [(p, None) for p in products]
+                ambiguous.add(slug)
             by_slug[slug] = item
-        return [(p, self._enrich_item(p, by_slug[slug]) if slug in by_slug else None)
-                for p, slug in zip(products, slugs)]
+        results = []
+        for p, slug in zip(products, slugs):
+            try:
+                result = self._enrich_item(p, by_slug[slug]) if slug in by_slug and slug not in ambiguous else None
+            except (ValueError, TypeError, AttributeError):
+                result = None
+            results.append((p, result))
+        return results
 
     def _enrich_item(self, product, item):
+        if not isinstance(item, dict):
+            return None
+        if item.get('stock_status') not in {'IN_STOCK', 'OUT_OF_STOCK'}:
+            return None
         sku = str(item.get("sku") or "").strip()
         candidates = style_code_candidates_from_sku(sku)
         if (not sku or (product.retailer_sku and sku != product.retailer_sku)
@@ -211,9 +225,13 @@ class SportlandScraper(RetailerScraper):
         variants = item.get("variants") or []
         in_stock_count = sum(1 for s in sizes if s.in_stock)
         parent_in_stock = item.get("stock_status") == "IN_STOCK" and bool(variants)
+        if item.get('__typename') == 'SimpleProduct' and not variants:
+            parent_in_stock = item.get('stock_status') == 'IN_STOCK'
+            unresolved = False
 
         enriched.sizes = sizes
-        enriched.in_stock = parent_in_stock and (in_stock_count > 0 or unresolved)
+        enriched.in_stock = (parent_in_stock if item.get('__typename') == 'SimpleProduct'
+                             else parent_in_stock and (in_stock_count > 0 or unresolved))
         # Only fall back to the old product-level caveat when the join actually
         # failed (a variant whose footwear_size is missing from the option map).
         # Otherwise every size below carries real, retailer-confirmed stock and
@@ -239,35 +257,70 @@ class SportlandScraper(RetailerScraper):
         back to treating per-size stock as unknown — never guess which size a
         variant is.
         """
-        index_to_label: dict[str, str] = {}
+        option_maps = {}
         for opt in item.get("configurable_options") or []:
+            if not isinstance(opt, dict):
+                continue
             if "size" not in (opt.get("attribute_code") or ""):
                 continue
+            code = opt['attribute_code']
+            index_to_label = {}
             for value in opt.get("values") or []:
+                if not isinstance(value, dict):
+                    continue
                 label = str(value.get("label") or "").replace(",", ".").strip()
                 index = value.get("value_index")
                 if label and index is not None:
                     index_to_label[str(index)] = label
+            if index_to_label:
+                option_maps[code] = index_to_label
 
         by_label: dict[str, bool] = {}
         unresolved = False
         for variant in item.get("variants") or []:
-            child = variant.get("product") or {}
-            label = index_to_label.get(str(child.get("footwear_size")))
-            if label is None:
+            if not isinstance(variant, dict) or not isinstance(variant.get('product'), dict):
                 unresolved = True
                 continue
-            in_stock = child.get("stock_status") == "IN_STOCK"
+            child = variant.get("product") or {}
+            matches = set()
+            for code, options in option_maps.items():
+                value = child.get(code)
+                if value is None:
+                    attrs = [a for a in variant.get('attributes') or []
+                             if isinstance(a, dict) and a.get('code') == code]
+                    if len(attrs) == 1:
+                        value = attrs[0].get('value_index')
+                label = options.get(str(value))
+                # A single explicitly declared one-size accessory is exact;
+                # never infer a numeric shoe/apparel conversion.
+                if label is None and len(options) == 1 and code == 'accessories_size':
+                    from ..goat.sizes import label_key
+                    sole = next(iter(options.values()))
+                    if label_key(sole) == 'OS':
+                        label = sole
+                if label is not None:
+                    matches.add((label, 'EU' if code == 'footwear_size' else 'letter'))
+            if len(matches) != 1:
+                unresolved = True
+                continue
+            label, system = next(iter(matches))
+            state = child.get('stock_status')
+            in_stock = True if state == 'IN_STOCK' else False if state == 'OUT_OF_STOCK' else None
+            if in_stock is None:
+                unresolved = True
             # a label appearing twice is in stock if ANY of its variants is
-            by_label[label] = by_label.get(label, False) or in_stock
+            key = (label, system)
+            previous = by_label.get(key, False)
+            by_label[key] = (True if previous is True or in_stock is True else
+                             None if previous is None or in_stock is None else False)
 
         if not by_label:
             # nothing joined at all: fall back to bare labels, stock unknown
-            return ([RetailSize(label=lbl, system="EU", in_stock=None)
-                     for lbl in sorted(index_to_label.values())], True)
+            return ([RetailSize(label=lbl, system='EU' if code == 'footwear_size' else 'letter', in_stock=None)
+                     for code, options in option_maps.items() for lbl in sorted(set(options.values()))], True)
 
-        return ([RetailSize(label=lbl, system="EU", in_stock=stock)
-                 for lbl, stock in sorted(by_label.items())], unresolved)
+        return ([RetailSize(label=lbl, system=system, in_stock=stock)
+                 for (lbl, system), stock in sorted(by_label.items())], unresolved)
 
 
 class SportlandLVScraper(SportlandScraper):

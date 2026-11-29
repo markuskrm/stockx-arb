@@ -97,10 +97,10 @@ def test_safe_single_sku_legacy_absence_is_reused_but_grouped_absence_is_not(flo
     assert not cached_goat_absence(p, cfg, store.db)
 
 
-def test_letter_size_stock_never_spends_on_numeric_only_goat_contract(flow):
+def test_unrecognized_size_stock_never_spends_on_unsupported_goat_contract(flow):
     from arb.models import RetailSize
     store, cfg, p, goat = flow
-    p.sizes = [RetailSize(label='XL', system='letter', in_stock=True)]
+    p.sizes = [RetailSize(label='Custom Fit', system='letter', in_stock=True)]
     store.detail(p, 3600)
     evaluator = AsyncMock(return_value=([], False))
     run_once(flow, AsyncMock(), evaluator)
