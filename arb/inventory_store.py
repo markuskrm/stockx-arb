@@ -205,10 +205,17 @@ class InventoryStore:
         # A reserved fairness turn ignores changing priority flags. Sorting by
         # the last actual assessment prevents stock/catalog churn from keeping
         # an already-due listing behind dirty or profitable work forever.
+        # A large stream of newly refreshed unmatched listings must not keep
+        # existing seller markets behind stock_ready forever after an outage.
+        # This is only a queue hint: execution still checks exact SKU, actual
+        # stock digest/age, supported size, quote freshness and spending bounds.
+        # The reserved fair turn remains independent of these priority flags.
         order = ("coalesce(bid_checked_at,''),next_bid_at,url" if fair else
-                 "(goat_status='stock_ready') DESC,"
                  "(product_key IN (SELECT value FROM json_each(?))) DESC,"
-                 "profitable DESC,backfill_pending DESC,"
+                 "profitable DESC,"
+                 "(stock_error IS NULL AND EXISTS(SELECT 1 FROM goat_products g "
+                 "WHERE g.stockx_product_id='sku:'||inventory_state.product_key AND g.found=1)) DESC,"
+                 "(goat_status='stock_ready') DESC,backfill_pending DESC,"
                  "(revision!=priced_revision) DESC,next_bid_at,url")
         params = ((retailer, now(), limit) if fair else
                   (retailer, now(), json.dumps(list(preferred_keys)), limit))
