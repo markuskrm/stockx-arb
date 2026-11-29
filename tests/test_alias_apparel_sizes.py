@@ -91,6 +91,27 @@ def test_metadata_expiry_does_not_extend_on_read_and_refreshes_only_when_due():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('status',[0,403,500])
+def test_size_metadata_failure_does_not_pause_unrelated_live_prices(status):
+    from arb.goat.client import PacketError
+    async def run():
+        gp,p,raw=setup();db=Database(':memory:');cfg=AppConfig();client=LiveAliasPacket()
+        client.alias_product=AsyncMock(side_effect=PacketError(status,'metadata unavailable','/v1/alias/product'))
+        market=GoatMarket(client,db,cfg.goat)
+        try:
+            assert await market.prepare_product(gp,p) is None
+            assert market.active and market.disabled_reason is None
+            # A previously resolved numeric product remains eligible for pricing.
+            numeric=GoatProduct(product_id='shoe',slug='shoe-kj1033',sku='KJ1033')
+            quotes,live=await market.quotes(numeric,0)
+            assert live and quotes and client.price_calls==1
+            calls=client.alias_product.await_count
+            assert await market.prepare_product(gp,p) is None
+            assert client.alias_product.await_count==calls
+        finally:db.close()
+    asyncio.run(run())
+
+
 def test_metadata_is_shared_cached_and_invalid_results_stay_unknown():
     async def run():
         gp,p,raw=setup();db=Database(':memory:');cfg=AppConfig();cfg.goat.enabled=True

@@ -76,6 +76,14 @@ async def prepare_sizes(market, gp, retail):
     found, result = cached_result()
     if found:
         return result
+    endpoint_pause = market.db.kv_get('alias:size-metadata:pause-until')
+    if endpoint_pause:
+        try:
+            if now < datetime.fromisoformat(endpoint_pause):
+                market.last_error = 'Alias size metadata endpoint unavailable; offers UNKNOWN'
+                return None
+        except (ValueError, TypeError):
+            pass
     owner = None
     for _ in range(50):
         owner = market.operations.acquire(key)
@@ -97,12 +105,16 @@ async def prepare_sizes(market, gp, retail):
             parsed = declared_sizes(response, gp, retail)
         except Exception as error:
             from .client import PacketError, PacketBudgetExhausted
-            if isinstance(error, (PacketError, PacketBudgetExhausted)):
+            if isinstance(error, PacketBudgetExhausted):
                 market._handle(error, 'size metadata')
                 return None  # Global/provider failures do not quarantine each SKU.
             market.last_error = 'Alias apparel size metadata UNKNOWN: ' + str(error)[:180]
+            if isinstance(error, PacketError) and error.status in {401, 403}:
+                market.db.kv_set('alias:size-metadata:pause-until', (now+timedelta(minutes=15)).isoformat())
+                return None  # Metadata authorization must not disable live pricing.
+            minutes = 15 if isinstance(error, PacketError) and error.status not in {404, 422} else 360
             market.db.kv_set(key, json.dumps({'sku': retail.style_code, 'slug': gp.slug,
-                'error': market.last_error, 'expires_at': (now+timedelta(hours=6)).isoformat()}))
+                'error': market.last_error, 'expires_at': (now+timedelta(minutes=minutes)).isoformat()}))
             return None
         market.db.kv_set(key, json.dumps({'sku': retail.style_code, 'slug': gp.slug,
             'response': response, 'expires_at': (now+timedelta(days=7)).isoformat()}))
