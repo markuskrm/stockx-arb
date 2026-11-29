@@ -83,7 +83,9 @@ def test_catalog_skip_honors_expiry_and_never_uses_grouped_negative(flow):
     store.db.conn.execute("UPDATE goat_products SET resolved_at=? WHERE stockx_product_id=?",
                           (at.isoformat(), 'sku:' + p.style_code))
     store.db.conn.commit()
-    assert 0 < unmatched_wait(p, cfg, store.db) <= 300
+    # datetime.timestamp and time.time can round a fraction of a microsecond
+    # differently on Windows; the original expiry must still be preserved.
+    assert 0 < unmatched_wait(p, cfg, store.db) <= 300.001
 
 
 def test_safe_single_sku_legacy_absence_is_reused_but_grouped_absence_is_not(flow):

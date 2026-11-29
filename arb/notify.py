@@ -21,6 +21,9 @@ DISCORD_MSG_LIMIT = 2000
 def size_text(o: "Opportunity") -> str:
     """Show the retailer's size system, with exact known conversions only."""
     system = (o.size_system or "EU").upper()
+    if (o.goat and getattr(o.goat.product, 'category', None) in {'bags', 'accessories'}
+            and len(o.goat.product.size_map) == 1 and set(o.goat.product.size_map.values()) == {'OS'}):
+        return 'ONE SIZE'
     if system == 'LETTER':
         return o.size_label or ''
     if system == "US":
@@ -45,7 +48,8 @@ def format_opportunity(o: Opportunity, reason: str, cfg=None) -> str:
     if reason != "new":
         header += f" [{reason}]"
     if o.sizeless:
-        size = "suuruseta · SEALED (avamata)"
+        size = ('ONE SIZE' if o.goat and getattr(o.goat.product, 'category', None) in {'bags', 'accessories'}
+                else "suuruseta · SEALED (avamata)")
     else:
         size = size_text(o)
         if o.retail.size_stock_unverified:

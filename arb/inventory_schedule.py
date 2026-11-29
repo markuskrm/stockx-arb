@@ -75,7 +75,8 @@ def cached_market_wait(product, cfg, db):
                 if not style_ids_match(product.style_code, gp.sku, gp.name):
                     return None
                 from .goat.sizes import label_key, declared_sizes
-                if any(s.in_stock is True and label_key(s.label, numeric=s.system.upper() == 'LETTER') for s in product.sizes):
+                if any(s.in_stock is True and (label_key(s.label, numeric=s.system.upper() == 'LETTER')
+                           or s.label.strip().upper() == 'MISC') for s in product.sizes):
                     meta = json.loads(db.kv_get('alias:size-options:' + str(gp.slug)) or '{}')
                     if not style_ids_match(product.style_code, meta.get('sku')) or meta.get('slug') != gp.slug or meta.get('error'):
                         return None

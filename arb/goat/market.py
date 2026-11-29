@@ -257,6 +257,8 @@ def quote_for_variant(variant: StockXVariant, quotes: Iterable[GoatSizeQuote],
     if size_map:
         from .sizes import label_key
         want = label_key(variant.size, numeric=True)
+        if (variant.size or '').strip().upper() in {'', 'MISC'} and len(size_map) == 1 and set(size_map.values()) == {'OS'}:
+            want = 'OS'
         if want is None:
             return None
         hits = [q for q in quotes if label_key(size_map.get(q.size), numeric=True) == want]
@@ -274,6 +276,9 @@ def quote_for_retail_size(size: RetailSize, quotes: Iterable[GoatSizeQuote],
     system = (size.system or "").upper().replace(" ", "")
     from .sizes import label_key
     want = label_key(size.label, numeric=system == 'LETTER')
+    if (size.label.strip().upper() == 'MISC' and product.category in {'bags', 'accessories'}
+            and len(product.size_map) == 1 and set(product.size_map.values()) == {'OS'}):
+        want = 'OS'
     if want is not None:
         if not product.size_map:
             return None

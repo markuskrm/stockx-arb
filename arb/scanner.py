@@ -740,6 +740,8 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
             from .goat.sizes import label_key
             apparel = (sx_product.product_type or '').lower() in {'apparel', 'clothing', 'streetwear', 'accessories', 'bags'}
             labels = [v.size for v in variants if label_key(v.size, numeric=apparel)]
+            if apparel and len(variants) == 1 and not variants[0].size:
+                labels = ['MISC']
             if labels:
                 context = SimpleNamespace(style_code=next(code for code in codes
                     if style_ids_match(code, gp.sku, gp.name)),

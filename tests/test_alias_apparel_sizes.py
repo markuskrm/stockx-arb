@@ -54,6 +54,12 @@ def test_bag_one_size_requires_its_explicit_provider_identifier():
     assert quote_for_retail_size(p.sizes[0],[q],mapped) is q
     assert quote_for_retail_size(p.sizes[0],[GoatSizeQuote(size='105')],mapped) is None
     assert '/sneakers/' not in mapped.url
+    misc=RetailSize(label='MISC',system='US',in_stock=True)
+    assert quote_for_retail_size(misc,[q],mapped) is q
+    assert quote_for_variant(StockXVariant(product_id='a',variant_id='b'),[q],None,mapped.size_map) is q
+    # MISC is not globally treated as one-size clothing or footwear.
+    with pytest.raises(ValueError):declared_sizes(setup()[2],setup()[0],p.model_copy(update={'sizes':[misc]}))
+    assert quote_for_retail_size(misc,[q],gp) is None
 
 
 def test_numeric_garment_labels_use_metadata_not_footwear_gender_conversion():
@@ -141,5 +147,22 @@ def test_owned_position_checks_preserve_exact_apparel_route():
             result=await check_goat_only(gp,RetailSize(label='M',system='letter'),50,cfg,market)
             assert result.goat_status=='available' and result.goat.profit>0
             assert client.alias_product.await_count==1
+        finally:db.close()
+    asyncio.run(run())
+
+
+def test_misc_backpack_can_alert_only_as_declared_one_size():
+    async def run():
+        gp,p,raw=setup();db=Database(':memory:');cfg=AppConfig();cfg.goat.enabled=True;cfg.filters.min_profit_eur=0
+        p.price=30;p.sizes=[RetailSize(label='MISC',system='US',in_stock=True)]
+        raw['product'].update(product_category='bags',size_options=[{'name':'one size','value':200}])
+        client=LiveAliasPacket();client.alias_product=AsyncMock(return_value=raw)
+        client.alias_search=AsyncMock(return_value=[{'product_template_id':gp.product_id,'slug':gp.slug,'sku':gp.sku}])
+        client.prices={'availability':[_row(200,_usd_cents_for_eur(80))]}
+        try:
+            found=await _evaluate_goat_only(p,[p.style_code],cfg,db,None,GoatMarket(client,db,cfg.goat))
+            assert len(found)==1
+            message=format_opportunity(found[0],'new',cfg)
+            assert 'ONE SIZE' in message and 'MISC' not in message and 'US 200' not in message
         finally:db.close()
     asyncio.run(run())

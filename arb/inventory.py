@@ -84,6 +84,7 @@ def goat_sized_stock(product):
     from .goat.sizes import label_key
     return any(s.in_stock is True and (s.ean or
         label_key(s.label, numeric=s.system.upper() == 'LETTER') or
+        s.label.strip().upper() == 'MISC' or
         (s.us_size and re.fullmatch(r'\d+(?:[.,]\d+)?', s.us_size.strip())) or
         (s.system.upper() in {'EU', 'US', 'UK'} and re.match(r'^\d', s.label)))
         for s in product.sizes)

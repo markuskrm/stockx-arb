@@ -44,11 +44,16 @@ def declared_sizes(raw, gp, retail):
         mapping[key] = label
     if not mapping:
         raise ValueError('No supported explicit apparel size mapping')
+    if any(s.in_stock is True and s.label.strip().upper() == 'MISC'
+           for s in getattr(retail, 'sizes', [])):
+        if product['product_category'] not in {'bags', 'accessories'} or len(mapping) != 1 or set(mapping.values()) != {'OS'}:
+            raise ValueError('Unspecified retailer size is not a proven one-size accessory')
     return {'category': product['product_category'], 'size_map': mapping}
 
 
 async def prepare_sizes(market, gp, retail):
-    if not any(s.in_stock is True and label_key(s.label, numeric=s.system.upper() == 'LETTER') for s in retail.sizes):
+    if not any(s.in_stock is True and (label_key(s.label, numeric=s.system.upper() == 'LETTER')
+               or s.label.strip().upper() == 'MISC') for s in retail.sizes):
         return gp
     key = 'alias:size-options:' + str(gp.slug)
     now = datetime.now(timezone.utc)
