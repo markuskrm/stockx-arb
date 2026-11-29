@@ -1,4 +1,4 @@
-"""Durable Packet accounting, shared request leases and a bounded pilot."""
+"""Durable Packet accounting, pilot bounds and renewable operating budgets."""
 from __future__ import annotations
 
 import json
@@ -34,6 +34,37 @@ class PilotDeferred(RuntimeError):
     pass
 
 
+class OperatingBudgetDeferred(PilotDeferred):
+    """A renewable budget is temporarily full; no manual allowance is needed."""
+    def __init__(self, message, *, catalog_only=False):
+        super().__init__(message)
+        self.catalog_only = catalog_only
+        self.retry_after_s = 300
+
+
+def operating_limits(policy):
+    """Validate the explicitly authorized replacement for historical pilot caps."""
+    try:
+        if (policy.get('spending_mode') != 'daily_operating' or
+                policy.get('phase') != 'operating' or
+                policy.get('scope') != 'eligible_inventory'):
+            raise ValueError('invalid operating mode')
+        budget = policy['operating_budget']
+        authorized = datetime.fromisoformat(budget['authorized_at'])
+        after_id = budget['after_request_id']
+        daily = float(budget['credits_per_24h'])
+        catalog = float(budget['catalog_credits_per_24h'])
+        if (not isinstance(after_id, int) or isinstance(after_id, bool) or after_id < 0 or
+                isinstance(budget['credits_per_24h'], bool) or isinstance(budget['catalog_credits_per_24h'], bool) or
+                authorized.tzinfo is None or authorized > datetime.now(timezone.utc) or
+                not math.isfinite(daily) or daily <= 0 or
+                not math.isfinite(catalog) or not 0 <= catalog < daily):
+            raise ValueError('invalid operating budget')
+        return max(authorized, datetime.now(timezone.utc)-timedelta(hours=24)).isoformat(), after_id, daily, catalog
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise PilotDeferred('GOAT operating budget configuration invalid; no paid request made') from None
+
+
 class PacketOperations:
     def __init__(self, db):
         self.db = db
@@ -52,7 +83,9 @@ class PacketOperations:
         return any(str(code).upper() in allowed for code in codes if code)
 
     def begin(self, endpoint, purpose, identity, cost):
-        """Pending requests count against the pilot so concurrent calls cannot overspend."""
+        """Reserve every physical request atomically, including pending calls."""
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or not math.isfinite(cost) or cost <= 0:
+            raise PilotDeferred('Invalid Packet request cost; no paid request made')
         conn = self.db.conn
         conn.execute('BEGIN IMMEDIATE')
         try:
@@ -61,9 +94,20 @@ class PacketOperations:
                 if (pilot.get('phase') == 'review' or
                         (pilot.get('scope') != 'eligible_inventory' and utcnow() >= pilot['ends_at'])):
                     raise PilotDeferred('GOAT pilot completed; awaiting measured expansion review')
-            # Expanding coverage or completing the observation window must
-            # never discard an explicitly established cumulative allowance.
-            if (pilot.get('scope') == 'eligible_inventory'
+            # Only the explicitly authorized operating mode replaces pilot
+            # caps. Ordinary expansion still retains its cumulative bound.
+            if 'spending_mode' in pilot:
+                cutoff, after_id, daily_limit, catalog_limit = operating_limits(pilot)
+                used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
+                    'WHERE started_at>=? AND id>?', (cutoff, after_id)).fetchone()[0]
+                if used + cost > daily_limit:
+                    raise OperatingBudgetDeferred('GOAT rolling daily budget full; resumes automatically as credits leave the 24h window')
+                if endpoint == '/v1/alias/search':
+                    catalog_used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
+                        'WHERE started_at>=? AND id>? AND endpoint=?', (cutoff, after_id, endpoint)).fetchone()[0]
+                    if catalog_used + cost > catalog_limit:
+                        raise OperatingBudgetDeferred('GOAT daily catalog allocation full; known markets continue and discovery resumes automatically', catalog_only=True)
+            elif (pilot.get('scope') == 'eligible_inventory'
                     or pilot.get('phase') in {'pilot', 'review', 'expanded', 'operating'}
                     or 'started_at' in pilot or 'credit_limit' in pilot):
                 try:
@@ -162,7 +206,20 @@ def usage_summary(conn):
             elapsed = max(0, (now-datetime.fromisoformat(pilot['started_at'])).total_seconds())
             pilot_view['elapsed_hours'] = round(elapsed/3600, 2)
         credits = sum(r['credits'] or 0 for r in groups)
-        return {'credits_24h': round(credits, 2), 'monthly_at_24h_rate': round(credits*30, 2),
+        operating = None
+        if 'spending_mode' in pilot:
+            try:
+                cutoff, after_id, limit, catalog_limit = operating_limits(pilot)
+                used, catalog_used = conn.execute('SELECT coalesce(sum(estimated_credits),0), '
+                    "coalesce(sum(CASE WHEN endpoint='/v1/alias/search' THEN estimated_credits ELSE 0 END),0) "
+                    'FROM packet_usage WHERE started_at>=? AND id>?', (cutoff, after_id)).fetchone()
+                operating = {'mode': 'daily_operating', 'credits_used': used, 'credits_per_24h': limit,
+                    'catalog_credits_used': catalog_used, 'catalog_credits_per_24h': catalog_limit,
+                    'window_start': cutoff, 'renews_automatically': True,
+                    'historical_pilot_caps_enforced': False}
+            except PilotDeferred as error:
+                operating = {'mode': 'invalid', 'error': str(error)}
+        return {'operating': operating, 'credits_24h': round(credits, 2), 'monthly_at_24h_rate': round(credits*30, 2),
             'by_endpoint_and_purpose': groups, 'daily': daily, 'remaining': remaining,
             'pilot': pilot_view, 'provider_pause_until': kv('packet:provider_pause_until'),
             'last_error': kv('packet:last_error'),

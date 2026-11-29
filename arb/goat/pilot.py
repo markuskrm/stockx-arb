@@ -94,6 +94,12 @@ def status(db):
 def review(db, expand=False):
     report = status(db)
     pilot = PacketOperations(db).pilot()
+    if pilot.get('spending_mode') == 'daily_operating':
+        if expand:
+            raise ValueError('Already operating with renewable daily budgets; pilot expansion is not applicable')
+        report['operating'] = report['usage'].get('operating')
+        report['note'] = 'Historical pilot records retained; renewable operating limits replace its cumulative allowance.'
+        return report
     elapsed = (datetime.now(timezone.utc)-datetime.fromisoformat(pilot['started_at'])).total_seconds()/3600
     errors = db.conn.execute('SELECT count(*) FROM packet_usage WHERE started_at>=? AND (status!=200 OR error_kind IS NOT NULL)',
                              (pilot['started_at'],)).fetchone()[0]

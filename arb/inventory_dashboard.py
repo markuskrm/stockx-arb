@@ -49,6 +49,7 @@ async function refresh(){const current=++request;const query=new URLSearchParams
  +` · ${Number(u.credits_24h||0).toLocaleString()} credits used in 24h`
  +(balance?` · ${Number(balance.credits).toLocaleString()} remaining (observed ${stamp(balance.observed_at)})`:' · balance not observed yet')
  +(pilot.phase==='pilot'?` · ${pilot.credits_used||0} / ${pilot.credit_limit} pilot credits · ${pilot.cohort_size} product codes`:'')
+ +(u.operating?.mode==='daily_operating'?` · daily budget ${Number(u.operating.credits_used).toLocaleString()} / ${Number(u.operating.credits_per_24h).toLocaleString()} (rolling 24h, renews automatically) · catalog ${Number(u.operating.catalog_credits_used).toLocaleString()} / ${Number(u.operating.catalog_credits_per_24h).toLocaleString()}`:'')
  +(u.last_price_success_at?` · last live bid response ${stamp(u.last_price_success_at)}`:' · no live bid response recorded yet');
  document.getElementById('summary').innerHTML=d.summary.map(s=>`<div class="shop">${esc(shopName(s.retailer))}<strong>${s.in_stock.toLocaleString()} listed in stock</strong>
  <small>${s.products.toLocaleString()} product codes · ${s.stock_checked.toLocaleString()} with a stock-page check<br>

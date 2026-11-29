@@ -24,7 +24,7 @@ import httpx
 
 from ..config import PROJECT_ROOT, GoatConfig, data_dir
 from ..db import Database
-from .operations import PacketOperations, PilotDeferred
+from .operations import PacketOperations, PilotDeferred, OperatingBudgetDeferred
 from ..stockx.client import (RETRY_AFTER_CAP_S, CrossProcessThrottle,
                              _retry_after_seconds)
 
@@ -207,6 +207,10 @@ class PacketClient:
                     try:
                         usage_id = self.operations.begin(path, purpose,
                             (params or {}).get('slug') or (params or {}).get('query'), cost)
+                    except OperatingBudgetDeferred as exc:
+                        self.db.release_goat_api_request(reservation)
+                        error = PacketDiscoveryDeferred if exc.catalog_only else PacketBudgetExhausted
+                        raise error(str(exc), exc.retry_after_s) from None
                     except PilotDeferred as exc:
                         self.db.release_goat_api_request(reservation)
                         raise PacketDiscoveryDeferred(str(exc), 900) from None
