@@ -64,7 +64,7 @@ def collect_stats(cfg: AppConfig) -> dict[str, Any]:
 def collect_inventory(cfg, params):
     """Paginated current stock list, scoped to the active pickup stores."""
     from .inventory_store import inventory_summary
-    from .regions import STORES, COUNTRIES, country_for
+    from .regions import STORES, COUNTRIES, country_for, pricing_retailers
     scope = [n for n, rc in cfg.retailers.items() if rc.enabled
              and n in STORES]
     country = params.get('country', [''])[0].upper()
@@ -106,6 +106,8 @@ def collect_inventory(cfg, params):
             (json.dumps(scope),))]
         from .goat.operations import usage_summary
         return {'countries': COUNTRIES,
+                'execution_country': cfg.execution_country,
+                'market_checks_enabled': bool(pricing_retailers(cfg, scope)),
                 'retailers': [{'id': n, 'label': STORES[n].label, 'country': country_for(n)} for n in scope],
                 'summary': [r for r in inventory_summary(conn) if r['retailer'] in scope],
                 'packet': usage_summary(conn), 'goat_enabled': cfg.goat.enabled,

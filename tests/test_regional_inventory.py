@@ -121,6 +121,8 @@ def test_country_api_scope_includes_only_requested_market(tmp_path):
         ee=fixtures.retail_products()[1];store.catalog(ee);store.catalog(parse())
         result=collect_inventory(cfg,{'country':['FI']})
         assert {r['country_code'] for r in result['items']}=={'FI'}
+        assert result['market_checks_enabled'] is False and result['execution_country']=='EE'
+        assert collect_inventory(cfg,{'country':['EE']})['market_checks_enabled'] is True
         assert all(not r['pickup_confirmed'] for r in result['items'])
         with pytest.raises(ValueError):collect_inventory(cfg,{'country':['DE']})
         with pytest.raises(ValueError):collect_inventory(cfg,{'country':['FI'],'retailer':['ballzy']})
