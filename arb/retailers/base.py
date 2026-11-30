@@ -196,12 +196,17 @@ class PoliteFetcher:
             await asyncio.sleep(wait)
 
     async def get(self, url: str) -> Optional[str]:
+        response = await self.get_response(url)
+        return response.text if response is not None else None
+
+    async def get_response(self, url: str) -> Optional[httpx.Response]:
+        """Fetch the response and its freshness headers through the same pacing rules."""
         host = urlparse(url).netloc.lower()
         locks = _HOST_LOCKS.setdefault(asyncio.get_running_loop(), {})
         async with locks.setdefault(host, asyncio.Lock()):
             return await self._get(url, host)
 
-    async def _get(self, url: str, host: str) -> Optional[str]:
+    async def _get(self, url: str, host: str) -> Optional[httpx.Response]:
         """Fetch a page politely. None on any refusal — caller skips, never retries
         harder."""
         if host in self._given_up:
@@ -245,7 +250,7 @@ class PoliteFetcher:
             self._note_failure(host, f"HTTP {resp.status_code}")
             return None
         self._note_success(host)
-        return resp.text
+        return resp
 
 
 class RetailerScraper(ABC):

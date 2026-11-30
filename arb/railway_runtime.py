@@ -19,6 +19,7 @@ import time
 
 from .config import Secrets, data_dir, load_config
 from .db import Database
+from .ghost_worker import GhostWorker
 from .migration_upload import ResumableUpload
 
 MAX_DATABASE_BYTES = 4 * 1024**3
@@ -61,6 +62,7 @@ class Runtime(ResumableUpload):
         self._init_upload()
         self.last_tick = time.monotonic()
         self.stopping = threading.Event()
+        self.ghost = GhostWorker(cfg.db_file, directory, self.marker, self.stopping)
         from .maintenance import Maintenance
         self.maintenance = Maintenance(self)
 
@@ -243,6 +245,7 @@ def main():
     from .live_verification import start_verification
     start_verification(runtime, int(os.environ.get('PORT', '8080')))
     runtime.maintenance.start_scheduler()
+    runtime.ghost.start()
     print('Railway runtime ready; scanner starts only after database import and VPS-stop confirmation', flush=True)
     try:
         while not runtime.stopping.wait(1):
