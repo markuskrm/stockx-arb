@@ -18,13 +18,15 @@ def test_sheet_clears_old_generated_rows_in_one_write_without_touching_manual(tm
     with tracker.client:
         tracker.request = lambda method, suffix, **data: requests.append((method, suffix, data))
         tracker.publish({"rows": [], "changes": [], "coverage": {"sportland": {}, "ballzy": {}},
-                         "at": "2026-11-30T11:00:00Z"}, 1000, 3, 1)
+                         "at": "2026-11-30T11:00:00Z"}, 1000, 1000)
     assert len(requests) == 1
     method, suffix, data = requests[0]
     assert (method, suffix) == ("POST", ":batchUpdate")
     updates = [req["updateCells"] for req in data["json"]["requests"]]
     assert [item["range"]["sheetId"] for item in updates] == [0, 102, 103, 103]
-    assert updates[0]["rows"] == [{"values": [{}] * 23}] * 3
+    assert updates[0]["rows"] == [{"values": [{}]}]
+    assert updates[0]["range"]["endRowIndex"] == 1000
+    assert updates[0]["range"]["endColumnIndex"] == 23
     assert updates[2]["rows"][1]["values"][0]["userEnteredValue"] == {
         "stringValue": "30/11/2026, 13:00",
     }

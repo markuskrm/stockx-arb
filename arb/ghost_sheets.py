@@ -67,22 +67,21 @@ class Sheets:
         return self.client.request(method, API_URL + suffix, headers=self.headers,
                                    **kwargs).raise_for_status().json()
 
-    def read(self):
+    def layout(self):
         metadata = self.request("GET", params={
             "fields": "sheets(properties(sheetId,title,gridProperties(rowCount)))",
         })
         grids = {entry["properties"]["title"]: entry["properties"] for entry in metadata["sheets"]}
         if any(grids.get(name, {}).get("sheetId") != number for name, number in TABS.items()):
             raise ValueError("Tracker tab IDs have changed")
-        sizes = [grids[name]["gridProperties"]["rowCount"] for name in TABS]
-        ranges = [f"'My listings'!A2:D{sizes[1]}", f"Opportunities!U2:U{sizes[0]}",
-                  f"Changes!A2:A{sizes[2]}"]
-        response = self.request("GET", "/values:batchGet",
-                                params={"ranges": ranges, "valueRenderOption": "UNFORMATTED_VALUE"})
-        controls, keys, changes = [item.get("values", []) for item in response["valueRanges"]]
-        return controls, sizes[0], len(keys), len(changes)
+        return [grids[name]["gridProperties"]["rowCount"] for name in TABS]
 
-    def publish(self, report, grid_rows, old_rows, old_changes):
+    def read_listings(self, grid_rows):
+        response = self.request("GET", f"/values/'My listings'!A2:D{grid_rows}",
+                                params={"valueRenderOption": "UNFORMATTED_VALUE"})
+        return response.get("values", [])
+
+    def publish(self, report, grid_rows, history_grid_rows):
         rows = [[_date(value) if col in (13, 14, 15) else value for col, value in enumerate(row)]
                 for row in report["rows"]]
         changes = [[_date(at), *event] for at, *event in report["changes"]]
@@ -99,11 +98,9 @@ class Sheets:
         if len(rows) + 1 > grid_rows:
             requests.append({"appendDimension": {"sheetId": 0, "dimension": "ROWS",
                                                   "length": len(rows) + 1 - grid_rows}})
-        for sheet, width, previous, values in ((0, 23, old_rows, rows), (102, 6, old_changes, changes)):
-            values.extend([[None] * width for _ in range(max(0, previous - len(values)))])
-            if values:
-                requests.append(_write(sheet, 1, 0, values))
         requests.extend([
+            _write(0, 1, 0, rows or [[None]], height=max(grid_rows - 1, len(rows)), width=23),
+            _write(102, 1, 0, changes or [[None]], height=history_grid_rows - 1, width=6),
             _write(103, 7, 1, [["Railway checks every five minutes, including when Codex is closed."],
                               [_date(report["at"])]]),
             _write(103, 9, 0, coverage),
@@ -125,10 +122,10 @@ def _cell(value):
     return {"userEnteredValue": {"stringValue": str(value)}}
 
 
-def _write(sheet, row, col, rows):
+def _write(sheet, row, col, rows, *, height=None, width=None):
     return {"updateCells": {
-        "range": {"sheetId": sheet, "startRowIndex": row, "endRowIndex": row + len(rows),
-                  "startColumnIndex": col, "endColumnIndex": col + len(rows[0])},
+        "range": {"sheetId": sheet, "startRowIndex": row, "endRowIndex": row + (height or len(rows)),
+                  "startColumnIndex": col, "endColumnIndex": col + (width or len(rows[0]))},
         "rows": [{"values": [_cell(value) for value in line]} for line in rows],
         "fields": "userEnteredValue",
     }}

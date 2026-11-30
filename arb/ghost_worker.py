@@ -27,6 +27,7 @@ class GhostWorker:
         self.stopping = stopping
         self.enabled = self.directory / "enabled"
         self.sheets_enabled = self.directory / "sheets-enabled"
+        self.listings_enabled = self.directory / "sheets-listings-enabled"
         self.board = self.directory / "board.json"
         self.state = self.directory / "watch-state.json"
         self.controls = self.directory / "listings.json"
@@ -55,8 +56,10 @@ class GhostWorker:
         sheet_layout = None
         if self.sheets_enabled.exists():
             try:
-                controls, *sheet_layout = await asyncio.to_thread(self.sheets.read)
-                save(self.controls, controls)
+                sheet_layout = await asyncio.to_thread(self.sheets.layout)
+                if self.listings_enabled.exists():
+                    controls = await asyncio.to_thread(self.sheets.read_listings, sheet_layout[1])
+                    save(self.controls, controls)
             except (httpx.HTTPError, OSError, ValueError, KeyError) as error:
                 self.sheet_error("read", error)
         # Persist the latest approved market input so watched stock can still be
@@ -83,7 +86,7 @@ class GhostWorker:
         published = False
         if sheet_layout is not None:
             try:
-                await asyncio.to_thread(self.sheets.publish, report, *sheet_layout)
+                await asyncio.to_thread(self.sheets.publish, report, sheet_layout[0], sheet_layout[2])
                 published = True
             except (httpx.HTTPError, OSError, ValueError, KeyError) as error:
                 self.sheet_error("write", error)
