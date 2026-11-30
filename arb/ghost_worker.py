@@ -1,24 +1,21 @@
-"""Hosted pickup checks and the Google Sheet's narrowly scoped sync endpoint."""
+"""Hosted pickup checks, Sheets sync and Discord delivery."""
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
-import math
-import re
 import time
-from threading import Lock, Thread
+from threading import Thread
+
+import httpx
 
 from .config import Secrets
 from .db import Database
 from .ghost_inventory import load, refresh, save
 from .ghost_pilot_market import snapshot
+from .ghost_sheets import SHEET_URL, Sheets
 from .notify import DiscordNotifier
 
 INTERVAL = 300
-RELAY_PATH = "/api/ghost-inventory/sync"
-SHEET_URL = "https://docs.google.com/spreadsheets/d/1K1hAq0B0ECjBYwKrbOaQPONRSJAcqVrKp_rMc4Vodx8"
-PAIR_KEY = re.compile(r"(?:sportland|ballzy):[A-Za-z0-9-]{1,120}")
 log = logging.getLogger(__name__)
 
 
@@ -29,43 +26,11 @@ class GhostWorker:
         self.scanner_marker = scanner_marker
         self.stopping = stopping
         self.enabled = self.directory / "enabled"
+        self.sheets_enabled = self.directory / "sheets-enabled"
         self.board = self.directory / "board.json"
         self.state = self.directory / "watch-state.json"
         self.controls = self.directory / "listings.json"
-        self.sync_lock = Lock()
-
-    def authorized(self, header):
-        token_file = self.directory / "relay.token"
-        try:
-            token = token_file.read_bytes().strip()
-        except OSError:
-            return False
-        return len(token) >= 32 and hmac.compare_digest(header.encode(), b"Bearer " + token)
-
-    def sync(self, payload):
-        if not isinstance(payload, dict) or set(payload) != {"listings"}:
-            raise ValueError("Expected the manual listings from the tracker")
-        rows = payload["listings"]
-        if not isinstance(rows, list) or len(rows) > 3000:
-            raise ValueError("Invalid number of manual listings")
-        listings = []
-        for row in rows:
-            if not isinstance(row, list) or len(row) != 4:
-                raise ValueError("Invalid manual listing")
-            key, venue, ask, status = row
-            if not isinstance(status, str) or status.strip().upper() != "LISTED":
-                continue
-            if (not isinstance(key, str) or not PAIR_KEY.fullmatch(key) or not isinstance(venue, str)
-                    or venue.strip().lower() not in {"stockx", "alias"}):
-                continue
-            if (isinstance(ask, bool) or not isinstance(ask, (int, float, str))
-                    or isinstance(ask, str) and len(ask) > 20
-                    or isinstance(ask, float) and not math.isfinite(ask)):
-                ask = None
-            listings.append([key, venue, ask, "LISTED"])
-        with self.sync_lock:
-            save(self.controls, listings)
-            return {"board": load(self.board, None), "enabled": self.enabled.exists()}
+        self.sheets = Sheets(self.directory / "sheets-oidc.pem")
 
     async def deliver(self, state):
         pending = [event for event in state.get("changes", [])
@@ -87,6 +52,13 @@ class GhostWorker:
 
     async def scan(self):
         previous = load(self.state, {})
+        sheet_layout = None
+        if self.sheets_enabled.exists():
+            try:
+                controls, *sheet_layout = await asyncio.to_thread(self.sheets.read)
+                save(self.controls, controls)
+            except (httpx.HTTPError, OSError, ValueError, KeyError) as error:
+                self.sheet_error("read", error)
         # Persist the latest approved market input so watched stock can still be
         # rechecked if the main scanner's SQLite cache has a temporary outage.
         market_path = self.directory / "market.json"
@@ -108,8 +80,23 @@ class GhostWorker:
         visible = {key: report[key] for key in ("at", "rows", "changes", "coverage")}
         save(self.board, visible)
         delivered = await self.deliver(state)
+        published = False
+        if sheet_layout is not None:
+            try:
+                await asyncio.to_thread(self.sheets.publish, report, *sheet_layout)
+                published = True
+            except (httpx.HTTPError, OSError, ValueError, KeyError) as error:
+                self.sheet_error("write", error)
         print(f"Ghost inventory refreshed {report['at']} · {len(report['rows'])} opportunities · "
-              f"{delivered} Discord alerts delivered", flush=True)
+              f"{delivered} Discord alerts delivered · Sheet {'synced' if published else 'pending'}", flush=True)
+
+    @staticmethod
+    def sheet_error(stage, error):
+        if isinstance(error, httpx.HTTPStatusError):
+            log.warning("Ghost inventory Sheets %s failed (%s HTTP %s)", stage,
+                        error.request.url.host, error.response.status_code)
+        else:
+            log.warning("Ghost inventory Sheets %s failed (%s)", stage, type(error).__name__)
 
     def serve(self):
         next_check = 0.0

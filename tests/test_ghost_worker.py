@@ -1,10 +1,9 @@
 import asyncio
 from threading import Event
 
-import pytest
-
 from arb import ghost_worker
 from arb.ghost_inventory import load, save
+from arb.ghost_sheets import Sheets
 
 
 def worker(tmp_path):
@@ -13,18 +12,22 @@ def worker(tmp_path):
     return instance
 
 
-def test_relay_authentication_and_stock_only_payload(tmp_path):
-    instance = worker(tmp_path)
-    (instance.directory / 'relay.token').write_text('x' * 40, encoding='ascii')
-    assert not instance.authorized('Bearer wrong')
-    assert instance.authorized('Bearer ' + 'x' * 40)
-    assert instance.sync({'listings': [['sportland:abc', 'StockX', 120, 'LISTED'],
-                                      ['ballzy:def', 'Alias', 149, 'DELISTED']]}) == {
-        'enabled': False, 'board': None,
+def test_sheet_clears_old_generated_rows_in_one_write_without_touching_manual(tmp_path):
+    requests = []
+    tracker = Sheets(tmp_path / 'key.pem')
+    with tracker.client:
+        tracker.request = lambda method, suffix, **data: requests.append((method, suffix, data))
+        tracker.publish({"rows": [], "changes": [], "coverage": {"sportland": {}, "ballzy": {}},
+                         "at": "2026-11-30T11:00:00Z"}, 1000, 3, 1)
+    assert len(requests) == 1
+    method, suffix, data = requests[0]
+    assert (method, suffix) == ("POST", ":batchUpdate")
+    updates = [req["updateCells"] for req in data["json"]["requests"]]
+    assert [item["range"]["sheetId"] for item in updates] == [0, 102, 103, 103]
+    assert updates[0]["rows"] == [{"values": [{}] * 23}] * 3
+    assert updates[2]["rows"][1]["values"][0]["userEnteredValue"] == {
+        "stringValue": "30/11/2026, 13:00",
     }
-    with pytest.raises(ValueError):
-        instance.sync({'listings': [['invalid']]})
-    assert load(instance.controls, []) == [['sportland:abc', 'StockX', 120, 'LISTED']]
 
 
 def test_outbox_records_success_and_retries_failed_delivery(tmp_path, monkeypatch):

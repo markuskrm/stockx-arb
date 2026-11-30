@@ -642,11 +642,6 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 self.send_error(404)
 
         def do_POST(self):                     # noqa: N802
-            from .ghost_worker import RELAY_PATH
-            ghost = getattr(runtime, "ghost", None)
-            if ghost is not None and self.path == RELAY_PATH:
-                self._sync_ghost(ghost)
-                return
             if not self._authorized():
                 return
             if runtime is None or not password:
@@ -695,24 +690,6 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
             except (ValueError, OSError, sqlite3.Error, zipfile.BadZipFile) as error:
                 log.warning("Migration request rejected: %s", type(error).__name__)
                 self._send(json.dumps({"error": str(error)}).encode(), "application/json", 400)
-
-        def _sync_ghost(self, ghost):
-            if not ghost.authorized(self.headers.get("Authorization", "")):
-                self._send(b'{"error":"Unauthorized"}', "application/json", 401)
-                return
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if (not 1 <= length <= 256 * 1024
-                        or self.headers.get_content_type() != "application/json"):
-                    raise ValueError("Invalid request body")
-                self.connection.settimeout(15)
-                result = ghost.sync(json.loads(self.rfile.read(length)))
-            except (ValueError, UnicodeError):
-                self._send(b'{"error":"Invalid manual listing data"}', "application/json", 400)
-            except OSError:
-                self._send(b'{"error":"Tracker unavailable"}', "application/json", 503)
-            else:
-                self._send(json.dumps(result).encode(), "application/json")
 
         def _send(self, body: bytes, ctype: str, status: int = 200) -> None:
             self.send_response(status)

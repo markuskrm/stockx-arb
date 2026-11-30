@@ -28,3 +28,4 @@ s3transfer==0.19.3
 python-dateutil==2.9.0.post0
 urllib3==2.8.0
 six==1.17.0
+tzdata==2026.6
