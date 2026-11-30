@@ -244,7 +244,7 @@ def evolve(candidate, old, facts, listed, pricing, now):
     return row, state, events
 
 
-async def refresh(market, previous, controls, *, retail_db=None):
+async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=None):
     tracked = previous.get("tracked", {})
     listed = index_listings(controls)
     current = {pair["key"]: pair for pair in market["candidates"]}
@@ -257,17 +257,43 @@ async def refresh(market, previous, controls, *, retail_db=None):
     for pair in current.values():
         targets[pair.get("retailer", "ballzy")].setdefault(pair["slug"], []).append(pair)
     fetcher = PoliteFetcher(2.5, db=retail_db)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + pickup_budget if pickup_budget is not None else None
+
+    def remaining():
+        return None if deadline is None else max(0, deadline - loop.time())
 
     async def check_ballzy():
-        return {slug: await observe(fetcher, slug, {pair["size"] for pair in pairs})
-                for slug, pairs in targets["ballzy"].items()}
+        def priority(entry):
+            _, pairs = entry
+            keys = [pair["key"] for pair in pairs]
+            already_watched = any(key in listed or tracked.get(key, {}).get("last_stock") == "available"
+                                  for key in keys)
+            last_checked = min(tracked.get(key, {}).get("attempted_at", "") for key in keys)
+            return (not already_watched, last_checked)
+
+        results = {}
+        for slug, pairs in sorted(targets["ballzy"].items(), key=priority):
+            timeout = remaining()
+            if timeout == 0:
+                break
+            try:
+                results[slug] = await asyncio.wait_for(
+                    observe(fetcher, slug, {pair["size"] for pair in pairs}), timeout)
+            except TimeoutError:
+                results[slug] = None, {}, None
+                break
+        return results
 
     async def check_sportland():
         results = {}
         products = [(slug, pairs[0]["sku"]) for slug, pairs in targets["sportland"].items()]
         for offset in range(0, len(products), 12):
             try:
-                results.update(await pickup_batch(fetcher, dict(products[offset:offset + 12])))
+                batch = dict(products[offset:offset + 12])
+                results.update(await asyncio.wait_for(pickup_batch(fetcher, batch), remaining()))
+            except TimeoutError:
+                break
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue  # Missing products are unknown, not out of stock.
         return results
@@ -282,7 +308,7 @@ async def refresh(market, previous, controls, *, retail_db=None):
     coverage = market.get("coverage", {})
     for retailer, observations in (("ballzy", ballzy), ("sportland", sportland)):
         stats = coverage.setdefault(retailer, {})
-        stats["pickup_products_checked"] = len(targets[retailer])
+        stats["pickup_products_checked"] = len(observations) if retailer == "ballzy" else len(targets[retailer])
         stats["exact_sizes_checked"] = 0
         stats["exact_sizes_unknown"] = 0
         for slug, pairs in targets[retailer].items():
@@ -295,11 +321,13 @@ async def refresh(market, previous, controls, *, retail_db=None):
                     retail = None
                 row, item, events = evolve(pair, tracked.get(key, {}), (stock_at, branches, retail),
                                            listed.get(key, {}), market["pricing"], now)
+                item["attempted_at"] = (now.isoformat() if slug in observations
+                                        else tracked.get(key, {}).get("attempted_at", ""))
                 # Keep watch and delist states in the ledger. The sheet is
                 # reserved for profitable, currently available new asks.
                 if row[0].startswith("LIST "):
                     rows.append(row)
-                stats["exact_sizes_checked"] += 1
+                stats["exact_sizes_checked"] += retailer == "sportland" or slug in observations
                 stats["exact_sizes_unknown"] += item["stock"] == "unknown"
                 state[key] = item
                 changes.extend(events)

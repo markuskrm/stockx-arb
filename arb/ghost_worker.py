@@ -76,7 +76,8 @@ class GhostWorker:
 
         retail_db = Database(self.database)
         try:
-            state, report = await refresh(market, previous, load(self.controls, []), retail_db=retail_db)
+            state, report = await refresh(market, previous, load(self.controls, []),
+                                          retail_db=retail_db, pickup_budget=200)
         finally:
             retail_db.close()
         save(self.state, state)
