@@ -206,3 +206,55 @@ def test_live_writes_do_not_restart_or_change_the_recovery_snapshot(runtime, mon
         assert conn.execute("SELECT key FROM opportunities").fetchone()[0] == "existing-alert"
     with closing(original_connect(runtime.cfg.db_file)) as conn:
         assert conn.execute("SELECT key FROM opportunities").fetchone()[0] == "changed-during-export"
+
+
+def test_backup_uploads_verified_scratch_archive_when_volume_is_tight(runtime, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from arb import maintenance, recovery_storage
+    seeded(runtime, monkeypatch)
+    ops = runtime.maintenance
+    scratch = tmp_path / "ephemeral-scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(maintenance.tempfile, "gettempdir", lambda: str(scratch))
+    monkeypatch.setattr(maintenance.shutil, "disk_usage", lambda path: SimpleNamespace(
+        free=256 * 1024**2 if path == ops.directory else 10 * 1024**3))
+    monkeypatch.setattr(recovery_storage, "configured", lambda: True)
+    uploaded = []
+
+    def upload(path, job_id, manifest):
+        assert path.is_relative_to(scratch)
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == manifest["sha256"]
+        with zipfile.ZipFile(path) as archive:
+            assert archive.testzip() is None
+        uploaded.append(path)
+        return {"success": True}
+
+    monkeypatch.setattr(recovery_storage, "upload", upload)
+    result = ops._backup("daily-20261209")
+    assert result["storage"]["success"]
+    assert uploaded and not uploaded[0].exists()
+    assert not (ops.directory / "daily-20261209.zip").exists()
+
+
+def test_automatic_backup_retries_failed_daily_job_once_per_start(runtime, monkeypatch):
+    seeded(runtime, monkeypatch)
+    ops = runtime.maintenance
+    job = "daily-20261209"
+    attempts = []
+
+    def backup(job_id):
+        attempts.append(job_id)
+        if len(attempts) == 1:
+            raise OSError("Temporary storage problem")
+        return {"storage": {"success": True}}
+
+    monkeypatch.setattr(ops, "_backup", backup)
+    ops.start("backup", job, retry_backup=True)
+    assert finished(ops, job)["status"] == "failed"
+    assert ops.start("backup", job)["status"] == "failed"
+    with ops.lock:
+        pass
+    ops.start("backup", job, retry_backup=True)
+    assert finished(ops, job)["status"] == "completed"
+    assert ops.start("backup", job, retry_backup=True)["status"] == "completed"
+    assert attempts == [job, job]

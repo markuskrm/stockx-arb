@@ -59,25 +59,31 @@ class Maintenance:
                     raise
                 time.sleep(0.02)
 
-    def start(self, action, job_id):
+    def start(self, action, job_id, *, retry_backup=False):
         path = self._path(job_id)
         if action not in ACTIONS:
             raise ValueError("Unknown maintenance action")
         if not self.runtime.imported.exists() or self.runtime.importing:
             raise ValueError("Database must be imported first")
-        if path.exists():
+        def replay():
+            if not path.exists():
+                return None
             previous = self.status(job_id)
             if previous["action"] != action:
                 raise ValueError("Operation id belongs to another action")
+            if retry_backup and action == "backup" and previous["status"] in {"failed", "interrupted"}:
+                return None
+            return previous
+
+        previous = replay()
+        if previous is not None:
             return previous
         if not self.lock.acquire(blocking=False):
             raise ValueError("Another maintenance operation is running")
         handed_off = False
         try:
-            if path.exists():
-                previous = self.status(job_id)
-                if previous["action"] != action:
-                    raise ValueError("Operation id belongs to another action")
+            previous = replay()
+            if previous is not None:
                 return previous
             result = {"id": job_id, "action": action, "status": "running", "started_at": stamp()}
             # Persist intent before any external action: replay never sends twice.
@@ -119,6 +125,7 @@ class Maintenance:
                 self.lock.release()
 
     def _backup(self, job_id):
+        from . import recovery_storage
         from .live_verification import make_baseline
         db_path = self.runtime.cfg.db_file
         cfg_path = Path(os.environ.get("ARB_CONFIG_PATH", str(self.runtime.directory / "config.yaml")))
@@ -135,7 +142,7 @@ class Maintenance:
             except (OSError, ValueError, KeyError):
                 continue
         # Use disposable container scratch when the persistent volume is tight.
-        # The final archive is moved to /data only after its exact size is known.
+        # A verified independent copy can be uploaded directly from scratch.
         needed = db_path.stat().st_size * 2 + 256 * 1024**2
         scratch = self.directory
         if shutil.disk_usage(scratch).free < needed:
@@ -169,22 +176,24 @@ class Maintenance:
             with archive.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(block)
-            if shutil.disk_usage(self.directory).free < archive.stat().st_size + 256 * 1024**2:
+            result = {"sha256": digest.hexdigest(), "bytes": archive.stat().st_size,
+                      "snapshot_at": stamp(), "baseline": baseline,
+                      "contents": ["state.db", ".env", "config.yaml"]}
+            independent = recovery_storage.configured()
+            if shutil.disk_usage(self.directory).free >= result["bytes"] + 256 * 1024**2:
+                incoming = destination.with_suffix(".incoming")
+                try:
+                    shutil.copyfile(archive, incoming)
+                    os.chmod(incoming, 0o600)
+                    os.replace(incoming, destination)
+                finally:
+                    incoming.unlink(missing_ok=True)
+                archive = destination
+            elif not independent:
                 raise ValueError("Insufficient space for completed recovery archive")
-            incoming = destination.with_suffix(".incoming")
-            try:
-                shutil.copyfile(archive, incoming)
-                os.chmod(incoming, 0o600)
-                os.replace(incoming, destination)
-            finally:
-                incoming.unlink(missing_ok=True)
-        result = {"sha256": digest.hexdigest(), "bytes": destination.stat().st_size,
-                  "snapshot_at": stamp(), "baseline": baseline,
-                  "contents": ["state.db", ".env", "config.yaml"]}
-        from . import recovery_storage
-        if recovery_storage.configured():
-            result["storage"] = recovery_storage.upload(destination, job_id, result)
-        return result
+            if independent:
+                result["storage"] = recovery_storage.upload(archive, job_id, result)
+            return result
 
     def backup_file(self, job_id):
         result = self.status(job_id)
@@ -282,9 +291,7 @@ class Maintenance:
                     continue
                 job_id = "daily-" + datetime.now(timezone.utc).strftime("%Y%m%d")
                 try:
-                    result = self.start("backup", job_id)
-                    if result.get("status") == "failed":
-                        print("BACKUP_FAILED " + job_id, flush=True)
+                    self.start("backup", job_id, retry_backup=True)
                 except ValueError:
                     continue  # Another bounded operation owns the lock; retry next minute.
                 if self.runtime.stopping.wait(3540):
