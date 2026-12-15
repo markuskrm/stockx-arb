@@ -26,10 +26,14 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
+from xml.etree.ElementTree import ParseError
+
+import httpx
 
 from ..config import GoatConfig
 from ..db import Database
 from .operations import PacketOperations
+from . import ecb
 from ..matching import _letter, style_ids_match
 from ..models import GoatProduct, GoatSizeQuote, RetailSize, StockXProduct, StockXVariant
 from .client import (AliasPrices, PacketBudgetExhausted, PacketDiscoveryDeferred,
@@ -44,6 +48,8 @@ BUDGET_LOG_EVERY_S = 3600
 # ~100 s of retries during an outage, stalling the StockX side of the scan.
 OUTAGE_PAUSE_S = 900
 FX_KV_KEY = "fx:USD:EUR"
+FX_RETRY_KEY = FX_KV_KEY + ":retry"
+FX_SOURCE_KEY = FX_KV_KEY + ":source"
 FX_MAX_STALE = timedelta(hours=24)     # on a failed refresh, an older rate
                                        # still beats no GOAT data at all
 
@@ -445,35 +451,68 @@ class GoatMarket:
             self.db.put_goat_product(canonical_key, None)
         return None
 
+    def _cached_fx(self):
+        now = datetime.now(timezone.utc)
+        try:
+            value, at = (self.db.kv_get(FX_KV_KEY) or "").split("|", 1)
+            rate = float(value)
+            age = now - datetime.fromisoformat(at)
+            source = self.db.kv_get(FX_SOURCE_KEY) or "packet"
+            if source.startswith("ecb:"):
+                published = datetime.fromisoformat(source[4:]).date()
+                if not 0 <= (now.date() - published).days <= 4:
+                    return None, False
+            if 0.2 < rate < 5 and timedelta(0) <= age < FX_MAX_STALE:
+                return rate, age < timedelta(minutes=self.cfg.fx_refresh_minutes)
+        except (ValueError, TypeError):
+            pass
+        return None, False
+
+    def _fx_waiting(self):
+        try:
+            return time.time() < float(self.db.kv_get(FX_RETRY_KEY) or 0)
+        except ValueError:
+            return False
+
     async def usd_to_eur(self) -> Optional[float]:
-        """Live USD->EUR rate, cached for fx_refresh_minutes."""
-        cached = self.db.kv_get(FX_KV_KEY)
-        rate, age = None, None
-        if cached:
-            try:
-                value, at = cached.split("|", 1)
-                rate = float(value)
-                age = datetime.now(timezone.utc) - datetime.fromisoformat(at)
-            except ValueError:
-                rate = None
-        if rate and age is not None and age < timedelta(
-                minutes=self.cfg.fx_refresh_minutes):
+        """One shared refresh for every SKU, including during provider outages."""
+        rate, fresh = self._cached_fx()
+        if fresh or not self.active or self._fx_waiting():
             return rate
-        if self.active:
+        owner = self.operations.acquire(FX_KV_KEY)
+        if not owner:
+            return self._cached_fx()[0]
+        try:
+            rate, fresh = self._cached_fx()
+            if fresh or self._fx_waiting():
+                return rate
+            source = "packet"
             try:
-                fresh = parse_fx(await self.client.fx_rate("USD", "EUR"),
-                                 "USD", "EUR")
-            except (PacketError, PacketBudgetExhausted) as e:
+                value = parse_fx(await self.client.fx_rate("USD", "EUR"), "USD", "EUR")
+            except (PacketUnavailable, PacketBudgetExhausted) as e:
                 self._handle(e, "FX rate")
-                fresh = None
-            if fresh:
-                self.db.kv_set(FX_KV_KEY, f"{fresh}|"
-                               f"{datetime.now(timezone.utc).isoformat()}")
-                return fresh
-            log.warning("no usable USD->EUR rate from Packet")
-        if rate and age is not None and age < FX_MAX_STALE:
-            return rate
-        return None
+                return None
+            except PacketError as e:
+                # FX endpoint failures alone must not disable Alias prices.
+                log.warning("Packet FX failed (status %s)", e.status)
+                value = None
+            if value is None:
+                try:
+                    value, published = await ecb.fetch_daily()
+                    source = f"ecb:{published}"
+                except (httpx.HTTPError, ParseError, ValueError, LookupError) as e:
+                    self.db.kv_set(FX_RETRY_KEY, str(time.time() + 900))
+                    log.warning("Packet and ECB FX unavailable (%s), retry in 15 min",
+                                type(e).__name__)
+                    return self._cached_fx()[0]
+            with self.db.conn:
+                self.db.conn.executemany("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", [
+                    (FX_KV_KEY, f"{value}|{datetime.now(timezone.utc).isoformat()}"),
+                    (FX_SOURCE_KEY, source), (FX_RETRY_KEY, "0")])
+            log.info("USD->EUR rate refreshed from %s", source)
+            return value
+        finally:
+            self.operations.release(FX_KV_KEY, owner)
 
     async def quotes(self, product: GoatProduct, max_age_minutes: int
                      ) -> tuple[Optional[list[GoatSizeQuote]], bool]:

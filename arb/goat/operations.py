@@ -102,6 +102,18 @@ class PacketOperations:
                     'WHERE started_at>=? AND id>?', (cutoff, after_id)).fetchone()[0]
                 if used + cost > daily_limit:
                     raise OperatingBudgetDeferred('GOAT rolling daily budget full; resumes automatically as credits leave the 24h window')
+                # Keep room for final bid checks during catch-up. Confirmations
+                # already made in this window count towards the reserve.
+                reserve = min(150, int(daily_limit * 0.025))
+                if purpose not in ('confirmation', 'fx') and used + cost > daily_limit - reserve:
+                    confirmed = conn.execute(
+                        "SELECT coalesce(sum(estimated_credits),0) FROM packet_usage "
+                        "WHERE started_at>=? AND id>? AND purpose='confirmation'",
+                        (cutoff, after_id)).fetchone()[0]
+                    if used - confirmed + cost > daily_limit - reserve:
+                        raise OperatingBudgetDeferred(
+                            'GOAT background allowance used; preserving final bid checks',
+                            catalog_only=True)
                 if endpoint == '/v1/alias/search':
                     catalog_used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
                         'WHERE started_at>=? AND id>? AND endpoint=?', (cutoff, after_id, endpoint)).fetchone()[0]

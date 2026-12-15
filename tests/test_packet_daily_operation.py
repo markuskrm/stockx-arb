@@ -55,6 +55,23 @@ def test_operating_replaces_expired_pilot_limits_without_mutating_history(tmp_pa
         db.close(); peer.close()
 
 
+def test_background_catchup_preserves_confirmations_within_existing_cap():
+    db = Database(':memory:')
+    try:
+        ops = PacketOperations(db)
+        policy(db, daily=6000, catalog=1000)
+        ops.begin('/v1/alias/prices', 'refresh', 'prior', 5850)
+        with pytest.raises(OperatingBudgetDeferred) as exc:
+            ops.begin('/v1/alias/prices', 'refresh', 'next', 1)
+        assert exc.value.catalog_only
+        ops.begin('/v1/alias/prices', 'confirmation', 'known', 150)
+        with pytest.raises(OperatingBudgetDeferred) as exc:
+            ops.begin('/v1/alias/prices', 'confirmation', 'known', 1)
+        assert not exc.value.catalog_only
+    finally:
+        db.close()
+
+
 def test_both_budgets_renew_as_requests_leave_rolling_window():
     db = Database(':memory:')
     try:

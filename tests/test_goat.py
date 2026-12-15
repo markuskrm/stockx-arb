@@ -394,7 +394,10 @@ def test_stockx_profitable_product_still_alerts_when_goat_errors(pipe):
     assert len(opps) == 1 and opps[0].goat is None
 
 
-def test_no_fx_rate_means_no_goat_price(pipe):
+def test_no_fx_rate_means_no_goat_price(pipe, monkeypatch):
+    async def offline():
+        raise ValueError("no ECB rate")
+    monkeypatch.setattr("arb.goat.ecb.fetch_daily", offline)
     cfg, db, _, _ = pipe
     fake = FakePacket(fx={"chart": {"result": []}})
     assert _run(pipe, GoatMarket(fake, db, cfg.goat))[0] == []
