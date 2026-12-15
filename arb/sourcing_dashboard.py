@@ -88,6 +88,7 @@ function inspect(r){
  h+='<section><div class="line"><strong>'+link(o.url,o.shop)+'</strong><b>'+money(o.cost)+'</b></div><p>'+
  esc(o.location||'Online')+' · '+(o.quantity==null?'Count unknown':o.quantity+' reported')+(o.minimum>1?' · Minimum '+o.minimum:'')+'</p>';
  if(o.channel==='branch')h+='<small class="warn">Shelf signal only. Check availability and store price.</small>';
+ if(o.live_bid_at)h+='<small>The live scanner verifies this bid. No separate sourcing alert.</small>';
  if(o.channel==='lot')h+='<small class="warn">Supplied lot. Verify authenticity, condition and all costs.</small>';
  if(o.promotion)h+='<small class="warn">Conditional · '+esc(o.promotion)+'</small>';
  if(o.expires)h+='<small class="warn">'+(Date.parse(o.expires)<=Date.now()?'Expired ':'Expires ')+stamp(o.expires)+'</small>';

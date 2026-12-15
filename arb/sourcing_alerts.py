@@ -5,6 +5,7 @@ import json
 from urllib.parse import urlsplit
 
 from .models import utcnow
+from .regions import live_bid_retailers
 from .sourcing_market import recent
 
 LEDGER = "sourcing:discord:v1"
@@ -24,17 +25,66 @@ def source_key(row, o):
         o.get("location"), o.get("promotion"), o.get("url")]).encode()).hexdigest()[:24]
 
 
+def live_web_offers(row, live_shops, now, cfg):
+    """Index by retailer within one exact size, independent of SKU spelling or venue."""
+    by_shop = {}
+    for offer in row["offers"]:
+        shop = offer["shop"]
+        if (shop not in live_shops or offer["channel"] != "web" or offer["promotion"]
+                or not recent(offer["observed_at"], now, cfg.inventory.stock_refresh_minutes)
+                or not (offer["units"] or offer.get("live_bid_at"))):
+            continue
+        by_shop[shop] = min(by_shop.get(shop, float("inf")), offer["cost"])
+    return by_shop
+
+
+def queue_live_checks(cfg, db, report):
+    """Give new price evidence to normal verification without overriding retries."""
+    now = utcnow()
+    if not recent(report["at"], now, 10):
+        return 0
+    hints = {}
+    live_shops = live_bid_retailers(cfg)
+    for row in report["rows"]:
+        for o in row["offers"]:
+            at = o.get("live_bid_at")
+            if (o["shop"] in live_shops and o["channel"] == "web" and not o["promotion"]
+                    and o["url"] and recent(at, now, cfg.sourcing.market_age_minutes)
+                    and recent(o["observed_at"], now, cfg.inventory.stock_refresh_minutes)):
+                key = o["shop"], o["url"]
+                hints[key] = max(hints.get(key, ""), at)
+    if not hints:
+        return 0
+    with db.conn:
+        return db.conn.executemany("""
+            UPDATE inventory_state SET next_bid_at=''
+            WHERE retailer=? AND url=? AND coalesce(bid_checked_at,'') < ?
+              AND next_bid_at>? AND stock_error IS NULL AND bid_error IS NULL
+              AND profitable=0 AND goat_status NOT IN ('stock_pending','stock_unverified')
+        """, [(shop, url, at, now.isoformat()) for (shop,url),at in hints.items()]).rowcount
+
+
 def opportunities(report, now, cfg):
     """Yield distinct priced supply options, including conditional and ask-only leads."""
     if not recent(report["at"], now, 10):
         return
+    live_shops = live_bid_retailers(cfg)
     for row in report["rows"]:
         markets = {m["venue"]:m for m in row["markets"] if recent(m["at"], now, cfg.sourcing.market_age_minutes)}
         if not markets:
             continue
         heading = f'{row["name"][:110]} · {row["sku"]} · ' + (
             f'EU {row["eu"]}' if row["eu"] else f'US {row["us"]}')
+        live = live_web_offers(row, live_shops, now, cfg)
         for o in row["offers"]:
+            # One owner regardless of which worker runs first. An ageing
+            # quote must never switch a live alert into a new sourcing post.
+            if o["shop"] in live and not o["promotion"]:
+                if o["channel"] == "web":
+                    continue
+                if (o["channel"] == "branch" and o["cost"] >= live[o["shop"]]
+                        and len(o["units"]) <= 1):
+                    continue
             if o.get("expires") and datetime.fromisoformat(o["expires"]) <= now:
                 continue
             if o["channel"] != "lot" and not recent(o["observed_at"],now,
@@ -49,11 +99,6 @@ def opportunities(report, now, cfg):
             if not units and not asks:
                 continue
             kind = "Discount scenario" if o["promotion"] else "Bid lead" if units else "Ask opportunity"
-            if (units and not o["promotion"] and o["channel"] == "web"
-                    and recent(o["observed_at"], now, 5)
-                    and all(recent(markets[u["venue"]]["at"], now, 5) for u in units)):
-                kind = "Sell now"
-                asks = []  # keep the live bid channel free of listing scenarios
             lines = [f'{o["shop"]} · {o.get("location") or "online"} · €{o["cost"]:.2f} per pair']
             if o["channel"] == "branch":
                 lines.append("Shelf signal only. Check availability and the branch price.")
@@ -106,8 +151,8 @@ def opportunities(report, now, cfg):
             "\n".join(details))
 
 
-async def deliver(cfg, db, report, notifier, *, monitor=None):
-    if (not cfg.sourcing.discord or cfg.notifications.method != "discord" or not (notifier or monitor)
+async def deliver(cfg, db, report, notifier):
+    if (not cfg.sourcing.discord or cfg.notifications.method != "discord" or not notifier
             or cfg.alerts.max_per_scan <= 0
             or cfg.execution_country != "EE" or cfg.operator_profile_id):
         return 0
@@ -122,16 +167,8 @@ async def deliver(cfg, db, report, notifier, *, monitor=None):
         if old and old["state"] == state and cost >= old["cost"] and (
                 value <= old["value"] or value - old["value"] < cfg.alerts.re_alert_profit_delta_eur):
             continue
-        destination = monitor if state[0] == "Sell now" else notifier
-        if not destination:
-            continue
-        if not await destination.send(text):
-            # One failed webhook must not block the other channel.
-            if destination is monitor:
-                monitor = None
-            else:
-                notifier = None
-            continue
+        if not await notifier.send(text):
+            break
         sent[key] = dict(state=state,value=value,cost=cost,at=utcnow().isoformat())
         db.kv_set(LEDGER,json.dumps(sent))
         count += 1

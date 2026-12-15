@@ -53,3 +53,9 @@ def pricing_retailers(cfg, names):
         return []
     return [n for n in names if cfg.retailers[n].mode=='live'
             and country_for(n)==cfg.execution_country]
+
+
+def live_bid_retailers(cfg):
+    """Same ownership for the inventory price queue and sourcing alert filter."""
+    return set(pricing_retailers(cfg, [name for name, rc in cfg.retailers.items()
+                                       if rc.enabled and name in STORES]))

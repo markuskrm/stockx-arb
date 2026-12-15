@@ -508,8 +508,9 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         # Observer status is per worker; transport, leases, quote cache and
         # accounting remain shared. A slow retailer/StockX read cannot hold
         # every other store's bid queue behind it.
-        from .regions import pricing_retailers
-        price_names = pricing_retailers(market_cfg, names)
+        from .regions import live_bid_retailers
+        live_shops = live_bid_retailers(market_cfg)
+        price_names = [name for name in names if name in live_shops]
         workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
                    for name in price_names}
         extra = []
@@ -518,7 +519,8 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
             from .sourcing_worker import run_sourcing
             from .goat.market import GoatMarket
             market = GoatMarket(goat.client, db, market_cfg.goat) if goat else None
-            extra.append(run_sourcing(market_cfg, db, resolver, provider, market, notifier))
+            extra.append(run_sourcing(market_cfg, db, resolver, provider, market,
+                                      alerts_enabled=notifier is not None))
         await asyncio.gather(*extra, *(catalogs(n) for n in names), *(stocks(n) for n in names),
                              *(prices(n, workers[n]) for n in price_names), health())
     finally:

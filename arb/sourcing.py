@@ -15,6 +15,7 @@ from .inventory_store import digest
 from .matching import normalize_style_code
 from .models import RetailSize, StockXVariant, utcnow
 from .retail import apply_policy, valid_price
+from .regions import live_bid_retailers
 from .ghost_stores import BALLZY as BRANCHES
 from .retailers.base import PoliteFetcher
 from .retailers.sportland_store import pickup_batch
@@ -89,6 +90,7 @@ class Board:
     def __init__(self, cfg, inputs, now):
         self.cfg, self.inputs, self.now = cfg, inputs, now
         self.depth = {b.key: b for b in inputs.depth}
+        self.live_shops = live_bid_retailers(cfg)
         self.quotes = {}
         self.counts = Counter()
         self.rows = {}
@@ -105,6 +107,13 @@ class Board:
             return
         self.quotes[target.key] = target.quotes
         plan = plan_units(self.cfg, quotes, self.depth, self.now, cost, quantity, minimum)
+        # A bid can clear the live scanner's floor but miss the higher sourcing
+        # target. Do not send the same size as an ask-only lead in that case.
+        live_bid_at = None
+        if channel == "web" and not promo and shop in self.live_shops:
+            live_bid_at = max((q.at for q in quotes if q.price
+                               and (profit := q.pnl(self.cfg, cost).profit) > 0
+                               and profit >= self.cfg.filters.min_profit_eur), default=None)
         if channel == "web" and not promo and shop in ("sportland", "ballzy", "teamsport", "reede"):
             for q in quotes:
                 if q.venue == "StockX" and q.price and recent(q.at, self.now, 5) and recent(at, self.now, 5):
@@ -117,6 +126,7 @@ class Board:
         self.rows[target.key]["offers"].append(dict(
             shop=shop, channel=channel, location=location, observed_at=at, url=url, cost=cost,
             quantity=quantity, minimum=minimum, promotion=promo, expires=expires, tags=tags,
+            live_bid_at=live_bid_at.isoformat() if live_bid_at else None,
             eligible=[q.key for q in quotes], **plan))
 
     def retail(self, target, product, channel, at, location=None, quantity=None):

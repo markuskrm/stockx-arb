@@ -21,7 +21,9 @@ Use the same database as the scanner for normal operation. `ARB_DB_PATH` selects
 
 ## Read the board
 
-The primary Discord webhook is for sell-now alerts. A separate `DISCORD_GHOST_WEBHOOK_URL` receives pickup inventory, stock changes, price risk and conditional sourcing alerts. Missing or reused webhook credentials never redirect these messages into the primary channel. Web stock with a verified bid and both observations within five minutes can use the sell-now channel.
+Only the live scanner posts confirmed sell-now alerts to #monitor. A profitable web bid at an actively priced store stays on the sourcing board. New evidence can bring its next live check forward, subject to normal verification, limits and retry deadlines. The scanner owns restock and profit-change alerts. Cached bids never generate a second sourcing message for that offer.
+
+The separate `DISCORD_GHOST_WEBHOOK_URL` receives pickup inventory, stock changes, price risk and sourcing leads. These include discovery-only retailers, distinct supplier lots, conditional discounts and ask-only opportunities. A branch at the same store can alert when the size is unavailable online, it offers a lower cost, or more than one profitable exit is supported. Missing webhook credentials never redirect planning messages into #monitor.
 
 The **Store map** tab shows all EU sizes observed at each approved branch on a rolling 24-hour basis. It rotates through catalog products and separately prioritizes existing listings and previously available sizes. Blank quantities mean the store only reports whether it has that size. The check time is the oldest size observation in the row. The displayed price is a web reference, so confirm the pickup price and condition.
 

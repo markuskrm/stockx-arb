@@ -19,7 +19,7 @@ from .sourcing_market import recent
 from .sourcing_plan import load_inputs
 from .sourcing_regional import SHOPS, regional_loop, public_loop
 from .sourcing_depth import check_depth
-from .sourcing_alerts import deliver
+from .sourcing_alerts import deliver, queue_live_checks
 from .sourcing_feeds import public_leads
 
 log = logging.getLogger(__name__)
@@ -233,11 +233,12 @@ async def cycle(cfg, db=None, *, inputs=None, limit=0, previous=None, goat=None)
     return report
 
 
-async def run_sourcing(cfg, db, resolver, provider, goat, notifier=None):
+async def run_sourcing(cfg, db, resolver, provider, goat, *, alerts_enabled=False):
     """Runs only in the full inventory scheduler. Shop and market errors are isolated."""
     from .config import Secrets
     from .notify import DiscordNotifier
-    destination = Secrets().ghost_destination() if notifier and cfg.sourcing.discord else None
+    destination = (Secrets().ghost_destination() if alerts_enabled and cfg.sourcing.discord
+                   and cfg.notifications.method == "discord" else None)
     planning = DiscordNotifier(destination) if destination else None
     async def catalog(name):
         while True:
@@ -257,8 +258,10 @@ async def run_sourcing(cfg, db, resolver, provider, goat, notifier=None):
                 report = await cycle(cfg, db, inputs=inputs, limit=cfg.sourcing.pickup_products,
                                      previous=previous, goat=goat)
                 await asyncio.to_thread(save_report, board_path(cfg), report)
-                sent = await deliver(cfg, db, report, planning, monitor=notifier)
-                log.info("Sourcing published %d targets, %d Discord alerts delivered", len(report["rows"]), sent)
+                queued = queue_live_checks(cfg, db, report) if alerts_enabled else 0
+                sent = await deliver(cfg, db, report, planning)
+                log.info("Sourcing published %d targets, %d live checks queued, %d Discord alerts delivered",
+                         len(report["rows"]), queued, sent)
                 for row in report["rows"]:
                     if row["change"] and row["included"]:
                         log.info("Sourcing %s %s EU %s US %s at %s, estimated profit EUR %.2f",

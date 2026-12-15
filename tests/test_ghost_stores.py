@@ -91,20 +91,22 @@ def test_dedicated_destination_cannot_reuse_monitor():
     assert s.ghost_destination().discord_webhook_url == url and s.discord_webhook_url == main
 
 
-def test_sell_now_and_planning_destinations_are_distinct(setup):
+def test_sourcing_only_announces_incremental_pickup_stock(setup):
     cfg, db, store = setup
     cfg.sourcing.discord = True
     store.detail(fixtures.retail_products()[0],60)
     report = prepare(cfg, Inputs()).report()
-    main, planning = AsyncMock(), AsyncMock()
-    main.send.return_value = planning.send.return_value = True
-    assert asyncio.run(deliver(cfg,db,report,planning,monitor=main))
-    assert main.send.await_count and not planning.send.await_count
-    assert all("Sell now" in c.args[0] and "Possible ask" not in c.args[0] for c in main.send.await_args_list)
-    n = main.send.await_count
-    for row in report["rows"]:
-        for o in row["offers"]:
-            o.update(channel="branch", location="Ballzy Ice")
-    assert not asyncio.run(deliver(cfg,db,report,None,monitor=main))
-    assert asyncio.run(deliver(cfg,db,report,planning,monitor=main))
-    assert planning.send.await_count > 0 and main.send.await_count == n
+    planning = AsyncMock()
+    planning.send.return_value = True
+    row = next(r for r in report["rows"] if r["offers"])
+    web = row["offers"][0]
+    assert web["units"] and web["live_bid_at"]
+    branch = dict(web, channel="branch", location="Ballzy Ice", live_bid_at=None)
+    row["offers"].insert(0,branch)
+    assert not asyncio.run(deliver(cfg,db,report,planning))
+    planning.send.assert_not_awaited()
+    branch["cost"] -= 5
+    assert asyncio.run(deliver(cfg,db,report,planning)) == 1
+    assert "Ballzy Ice" in planning.send.await_args.args[0]
+    row["offers"] = [dict(branch,location="Ballzy Ülemiste",cost=web["cost"])]
+    assert asyncio.run(deliver(cfg,db,report,planning)) == 1
