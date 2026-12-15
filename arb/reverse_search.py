@@ -12,14 +12,14 @@ import re
 from urllib.parse import urlsplit
 
 from .config import RetailerConfig
-from .ghost_inventory import observe
 from .ghost_stores import BALLZY, normalize_branches
 from .matching import normalize_style_code
 from .models import Product, utcnow
 from .retailers import create_scraper
+from .retailers.ballzy_store import branch_availability
 from .retailers.base import PoliteFetcher
 from .retailers.sportland import SportlandScraper, _DETAIL_QUERY
-from .retailers.sportland_store import pickup_batch
+from .retailers.sportland_store import _PICKUP_FIELDS, parse_pickup, pickup_batch
 from .retailers.weekend import _LIST_QUERY
 from .reverse_public import MARKETS, kickz, marketplace
 from .sourcing_market import recent
@@ -128,10 +128,14 @@ def trusted(p, shop):
             and re.fullmatch(r"/[A-Za-z0-9_./%-]{2,260}", u.path))
 
 
-async def sportland(scraper, sku, urls):
+async def sportland(scraper, sku, urls, pickups=None):
     codes = sorted({sku.upper(), sku.upper().replace("-", "_"), normalize_style_code(sku)})
     query = _DETAIL_QUERY.replace('filter: {url_key: {eq: "%s"}}',
         'filter: {sku: {in: [%s]}}, pageSize: 8')
+    if pickups is not None:
+        # GraphQL merges the product and pickup selections on the same variant.
+        # Avoid a second wait behind the concurrent catalog and inventory jobs.
+        query = query.replace("__typename", "__typename " + _PICKUP_FIELDS)
     data = await scraper._graphql(query % ",".join(map(json.dumps, codes)))
     items = ((data or {}).get("products") or {}).get("items") or []
     products = []
@@ -142,6 +146,18 @@ async def sportland(scraper, sku, urls):
             enriched = scraper._enrich_item(p, item)
             if enriched:
                 products.append(enriched)
+                if pickups is not None:
+                    try:
+                        one = {"data": {"products": {"items": [item]}}}
+                        stores, prices = parse_pickup(one, item["url_key"], sku, approved_only=True)
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    at = scraper.fetcher.oldest
+                    if at:
+                        pickups[p.url] = at, normalize_branches(p.retailer, stores), prices
+                        for size in enriched.sizes:
+                            if size.system == "EU" and prices.get(size.label):
+                                size.price = max(prices[size.label], size.price or enriched.price)
     if not products and urls:
         products = [p for _, p in await scraper.enrich_many(urls) if p]
     return products
@@ -152,8 +168,11 @@ async def pickup(fetcher, p, labels, result):
     if not re.fullmatch(r"[a-zA-Z0-9_-]{3,160}", slug):
         return
     if p.retailer == "ballzy":
-        at, stores, price = await observe(fetcher, slug, labels)
-        amounts = dict.fromkeys(labels, price)
+        # The exact Ballzy product page was just verified by enrich(). Use that
+        # dated EUR price instead of fetching the same page in another language.
+        observed, stores = await branch_availability(fetcher, slug, utcnow())
+        at = min(observed, p.scraped_at).isoformat()
+        amounts = dict.fromkeys(labels, p.price if p.currency == "EUR" and p.price_verified else None)
         stores = {s: {BALLZY[k]: 1 for k in BALLZY if s in stores.get(k, [])} for s in labels}
     else:
         data = await pickup_batch(fetcher, {slug: p.style_code}, approved_only=True,
@@ -198,14 +217,17 @@ async def lookup(cfg, db, shop, sku, pointers, labels, result):
     else:
         scraper = create_scraper(shop, rc, db)
     try:
-        if shop in INDEXES:
+        if shop in INDEXES and not urls:
             await indexed(scraper, sku, urls)
     finally:
         await scraper.fetcher.close()
-    f = scraper.fetcher = FreshFetcher(max(rc.request_delay_seconds, 15 if shop == "overkill" else 3), db)
+    f = FreshFetcher(max(rc.request_delay_seconds, 15 if shop == "overkill" else 3), db)
+    f._robots.update(scraper.fetcher._robots)
+    scraper.fetcher = f
     try:
         if shop in SPORT:
-            products = await sportland(scraper, sku, urls)
+            pick = result.pickups if labels and shop in ("sportland", "outlet_ee") else None
+            products = await sportland(scraper, sku, urls, pick)
         else:
             if shop == "weekend":
                 data = await scraper._graphql(_LIST_QUERY % (json.dumps(sku), 1, 8))
@@ -223,7 +245,7 @@ async def lookup(cfg, db, shop, sku, pointers, labels, result):
             hits += 1
             p.scraped_at = f.oldest or p.scraped_at
             result.products.append(p)
-            if labels and shop in ("ballzy", "sportland", "outlet_ee"):
+            if labels and shop in ("ballzy", "sportland", "outlet_ee") and p.url not in result.pickups:
                 await pickup(f, p, labels, result)
         result.checked[shop] = "partial" if f.failures else hits
     finally:
@@ -241,7 +263,8 @@ async def search(cfg, db, sku, originals, labels):
     async def check(shop):
         started = utcnow()
         try:
-            await asyncio.wait_for(lookup(cfg, db, shop, sku, pointers[shop], labels, result), 75)
+            timeout = 110 if shop in ("ballzy", "sportland") else 75
+            await asyncio.wait_for(lookup(cfg, db, shop, sku, pointers[shop], labels, result), timeout)
         except Exception as exc:
             result.checked[shop] = "unknown"
             log.info("Reverse lookup %s %s deferred (%s)", sku, shop, type(exc).__name__)

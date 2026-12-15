@@ -18,6 +18,12 @@ MARKETS = {
                 re.compile(r"https://www\.okidoki\.ee/item/[a-zA-Z0-9_-]{2,180}/\d{5,12}/")),
     "Yaga": ("https://www.yaga.ee/search/",
              re.compile(r"https://www\.yaga\.ee/[a-zA-Z0-9_-]{1,80}/product/[a-zA-Z0-9]{6,24}")),
+    "Soov": ("https://soov.ee/keyword-",
+             re.compile(r"https://soov\.ee/\d{6,10}-[a-zA-Z0-9_%.-]{2,190}/details\.html")),
+    "Tori": ("https://www.tori.fi/recommerce/forsale/search?q=",
+             re.compile(r"https://www\.tori\.fi/recommerce/forsale/item/\d{5,12}")),
+    "Huuto": ("https://www.huuto.net/haku?q=",
+              re.compile(r"https://www\.huuto\.net/kohteet/[a-zA-Z0-9_%.-]{2,190}/\d{6,12}")),
 }
 
 
@@ -127,18 +133,34 @@ async def kickz(fetcher, sku):
 
 def private_match(page, sku):
     # Exclude recommendations and the query string itself.
-    descriptions = re.findall(r'<meta [^>]*(?:property|name)="(?:og:)?description" content="([^"]+)"', page)
+    descriptions = re.findall(r'<meta [^>]*(?:property|name)="(?:og:description|description|og:title)" content="([^"]+)"', page)
     descriptions.extend(re.findall(r'<div class="item-description-text ck-content">(.*?)</div>', page, re.S))
+    descriptions.extend(re.findall(r'<section [^>]*data-testid="description"[^>]*>(.*?)</section>', page, re.S))
+    for data in re.findall(r'<script[^>]*ld\+json[^>]*>(.*?)</script>', page, re.S | re.I):
+        try:
+            doc = json.loads(data)
+        except ValueError:
+            continue
+        if isinstance(doc, dict) and doc.get("@type") == "Product":
+            offer = doc.get("offers")
+            if isinstance(offer, dict) and (
+                    str(offer.get("itemCondition", "")).endswith("UsedCondition")
+                    or str(offer.get("availability", "")).endswith(("SoldOut", "OutOfStock", "Discontinued"))):
+                return False
+            descriptions.append(str(doc.get("description", "")))
     text = " ".join(html.unescape(re.sub("<[^>]*>", " ", d)) for d in descriptions)
     token = r"[-_. ]?".join(map(re.escape, normalize_style_code(sku)))
     return (re.search(r"(?<![A-Z0-9])" + token + r"(?![A-Z0-9])", text, re.I) is not None
-            and not re.search(r"\b(?:sold|müüdud|kantud|replica|replicad|fake|kasutatud|used)\b", text, re.I))
+            and not re.search(r"\b(?:sold|müüdud|kantud|replica|replicad|fake|kasutatud|used|"
+                              r"myyty|käytetty|käytetyt|kulunut|loppuunmyyty|kunto:\s*hyvä)\b", text, re.I))
 
 
 async def marketplace(fetcher, name, sku):
     """Discover leads per SKU. Seller claims never establish landed cost or box condition."""
     search, pattern = MARKETS[name]
     url = search + quote(sku, safe="")
+    if name == "Soov":
+        url += "/listings.html"
     page = await fetcher.get(url)
     if not page:
         raise ValueError("Search unavailable")

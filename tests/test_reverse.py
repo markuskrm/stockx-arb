@@ -16,7 +16,9 @@ from arb.reverse_discord import CARD, payload, sync
 from arb.reverse_market import depth, refresh
 from arb.reverse_plan import Offer, additional, allocate
 from arb.reverse_public import kickz, kickz_product, marketplace, private_match
-from arb.reverse_search import Search, catalog
+from arb.reverse_search import Search, catalog, pickup, sportland
+from arb.retailers.sportland import SportlandScraper
+from arb.ghost_stores import SPORTLAND
 from arb.reverse_supply import freight, supplies
 from arb.scanner import ScanStats, _alias_opportunity, _build_opportunity, _maybe_alert
 from arb.sourcing_plan import Depth, Inputs, Level, Quote
@@ -384,3 +386,68 @@ def test_verified_extra_sources_only_one_shared_book_across_real_size_group(setu
     _, report, card = asyncio.run(reverse.evaluate(cfg,db,None,None,None,[opp],inputs))
     assert report["extra"] == 2 and report["sizes"][0]["books"] == 1
     assert "supplier-1" in str(card) and "rademar" not in str(card)
+
+
+@pytest.mark.parametrize("market,listing", [
+    ("Soov", "https://soov.ee/26240860-nike-shoes/details.html"),
+    ("Tori", "https://www.tori.fi/recommerce/forsale/item/51120868"),
+    ("Huuto", "https://www.huuto.net/kohteet/nike-shoes/654815087"),
+])
+def test_public_private_listings_are_exact_review_only(market, listing):
+    fetcher = AsyncMock()
+    fetcher.get.return_value = f'<a href="{listing}">Shoes</a>' * 2
+    r = SimpleNamespace(url=listing, text='<meta property="og:title" content="Nike DM0032-109">')
+    fetcher.get_response.return_value = r
+    [lead] = asyncio.run(marketplace(fetcher, market, "DM0032-109"))
+    assert lead["source"] == market and lead["sku"] == "DM0032-109" and "cost" not in lead
+    fetcher.get_response.assert_awaited_once()
+    assert "DM0032-109" in fetcher.get.await_args.args[0]
+    r.text += '<meta name="description" content="Käytetty">'
+    assert not asyncio.run(marketplace(fetcher, market, "DM0032-109"))
+    r.text = '<meta name="description" content="DM0032-109"><script type="application/ld+json">' + json.dumps(
+        {"@type":"Product","offers":{"availability":"https://schema.org/SoldOut"}}) + '</script>'
+    assert not asyncio.run(marketplace(fetcher, market, "DM0032-109"))
+
+
+def test_eight_branches_and_web_one_request_no_duplicate_allocation(setup):
+    cfg, db, _ = setup
+    active = list(SPORTLAND.items())[:8]
+    sources = [dict(name=name, source_code=key, available_qty=1, status=1, city="Tallinn")
+               for key, name in active + [("9999","Sportland Other")]]
+    item = dict(sku="HQ2010_005", name="Shoe", url_key="shoe_hq2010_005", stock_status="IN_STOCK",
+        price_range={"minimum_price":{"final_price":{"value":75,"currency":"EUR"}}},
+        configurable_options=[dict(attribute_code="footwear_size", values=[dict(label="42",value_index=1)])],
+        variants=[dict(product=dict(footwear_size=1, stock_status="IN_STOCK",
+            price={"maximalPrice":{"amount":{"value":79,"currency":"EUR"}}}, assigned_sources=sources))])
+    scraper = SportlandScraper(cfg.retailers["sportland"], db)
+    scraper.fetcher.oldest = utcnow()
+    scraper._graphql = AsyncMock(return_value={"products":{"items":[item]}})
+    result = Search()
+    try:
+        result.products = asyncio.run(sportland(scraper, "HQ2010-005", [], result.pickups))
+    finally:
+        asyncio.run(scraper.close())
+    scraper._graphql.assert_awaited_once()
+    assert "assigned_sources" in scraper._graphql.await_args.args[0]
+    opp = sx_origin(cfg, db)
+    opp.retail.retailer = "sportland"
+    demand = asyncio.run(refresh(cfg,db,None,None,None,[opp]))
+    offers = list(supplies(cfg,db,demand,result,Inputs(),utcnow()))
+    assert len(offers) == 9 and all(o.cost == 79 for o in offers)
+    assert sum(o.quantity for o in additional(offers, demand.reserved, utcnow())) == 7
+    [q] = demand.target.quotes
+    assert not allocate(cfg, offers, [q], {}, utcnow(), demand.reserved)
+    depth = book(q, (145, 3))
+    units = allocate(cfg, offers, [q], {q.key:depth}, utcnow(), demand.reserved)
+    assert len(units) == 2 and len({u.offer.source for u in units}) == 2
+
+
+def test_ballzy_uses_exact_checked_price_and_approved_branches(monkeypatch):
+    availability = AsyncMock(return_value=(utcnow(), {
+        "ballzy-ulemiste":{"42"}, "ballzy-lab":{"42"}, "ballzy-ice-viru":{"44"}}))
+    monkeypatch.setattr("arb.reverse_search.branch_availability",availability)
+    p = fixtures.retail_products()[0]
+    result = Search()
+    asyncio.run(pickup(None,p,{"42"},result))
+    _, shops, prices = result.pickups[p.url]
+    assert shops == {"42":{"Ballzy Ülemiste":1}} and prices == {"42": p.price}
