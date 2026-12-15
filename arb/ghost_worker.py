@@ -14,6 +14,7 @@ from .db import Database
 from .ghost_inventory import load, refresh, save
 from .ghost_pilot_market import snapshot
 from .ghost_sheets import SHEET_URL, Sheets
+from .ghost_stocklist import sync_card
 from .notify import DiscordNotifier
 
 INTERVAL = 300
@@ -30,14 +31,15 @@ class GhostWorker:
         self.sheets_enabled = self.directory / "sheets-enabled"
         self.listings_enabled = self.directory / "sheets-listings-enabled"
         self.board = self.directory / "board.json"
+        self.stocklist = self.directory / "discord-stocklist.json"
         self.state = self.directory / "watch-state.json"
         self.controls = self.directory / "listings.json"
         self.sheets = Sheets(self.directory / "sheets-oidc.pem")
 
-    async def deliver(self, state):
+    async def deliver(self, state, report=None):
         pending = [event for event in state.get("changes", [])
                    if event["notify"] and not event["delivered"]]
-        if not pending:
+        if not pending and report is None:
             return 0
         destination = Secrets().ghost_destination()
         if destination is None:
@@ -46,12 +48,18 @@ class GhostWorker:
         notifier = DiscordNotifier(destination)
         delivered = 0
         try:
-            for event in pending:
+            urgent = [e for e in pending if e["cells"][4] in ("STOCK LOST","PRICE RISK")]
+            for event in urgent:
                 _, pair, sku, size, kind, detail = event["cells"]
                 if await notifier.send(f"Ghost inventory · {kind}\n{pair} · {sku} · EU {size}\n{detail}\n{SHEET_URL}"):
                     event["delivered"] = True
                     save(self.state, state)
                     delivered += 1
+            if report is not None and await sync_card(notifier,self.stocklist,report):
+                for event in pending:
+                    if event not in urgent:
+                        event["delivered"] = True
+                save(self.state,state)
         finally:
             await notifier.close()
         return delivered
@@ -86,9 +94,9 @@ class GhostWorker:
         finally:
             retail_db.close()
         save(self.state, state)
-        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage", "stores")}
+        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage", "stores", "listed")}
         save(self.board, visible)
-        delivered = await self.deliver(state)
+        delivered = await self.deliver(state, report)
         published = False
         if sheet_layout is not None:
             try:

@@ -34,6 +34,8 @@ The **Store map** tab shows all EU sizes observed at each approved branch on a r
 - Filter by sport, women's styles, extended sizes (EU 36 and below or 46 and above), last size or clearance. Category tags are search hints from titles and size evidence. A discontinued style requires explicit identification. A filter selects matching sizes and shows their alternatives.
 - The **Bulk scenario** uses up to 12 distinct recent StockX variants at local shops. It tests one combined parcel and shows the possible savings against the configured per-pair label. Check that the actual orders are eligible, fit the same shipment and can meet the earliest deadline. It never credits savings to individual purchases or the headline estimate.
 
+The Discord **Stocklist** groups recommendations by SKU and shows each size, venue, ask, estimated profit, purchase price and store. It edits one persistent webhook message and links to the full Store map. Confirmed delists and price risks remain separate warnings. The message ID lives beside the pickup board, without the webhook secret.
+
 ## Add evidence
 
 The optional `sourcing.local.json` sits beside the database and is reread every pass. The [example](sourcing.example.json) uses synthetic identifiers and expired times. Omit unused lists. Never store passwords, API keys or personal coupon codes in this file. Names and links can appear on the board and in exports.

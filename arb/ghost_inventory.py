@@ -261,7 +261,7 @@ def pickup_alerts(row, old, item, events, now):
     action, pair, sku, size, branches, price = row[:6]
     last = old.get("last_list_action", old.get("action"))
     listing = action.startswith("LIST ")
-    if item["stock"] == "unknown" or (action == "WAIT" and not any(
+    if item["stock"] == "unknown" or action == "WATCH" or (action == "WAIT" and not any(
             item["candidate"].get(k) for k in ("stockx_ask", "alias_ask"))):
         item["last_list_action"] = last
     else:
@@ -380,6 +380,12 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
                     old = {}
                 row, item, events = evolve(pair, old, (stock_at, branches, retail),
                                            listed.get(key, {}), market["pricing"], now)
+                if key not in listed and not old.get("last_list_action"):
+                    # Keep exploratory losses in Changes. No delist warning for a size
+                    # that was never recommended or entered in My listings.
+                    for event in events:
+                        if event["cells"][4] == "STOCK LOST":
+                            event["notify"] = False
                 updates[key] = (row, old, events)
                 item["attempted_at"] = (now.isoformat() if slug in observations
                                         else tracked.get(key, {}).get("attempted_at", ""))
@@ -419,8 +425,17 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
             if key in state and not any(e.get("opportunity") == key and e["notify"]
                                         and not e["delivered"] for e in changes):
                 state[key]["last_list_action"] = None
+    held = []
+    for key, venues in listed.items():
+        if key in state:
+            entry = state[key]
+            pair = entry["candidate"]
+            status = {"MONITOR LISTED":"In stock", "DELIST":"Delist", "REPRICE / DELIST":"Price risk",
+                      "VERIFY PRICE":"Check price"}.get(entry["action"], "Check stock")
+            held.append(dict(sku=pair["sku"], size=pair["size"], venue=" / ".join(venues), status=status))
     return {"tracked": state, "changes": changes, "inventory": records, "catalog_cursor": cursor}, {
         "at": now.isoformat(), "rows": rows,
+        "listed": held,
         "stores": store_map(records, rows, selected, now),
         "coverage": coverage,
         "changes": [event["cells"] for event in changes[-100:]][::-1],
