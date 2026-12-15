@@ -104,6 +104,22 @@ def test_size_drop_and_restock_outrank_ordinary_checks_and_survive_failure(setup
     assert store.due_bids('ballzy', 1)[0]['signal'] == 'restock'
 
 
+def test_missing_signal_never_promotes_stock_errors_over_known_books(setup):
+    cfg, db, store = setup
+    broken, known = fixtures.retail_products()[:2]
+    for p in (broken, known):
+        store.detail(p, 3600)
+        store.priced(store.state(p.retailer, p.url), 'no_offer', None, 0)
+    store.stock_failed('ballzy', broken.url, 'offline', 600)
+    assert store.due_bids('ballzy', 1)[0]['url'] == known.url
+    fake = LiveAliasPacket()
+    goat = GoatMarket(fake, db, cfg.goat)
+    assert asyncio.run(goat.resolve(None, [known.style_code]))
+    [next_book] = store.due_bids('ballzy', 1)
+    assert next_book['signal'] is None and next_book['url'] == known.url
+    assert store.due_bids('ballzy', 1, fair=True)[0]['url'] == broken.url
+
+
 def test_previous_eu_skips_requeued_once_without_making_stock_claims(setup):
     cfg, db, store = setup
     opp = air_max(cfg, db)

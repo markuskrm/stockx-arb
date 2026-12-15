@@ -268,10 +268,13 @@ class InventoryStore:
         order = ("coalesce(bid_checked_at,''),next_bid_at,url" if fair else
                  "(product_key IN (SELECT value FROM json_each(?))) DESC,"
                  "profitable DESC,"
-                 "(stock_error IS NULL AND signal IN ('price_drop','restock')) DESC,"
-                 "(stock_error IS NULL AND signal='new') DESC,"
-                 "(stock_error IS NULL AND EXISTS(SELECT 1 FROM goat_products g "
-                 "WHERE g.stockx_product_id='sku:'||inventory_state.product_key AND g.found=1)) DESC,"
+                 # SQLite sorts false ahead of NULL in descending order. Keep
+                 # healthy listings ahead of stock failures even without signals.
+                 "(stock_error IS NULL) DESC,"
+                 "(coalesce(signal,'') IN ('price_drop','restock')) DESC,"
+                 "(coalesce(signal,'')='new') DESC,"
+                 "EXISTS(SELECT 1 FROM goat_products g "
+                 "WHERE g.stockx_product_id='sku:'||inventory_state.product_key AND g.found=1) DESC,"
                  "(goat_status='stock_ready') DESC,backfill_pending DESC,"
                  "(revision!=priced_revision) DESC,next_bid_at,url")
         params = ((retailer, now(), limit) if fair else
