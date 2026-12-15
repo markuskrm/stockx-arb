@@ -212,10 +212,11 @@ ghost:
 
 sourcing:
   enabled: true
+  reverse_enabled: true       # search exact live sizes and alert only on additional exits
   regional: true
   discord: true
   depth_checks: 2             # only when multiple units have a profitable top bid
-  min_profit_eur: 10          # planning floor only
+  min_profit_eur: 10          # net per additional pair, also used on the planning board
   refresh_minutes: 5
   market_age_minutes: 360     # older quotes cannot seed targets
   pickup_products: 12         # product pages per pass, grouped by store

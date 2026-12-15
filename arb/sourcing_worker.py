@@ -19,7 +19,8 @@ from .sourcing_market import recent
 from .sourcing_plan import load_inputs
 from .sourcing_regional import SHOPS, regional_loop, public_loop
 from .sourcing_depth import check_depth
-from .sourcing_alerts import deliver, queue_live_checks
+from .sourcing_alerts import queue_live_checks
+from .reverse import enabled as reverse_enabled, run_reverse, summaries
 from .sourcing_feeds import public_leads
 
 log = logging.getLogger(__name__)
@@ -226,8 +227,14 @@ async def cycle(cfg, db=None, *, inputs=None, limit=0, previous=None, goat=None)
         board.now = utcnow()
     report = await asyncio.to_thread(board.report, previous)
     if db:
+        if reverse_enabled(cfg):
+            report["reverse"] = list(summaries(db, utcnow()).values())
         if cfg.sourcing.regional:
             report["leads"] = public_leads(db, board.now)
+            for check in report.get("reverse", []):
+                if recent(check["at"], utcnow(), 360):
+                    report["leads"].extend(check["leads"])
+            report["leads"] = list({r["url"]: r for r in report["leads"]}.values())
         report["discovery"] = {name: json.loads(db.kv_get("sourcing:shop:" + name) or "null")
                                for name in [*cfg.sourcing.discovery_retailers, *(SHOPS if cfg.sourcing.regional else ())]}
     return report
@@ -259,9 +266,7 @@ async def run_sourcing(cfg, db, resolver, provider, goat, *, alerts_enabled=Fals
                                      previous=previous, goat=goat)
                 await asyncio.to_thread(save_report, board_path(cfg), report)
                 queued = queue_live_checks(cfg, db, report) if alerts_enabled else 0
-                sent = await deliver(cfg, db, report, planning)
-                log.info("Sourcing published %d targets, %d live checks queued, %d Discord alerts delivered",
-                         len(report["rows"]), queued, sent)
+                log.info("Sourcing published %d targets, %d live checks queued", len(report["rows"]), queued)
                 for row in report["rows"]:
                     if row["change"] and row["included"]:
                         log.info("Sourcing %s %s EU %s US %s at %s, estimated profit EUR %.2f",
@@ -273,6 +278,8 @@ async def run_sourcing(cfg, db, resolver, provider, goat, *, alerts_enabled=Fals
             await asyncio.sleep(cfg.sourcing.refresh_minutes * 60)
 
     regions = [regional_loop(cfg, db, resolver), public_loop(db)] if cfg.sourcing.regional else []
+    if reverse_enabled(cfg):
+        regions.append(run_reverse(cfg, db, resolver, provider, goat, planning))
     try:
         await asyncio.gather(publish(), *regions, *(catalog(n) for n in set(cfg.sourcing.discovery_retailers)
                                                  if n in cfg.retailers and not cfg.retailers[n].enabled))

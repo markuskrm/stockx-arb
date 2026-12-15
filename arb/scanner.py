@@ -1096,8 +1096,17 @@ async def _deliver_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppCon
         return  # a GOAT bid may have expired while confirming stock/waiting for the lock
     should, reason = db.should_alert(opp.key, gate_profit, opp.retail.in_stock,
                                      cfg.alerts.re_alert_profit_delta_eur)
+    if not should and not stats.dry_run and cfg.sourcing.enabled:
+        _wake_reverse(cfg, db, opp, delivered=False)
     if not should or opp.key in stats.preview_keys:
         return
+    if not stats.dry_run and cfg.sourcing.enabled and reason == "new":
+        try:
+            from .reverse import on_card
+            if on_card(cfg, db, opp):
+                return
+        except Exception as exc:
+            log.warning("Reverse coverage unavailable (%s)", type(exc).__name__)
     if stats.alerts_sent + stats.alerts_previewed >= cfg.alerts.max_per_scan:
         return
 
@@ -1118,6 +1127,17 @@ async def _deliver_alert(opp: Opportunity, scraper: RetailerScraper, cfg: AppCon
         db.record_alert(opp.key, _opp_gate(opp, cfg),
                         opp.retail.in_stock, opp.model_dump_json())
         stats.alerts_sent += 1
+        if cfg.sourcing.enabled:
+            _wake_reverse(cfg, db, opp, delivered=True)
+
+
+def _wake_reverse(cfg, db, opp, *, delivered):
+    # Reverse sourcing failures must never block or retry a delivered live alert.
+    try:
+        from .reverse import enqueue
+        enqueue(cfg, db, opp, delivered=delivered)
+    except Exception as exc:
+        log.warning("Reverse queue unavailable (%s)", type(exc).__name__)
 
 
 def _product_from_row(row: dict) -> Product:

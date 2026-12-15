@@ -152,6 +152,9 @@ def opportunities(report, now, cfg):
 
 
 async def deliver(cfg, db, report, notifier):
+    """Legacy report delivery. The reverse worker owns all live sourcing messages."""
+    if cfg.sourcing.enabled and cfg.sourcing.reverse_enabled:
+        return 0
     if (not cfg.sourcing.discord or cfg.notifications.method != "discord" or not notifier
             or cfg.alerts.max_per_scan <= 0
             or cfg.execution_country != "EE" or cfg.operator_profile_id):

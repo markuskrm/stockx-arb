@@ -36,9 +36,11 @@ lots, promotion scenarios and sales totals. The supplied configuration uses a
 €10 planning floor. The regular scanner keeps its own alert threshold.
 
 Run `python -m arb sourcing --csv targets.csv` to analyse the cache offline.
-The full inventory loop publishes the board, scans Baltic and Finnish shops,
-checks public supplier and seller leads, and sends qualifying product alerts
-to Discord. The previous one-time Sportland discount is excluded.
+The full inventory loop publishes the board and watches exact sizes from live
+alerts. Each extra pair needs separate stock and its own remaining bid. One
+editable card per SKU in `#ghost-inventory` shows qualifying extras. The original
+sell-now opportunity stays in `#monitor`. The previous one-time Sportland
+discount is excluded.
 [Setup, evidence and research](docs/SOURCING.md) · [Example inputs](docs/sourcing.example.json)
 
 ## Status

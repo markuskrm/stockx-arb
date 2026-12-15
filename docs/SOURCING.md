@@ -6,7 +6,34 @@ The sourcing board answers one question for each exact size. How much can you af
 
 The full inventory scheduler (`python -m arb scan`) runs the board when both `inventory.enabled` and `sourcing.enabled` are true. Single-shop scans, dry runs and one-shot scans do not launch the research worker. Only the default Estonian profile publishes sourcing alerts. The standalone sourcing command never sends alerts.
 
-With `sourcing.discord` and the Discord notification method enabled, qualifying bids, speculative asks, branch leads, lots, conditional discounts, regional collection leads and bulk scenarios go to the product webhook. Alerts show observation times. Prices older than five minutes are marked as cached. The worker remembers successful deliveries for a week and retries qualifying unsent offers on subsequent passes within the configured per-pass limit. A different source, cheaper cost, improved profit above the re-alert threshold or changed exit plan can alert again. Ghost inventory reports new eligible asks, stock losses and returns, retail price changes and price risk. Technical messages stay in logs.
+With `sourcing.reverse_enabled`, `sourcing.discord` and Discord notifications enabled, the worker sends one editable card per SKU for additional profitable pairs. The sourcing board retains conditional discounts, ask-only scenarios, bulk estimates and unconfirmed offers for review. The separate pickup stocklist, stock losses and price risks continue on the ghost webhook. Technical messages stay in logs.
+
+## What triggers a reverse search
+
+1. A delivered, exact-size sell-now opportunity starts a durable watch. On restart, the worker resumes outstanding watches and checks recent live deliveries. Their stored prices only identify the opportunity. Current seller quotes determine the maximum landed cost after fees, FX, VAT and the configured profit floor.
+2. The worker checks exact SKU matches across the inventory index, product sitemaps and public shop lookups. Ballzy and Teamsport use published product sitemaps. Sportland and its Baltic outlets support direct product lookups. Approved Ballzy, Sportland and Estonian outlet branches get a separate pickup check.
+3. KICKZ has a direct SKU search. Overkill, SNS, Rademar, Sportpoint and Beamhill use indexed links with fresh detail checks. Public [Merkandi](https://merkandi.com/products?q=B75806), [okidoki](https://www.okidoki.ee/buy/all/?query=B75806) and [Yaga](https://www.yaga.ee/search/B75806) searches supply review leads. The worker reads up to three candidate pages per market. A client-rendered or blocked page remains unknown. Private accounts and seller messages are outside this search.
+4. A purchase requires exact SKU and size evidence, current stock, an eligible delivery or pickup route and a positive landed price. Retail costs use the current size price and standing policy. The previous one-off discount and unverified checkout codes are excluded. Supplier offers need dated, confirmed all-in costs, quantity, minimum and new condition with a good box.
+5. Each independent StockX or Alias top bid covers one pair unless fresh price levels corroborate additional buyers. The worker reserves the best exits for existing live pairs and deducts their stock. It chooses between overlapping web and branch inventory, counts distinct approved branches once, respects lot minimums and maximizes additional volume before net profit. The default is at least €10 net on **each** extra pair.
+6. The card groups exact sizes, sources, quantities, landed costs, remaining bids, ceilings and estimated profit. Only a confirmed Discord response records a successful delivery. Changed plans update the same card. An empty plan retires only that worker's own card. The worker never posts a blank card or a diagnostic.
+7. Watches normally recheck five minutes after the last pass. Provider errors and quota deferrals keep a watch open without relying on stale prices. Confirmed disappearance closes it. A new qualifying live check can reopen it. The **Reverse sourcing** section of the board shows the last check per SKU from the previous day, including unavailable sources. A zero is a count of confirmed matches in the scanned catalog, with no claim about unindexed products.
+
+For example, one confirmed Ballzy Air Max Plus DM0032-109 in EU 45 / US 11 and one Alias bid leave zero additional sales. A second shop under the ceiling alone cannot trigger an alert. If an independent second bid also covers the new shop's landed cost and profit floor, the card shows only the extra pair.
+
+### Delivery evidence for Estonia
+
+| Shop | Per-pair allowance |
+| --- | --- |
+| [KICKZ](https://www.kickz.com/en/help-center/shipping/countries-and-delivery-fees) | €7.95 DHL |
+| [Overkill](https://www.overkillshop.com/pages/shipping) | €13 DHL |
+| [Ballzy](https://ballzy.eu/et/product/firth-sweater-i035388-1cxx-m-cnf) | €1.99, free above €50 |
+| [Sportland](https://sportland.ee/kkk/fast-delivery) | €2.99, free from €79 |
+| [Teamsport](https://www.teamsport.ee/ee/shipping-and-delivery/) | €2.95, free above €100 |
+| [Rademar](https://www.rademar.ee/tarne) | €2.90 SmartPosti |
+| [Reede](https://reede.ee/kohaletoimetamine) when enabled | €4, free above €50 |
+| [Weekend](https://www.weekend.ee/kohaletoimetamine) | Free above €49, lower prices require review |
+
+Regional allowances are described below. A higher configured per-pair delivery charge takes precedence. Confirm delivery timing, checkout totals and the bid before committing. The engine does not place orders or accept bids.
 
 Open **Sourcing board** from the dashboard, or go to `/sourcing`. The JSON endpoint is `/api/sourcing` behind the same access control. The worker replaces a single snapshot beside the database, e.g. `state.sourcing.json`. A stale snapshot is historical. Check each observation time, price, packaging, bid and exact size before acting.
 
@@ -23,7 +50,7 @@ Use the same database as the scanner for normal operation. `ARB_DB_PATH` selects
 
 Only the live scanner posts confirmed sell-now alerts to #monitor. A profitable web bid at an actively priced store stays on the sourcing board. New evidence can bring its next live check forward, subject to normal verification, limits and retry deadlines. The scanner owns restock and profit-change alerts. Cached bids never generate a second sourcing message for that offer.
 
-The separate `DISCORD_GHOST_WEBHOOK_URL` receives pickup inventory, stock changes, price risk and sourcing leads. These include discovery-only retailers, distinct supplier lots, conditional discounts and ask-only opportunities. A branch at the same store can alert when the size is unavailable online, it offers a lower cost, or more than one profitable exit is supported. Missing webhook credentials never redirect planning messages into #monitor.
+The separate `DISCORD_GHOST_WEBHOOK_URL` receives pickup inventory, stock changes, price risk and grouped additional pairs. If that webhook is missing or matches the main webhook, the worker keeps its results on the board and never redirects them into #monitor.
 
 The **Store map** tab shows all EU sizes observed at each approved branch on a rolling 24-hour basis. It rotates through catalog products and separately prioritizes existing listings and previously available sizes. Blank quantities mean the store only reports whether it has that size. The check time is the oldest size observation in the row. The displayed price is a web reference, so confirm the pickup price and condition.
 
@@ -44,7 +71,7 @@ The optional `sourcing.local.json` sits beside the database and is reread every 
 
 - `watch` contains exact manufacturer codes to resolve on both markets even before a shop stocks them. `discontinued` adds a tag and watches those codes too. The scanner joins exact SKU and size across its monitored catalogs. A chart supplies a search label only. An Alias-only size requires a retailer-published US size. No general EU conversion is guessed.
 - `promotions` accepts coupon, corporate, loyalty, clearance, gift_card and cashback scenarios. Set a timezone-aware start and end, eligible retailer, web/branch/both, sale/full/all and a fractional rate. Optional `skus`, `exclude`, `minimum_eur` and `cap_eur` narrow the offer. Each rule is evaluated separately for one unit. Stacking with the retailer's standing discount requires `stack_with_policy`. Delivery stays outside the discount. Cashback is conditional. No one-off Sportland sweep is carried forward.
-- `lots` accepts wholesale, deadstock, outlet, local, vinted and retailer offers from the operator. Supply a unique lot ID, exact SKU, size system (EU, US, USM or USW), size, all-in cost per pair including buyer fees, shipping and taxes, quantity, minimum, observation time, expiry and `new_good_box`. An HTTP(S) link is optional. Verify authenticity, condition and resale terms. The worker does not contact sellers or scrape private listings.
+- `lots` accepts wholesale, deadstock, outlet, local, vinted and retailer offers from the operator. Supply a unique lot ID, exact SKU, size system (EU, US, USM or USW), size, all-in cost per pair including buyer fees, shipping and taxes, quantity, minimum, observation time, expiry and `new_good_box`. An HTTP(S) link is optional. Verify authenticity, condition and resale terms. The worker does not contact sellers or access private accounts.
 - `depth` uses the exact key shown under market evidence. Only a recent EE book in the venue's currency with the same best price as the independent quote can add units. Both observations must be within five minutes. Aggregate repeated prices into one level. A count of all bids is insufficient. Supply `sales_72h` and `asks_ahead` only with actual same-size evidence.
 
 ## Coverage and research, 15 December 2026

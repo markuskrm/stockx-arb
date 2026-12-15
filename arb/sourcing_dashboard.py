@@ -47,6 +47,8 @@ td button{font-size:14px}.ticket{padding:15px}#ledger{margin:0}}
 <header><div><h1>Sourcing board</h1><p id="estimate"></p></div><div id="ledger"></div></header>
 <p id="note">Check the exact size, final cost and current bid before buying. Shelf signals do not reserve stock.</p>
 <p id="bulk"></p><small id="fresh"></small>
+<details id="reverse" hidden><summary>Reverse sourcing · last 24 hours</summary>
+<div id="checks"></div></details>
 <details id="review" hidden><summary>Wholesale and private listings for review</summary>
 <p>Seller prices only. These offers are excluded from profit and pair counts until verified.</p>
 <div id="leads"></div></details>
@@ -144,10 +146,16 @@ async function load(){
  $('error').textContent=stale?'Historical snapshot. The scanner has missed a refresh.':'';
  if(d.at===report?.at)return;
  report=d;$('time').textContent='Snapshot · '+stamp(d.at);
+ $('reverse').hidden=!d.reverse?.length;
+ $('checks').innerHTML=(d.reverse||[]).map(r=>'<section><strong>'+esc(r.sku)+'</strong> · '+stamp(r.at)+
+ ' · '+(r.active?'Watching':'Closed')+'<p>'+r.sizes.map(s=>esc(s.label)+' · '+
+ (s.ceiling != null?'Max landed '+money(s.ceiling):s.pending?'Awaiting fresh bid':'No live bid')+
+ ' · '+s.reserved+' reserved · '+s.extra+' extra').join('<br>')+'</p><small>'+
+ Object.entries(r.checked).map(([k,v])=>esc(k)+' '+esc(v)).join(' · ')+'</small></section>').join('');
  $('review').hidden=!d.leads?.length;
- $('leads').innerHTML=(d.leads||[]).map(r=>'<section><strong>'+link(r.url,r.source+' · '+r.name+' '+(r.sku||''))+
- '</strong> · '+esc(r.currency)+' '+Number(r.price).toFixed(2)+' per pair · Minimum '+Number(r.minimum)+
- '<p>'+Object.entries(r.sizes).map(([s,n])=>esc(s)+' × '+Number(n)).join(' · ')+'</p><small>'+
+ $('leads').innerHTML=(d.leads||[]).map(r=>'<section><strong>'+link(r.url,r.source+' · '+(r.name||'')+' '+(r.sku||''))+
+ '</strong>'+(r.price?' · '+esc(r.currency)+' '+Number(r.price).toFixed(2)+' per pair · Minimum '+Number(r.minimum):'')+
+ '<p>'+Object.entries(r.sizes||{}).map(([s,n])=>esc(s)+' × '+Number(n)).join(' · ')+'</p><small>'+
  esc(r.verify)+' · '+stamp(r.at)+'</small></section>').join('');
  $('estimate').textContent=pairs(d.estimate.units,'potential')+' · '+money(d.estimate.profit)+' estimated profit on '+money(d.estimate.capital)+' cost';
  $('fresh').textContent=pairs(d.fresh_web.units,'web')+' had stock and bids checked within 5 minutes of this snapshot · '+money(d.fresh_web.profit)+' estimated profit';

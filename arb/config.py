@@ -255,6 +255,7 @@ class InventoryConfig(BaseModel):
 class SourcingConfig(BaseModel):
     """Separate planning queue. None of its assumptions change live alert economics."""
     enabled: bool = False
+    reverse_enabled: bool = True
     min_profit_eur: float = Field(default=10, gt=0, allow_inf_nan=False)
     refresh_minutes: int = Field(default=5, ge=1)
     market_age_minutes: int = Field(default=360, ge=1, le=1440)
