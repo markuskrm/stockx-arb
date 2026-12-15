@@ -11,11 +11,11 @@ from arb.ghost_pilot_market import anchored_ask
 
 AT = datetime(2026, 11, 30, 10, tzinfo=timezone.utc)
 PAIR = dict(key="ballzy:a", pair="Test pair", sku="ABC-123", size="42",
-            market={"fetched_at": AT.isoformat()}, stockx_ask=159, alias_ask=None,
+            market={"fetched_at": AT.isoformat(), "highest_bid":145}, stockx_ask=159, alias_ask=None,
             url="https://ballzy.eu/et/product/test-pair", stockx_url="https://stockx.com/test-pair")
 PRICING = dict(profit=ProfitConfig().model_dump(), vat=VatConfig().model_dump(),
                alias=AliasConfig().model_dump(), minimum_profit=20, net_fx=.88)
-AVAILABLE = {"ballzy-lab": {"42"}, "ballzy-ulemiste": set(), "ballzy-ice-viru": set()}
+AVAILABLE = {"ballzy-lab": set(), "ballzy-ulemiste": {"42"}, "ballzy-ice-viru": set()}
 SOLD_OUT = {name: set() for name in AVAILABLE}
 
 
@@ -135,7 +135,8 @@ def test_pilot_accepts_positive_profit_below_the_old_roi_threshold():
 
 
 def test_refresh_checks_every_shortlisted_product(monkeypatch):
-    pairs = [dict(PAIR, key=f"ballzy:{i}", slug=f"pair-{i}") for i in range(15)]
+    pairs = [dict(PAIR, key=f"ballzy:{i}", sku=f"SKU{i}", slug=f"pair-{i}",
+                  url=f"https://ballzy.eu/et/product/pair-{i}") for i in range(15)]
 
     async def observe(_, slug, sizes=None):
         return AT.isoformat(), AVAILABLE, 99
@@ -145,17 +146,18 @@ def test_refresh_checks_every_shortlisted_product(monkeypatch):
     _, report = asyncio.run(ghost_inventory.refresh(
         {"candidates": pairs, "pricing": PRICING}, {}, []
     ))
-    assert len(report["rows"]) == 15
+    assert len(report["rows"]) == 3  # shortlisted per branch
+    assert len(report["stores"][0]["products"]) == 15
     assert report["coverage"]["ballzy"]["pickup_products_checked"] == 15
 
 
 def test_order_ranks_demand_ahead_of_profit(monkeypatch):
     pairs = [
-        dict(PAIR, key="ballzy:slow", slug="slow", stockx_ask=210,
+        dict(PAIR, key="ballzy:slow", sku="SLOW", slug="slow", stockx_ask=210,
              market={"fetched_at": AT.isoformat(), "highest_bid": 185}),
-        dict(PAIR, key="ballzy:close", slug="close", stockx_ask=159,
+        dict(PAIR, key="ballzy:close", sku="CLOSE", slug="close", stockx_ask=159,
              market={"fetched_at": AT.isoformat(), "highest_bid": 154}),
-        dict(PAIR, key="ballzy:sold", slug="sold", stockx_ask=159,
+        dict(PAIR, key="ballzy:sold", sku="SOLD", slug="sold", stockx_ask=159,
              market={"fetched_at": AT.isoformat(), "highest_bid": 145, "sales_72h": 3}),
     ]
 

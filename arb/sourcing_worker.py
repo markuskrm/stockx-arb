@@ -235,6 +235,10 @@ async def cycle(cfg, db=None, *, inputs=None, limit=0, previous=None, goat=None)
 
 async def run_sourcing(cfg, db, resolver, provider, goat, notifier=None):
     """Runs only in the full inventory scheduler. Shop and market errors are isolated."""
+    from .config import Secrets
+    from .notify import DiscordNotifier
+    destination = Secrets().ghost_destination() if notifier and cfg.sourcing.discord else None
+    planning = DiscordNotifier(destination) if destination else None
     async def catalog(name):
         while True:
             try:
@@ -253,7 +257,7 @@ async def run_sourcing(cfg, db, resolver, provider, goat, notifier=None):
                 report = await cycle(cfg, db, inputs=inputs, limit=cfg.sourcing.pickup_products,
                                      previous=previous, goat=goat)
                 await asyncio.to_thread(save_report, board_path(cfg), report)
-                sent = await deliver(cfg, db, report, notifier)
+                sent = await deliver(cfg, db, report, planning, monitor=notifier)
                 log.info("Sourcing published %d targets, %d Discord alerts delivered", len(report["rows"]), sent)
                 for row in report["rows"]:
                     if row["change"] and row["included"]:
@@ -266,8 +270,12 @@ async def run_sourcing(cfg, db, resolver, provider, goat, notifier=None):
             await asyncio.sleep(cfg.sourcing.refresh_minutes * 60)
 
     regions = [regional_loop(cfg, db, resolver), public_loop(db)] if cfg.sourcing.regional else []
-    await asyncio.gather(publish(), *regions, *(catalog(n) for n in set(cfg.sourcing.discovery_retailers)
-                                             if n in cfg.retailers and not cfg.retailers[n].enabled))
+    try:
+        await asyncio.gather(publish(), *regions, *(catalog(n) for n in set(cfg.sourcing.discovery_retailers)
+                                                 if n in cfg.retailers and not cfg.retailers[n].enabled))
+    finally:
+        if planning:
+            await planning.close()
 
 
 async def command(args):

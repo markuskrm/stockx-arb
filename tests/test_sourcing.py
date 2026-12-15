@@ -212,7 +212,7 @@ def test_ballzy_grouped_pickup_unknown_quantity_and_missing_price(setup):
     for price in (None, 79):
         board = prepare(cfg, Inputs())
         with patch("arb.sourcing.observe", new=AsyncMock(return_value=(
-                utcnow().isoformat(), {"ballzy-lab":{"42","45"}}, price))) as observe:
+                utcnow().isoformat(), {"ballzy-ulemiste":{"42","45"}}, price))) as observe:
             asyncio.run(check_pickups(board, db, 2))
             assert observe.await_count == 1
         report = board.report()

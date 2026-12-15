@@ -49,6 +49,11 @@ def opportunities(report, now, cfg):
             if not units and not asks:
                 continue
             kind = "Discount scenario" if o["promotion"] else "Bid lead" if units else "Ask opportunity"
+            if (units and not o["promotion"] and o["channel"] == "web"
+                    and recent(o["observed_at"], now, 5)
+                    and all(recent(markets[u["venue"]]["at"], now, 5) for u in units)):
+                kind = "Sell now"
+                asks = []  # keep the live bid channel free of listing scenarios
             lines = [f'{o["shop"]} · {o.get("location") or "online"} · €{o["cost"]:.2f} per pair']
             if o["channel"] == "branch":
                 lines.append("Shelf signal only. Check availability and the branch price.")
@@ -101,8 +106,8 @@ def opportunities(report, now, cfg):
             "\n".join(details))
 
 
-async def deliver(cfg, db, report, notifier):
-    if (not cfg.sourcing.discord or cfg.notifications.method != "discord" or not notifier
+async def deliver(cfg, db, report, notifier, *, monitor=None):
+    if (not cfg.sourcing.discord or cfg.notifications.method != "discord" or not (notifier or monitor)
             or cfg.alerts.max_per_scan <= 0
             or cfg.execution_country != "EE" or cfg.operator_profile_id):
         return 0
@@ -117,8 +122,16 @@ async def deliver(cfg, db, report, notifier):
         if old and old["state"] == state and cost >= old["cost"] and (
                 value <= old["value"] or value - old["value"] < cfg.alerts.re_alert_profit_delta_eur):
             continue
-        if not await notifier.send(text):
-            break  # retry on the next pass only if still a qualifying opportunity
+        destination = monitor if state[0] == "Sell now" else notifier
+        if not destination:
+            continue
+        if not await destination.send(text):
+            # One failed webhook must not block the other channel.
+            if destination is monitor:
+                monitor = None
+            else:
+                notifier = None
+            continue
         sent[key] = dict(state=state,value=value,cost=cost,at=utcnow().isoformat())
         db.kv_set(LEDGER,json.dumps(sent))
         count += 1

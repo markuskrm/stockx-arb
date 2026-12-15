@@ -98,15 +98,15 @@ def snapshot(path, tracked_keys=()):
         watch_ids = {}
         for row in db.execute("""
             SELECT retailer,url,product_id FROM retail_watch
-            WHERE retailer IN ('ballzy','sportland')
+            WHERE retailer IN ('ballzy','sportland','outlet_ee')
         """):
             watch_ids.setdefault((row["retailer"], row["url"]), set()).add(row["product_id"])
         variants = {}
         alias_cache = {}
         alias_by_style, alias_by_product = alias_matches(db, cutoff)
-        coverage = {retailer: Counter() for retailer in ("ballzy", "sportland")}
+        coverage = {retailer: Counter() for retailer in ("ballzy", "sportland", "outlet_ee")}
         for row in db.execute("""
-            SELECT * FROM retail_products WHERE retailer IN ('ballzy','sportland')
+            SELECT * FROM retail_products WHERE retailer IN ('ballzy','sportland','outlet_ee')
         """):
             stats = coverage[row["retailer"]]
             stats["catalog_products"] += 1
@@ -120,6 +120,8 @@ def snapshot(path, tracked_keys=()):
                        if pid in products and style_ids_match(row["style_code"], products[pid].style_id)}
             pid = next(iter(ids)) if len(ids) == 1 else None
             product = products.get(pid)
+            if product and not style_ids_match(row["style_code"], product.style_id, product.title):
+                pid = product = None
             goat = alias_by_product.get(pid)
             if goat is None or not style_ids_match(row["style_code"], goat.sku):
                 hits = alias_by_style.get(style, {})

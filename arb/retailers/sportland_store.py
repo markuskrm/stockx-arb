@@ -37,7 +37,7 @@ def _price(product):
     return max(prices, default=None)
 
 
-def parse_pickup(payload, slug, sku, *, include_shelf_signals=False):
+def parse_pickup(payload, slug, sku, *, include_shelf_signals=False, approved_only=False):
     """Map exact size to pickup branch names and the displayed EUR price."""
     if not isinstance(payload, dict) or payload.get("errors"):
         raise ValueError("Sportland pickup query failed")
@@ -81,6 +81,11 @@ def parse_pickup(payload, slug, sku, *, include_shelf_signals=False):
                     continue
                 if not source.get("city"):
                     continue
+                if approved_only:
+                    from ..ghost_stores import approved_source
+                    name = approved_source(code, name)
+                    if not name:
+                        continue
                 if isinstance(source["available_qty"], bool):
                     raise ValueError("Invalid Sportland quantity")
                 quantity = float(source["available_qty"])
@@ -97,7 +102,7 @@ def parse_pickup(payload, slug, sku, *, include_shelf_signals=False):
     return branches, amounts
 
 
-async def pickup_batch(fetcher, products, *, include_shelf_signals=False):
+async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approved_only=False, outlet=False):
     """One storefront request, verified independently for each requested SKU."""
     if not products or any(not _KEY.fullmatch(slug) for slug in products):
         raise ValueError("Invalid Sportland product URL key")
@@ -105,7 +110,8 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False):
     keys = ",".join(json.dumps(slug) for slug in products)
     query = (f"{{ products(filter: {{url_key: {{in: [{keys}]}}}}, pageSize: {len(products)}) "
              f"{{ items {{ {_PICKUP_FIELDS} }} }} }}")
-    url = "https://sportland.ee/graphql?query=" + quote(query)
+    host = "outlet.sportland.ee" if outlet else "sportland.ee"
+    url = f"https://{host}/graphql?query=" + quote(query)
     response = await fetcher.get_response(url)
     if response is None:
         raise ValueError("Sportland pickup request unavailable")
@@ -132,7 +138,7 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False):
         one = {"data": {"products": {"items": [by_slug[slug]]}}}
         try:
             results[slug] = observed_at.isoformat(), *parse_pickup(
-                one, slug, sku, include_shelf_signals=include_shelf_signals)
+                one, slug, sku, include_shelf_signals=include_shelf_signals, approved_only=approved_only)
         except ValueError:
             continue
     return results

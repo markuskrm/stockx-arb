@@ -18,6 +18,10 @@ PROVIDER = "//iam.googleapis.com/projects/952440193052/locations/global/workload
 ACCOUNT = "ghost-inventory-sheets@project-b201be86-19bc-4f72-bbd.iam.gserviceaccount.com"
 SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 TABS = {"Opportunities": 0, "My listings": 101, "Changes": 102, "Start here": 103}
+MAP_ID = 104
+MAP_TITLE = "Store map"
+MAP_HEADER = ["Pickup store", "Top EU sizes", "SKU", "Pair", "All observed EU sizes · × quantity",
+              "Web price €", "Stock at refresh", "Checked · Tallinn", "Retail page"]
 
 
 def _component(value):
@@ -74,6 +78,13 @@ class Sheets:
         grids = {entry["properties"]["title"]: entry["properties"] for entry in metadata["sheets"]}
         if any(grids.get(name, {}).get("sheetId") != number for name, number in TABS.items()):
             raise ValueError("Tracker tab IDs have changed")
+        self.map_rows = 0
+        if MAP_TITLE in grids:
+            if grids[MAP_TITLE]["sheetId"] != MAP_ID:
+                raise ValueError("Store map has a different identity")
+            self.map_rows = grids[MAP_TITLE]["gridProperties"]["rowCount"]
+        elif any(g["sheetId"] == MAP_ID for g in grids.values()):
+            raise ValueError("Store map ID is occupied")
         return [grids[name]["gridProperties"]["rowCount"] for name in TABS]
 
     def read_listings(self, grid_rows):
@@ -105,7 +116,51 @@ class Sheets:
                               [_date(report["at"])]]),
             _write(103, 9, 0, coverage),
         ])
+        if report.get("stores"):
+            requests.extend(map_requests(report["stores"], self.map_rows))
         self.request("POST", ":batchUpdate", json={"requests": requests})
+
+
+def map_requests(stores, grid_rows):
+    rows = [MAP_HEADER]
+    for shop in stores:
+        if not shop["products"]:
+            rows.append([shop["store"], None, None, "No confirmed observations yet"] + [None]*5)
+        for item in shop["products"]:
+            rows.append([shop["store"], ", ".join(item["picks"]) or None, item["sku"], item["pair"],
+                         item["sizes"], item["price"], item["status"], _date(item["at"]), item["url"]])
+    n = max(grid_rows, len(rows), 100)
+    width = len(MAP_HEADER)
+    requests = []
+    if not grid_rows:
+        requests.append({"addSheet":{"properties":{"sheetId":MAP_ID,"title":MAP_TITLE,"index":1,
+                         "gridProperties":{"rowCount":n,"columnCount":width,
+                                           "frozenRowCount":1,"frozenColumnCount":1}}}})
+        for i,pixels in enumerate((220,130,135,300,340,115,155,165,240)):
+            requests.append({"updateDimensionProperties":{
+                "range":{"sheetId":MAP_ID,"dimension":"COLUMNS","startIndex":i,"endIndex":i+1},
+                "properties":{"pixelSize":pixels},"fields":"pixelSize"}})
+        for area, fmt in (
+            ({"endRowIndex":1}, {"textFormat":{"bold":True},
+             "backgroundColor":{"red":.94,"green":.95,"blue":.96}}),
+            ({"startRowIndex":1,"startColumnIndex":1,"endColumnIndex":2},
+             {"textFormat":{"bold":True,"foregroundColor":{"red":.02,"green":.38,"blue":.29}}}),
+            ({"startRowIndex":1,"startColumnIndex":5,"endColumnIndex":6},
+             {"numberFormat":{"type":"NUMBER","pattern":"0.00"}}),
+        ):
+            requests.append({"repeatCell":{"range":{"sheetId":MAP_ID,**area},
+                "cell":{"userEnteredFormat":fmt},"fields":"userEnteredFormat"}})
+        requests.append({"setBasicFilter":{"filter":{"range":{"sheetId":MAP_ID,"startRowIndex":0,
+                         "startColumnIndex":0,"endColumnIndex":width}}}})
+    elif n > grid_rows:
+        requests.append({"appendDimension":{"sheetId":MAP_ID,"dimension":"ROWS","length":n-grid_rows}})
+    requests.append(_write(MAP_ID, 0, 0, rows, height=n, width=width))
+    requests.append({"repeatCell":{"range":{"sheetId":MAP_ID,"endRowIndex":len(rows)},
+                     "cell":{"userEnteredFormat":{"wrapStrategy":"WRAP","verticalAlignment":"MIDDLE"}},
+                     "fields":"userEnteredFormat.wrapStrategy,userEnteredFormat.verticalAlignment"}})
+    requests.append({"autoResizeDimensions":{"dimensions":{"sheetId":MAP_ID,"dimension":"ROWS",
+                     "startIndex":0,"endIndex":len(rows)}}})
+    return requests
 
 
 def _date(value):

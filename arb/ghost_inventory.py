@@ -14,7 +14,9 @@ from .config import AliasConfig, ProfitConfig, VatConfig
 from .models import utcnow
 from .profit import alias_breakdown, breakdown
 from .retailers.ballzy import BallzyScraper
-from .retailers.ballzy_store import BRANCHES, branch_availability
+from .retailers.ballzy_store import branch_availability
+from .ghost_stores import (BALLZY as BRANCHES, catalog_batch, choose_rows, normalize_branches,
+                           recent_map, size_order, store_map, update_map)
 from .retailers.base import PoliteFetcher
 from .retailers.sportland_store import pickup_batch
 
@@ -69,7 +71,8 @@ async def observe(fetcher, slug, sizes=None):
 def exact_stock(size, branches, stock_at, now, retailer="ballzy"):
     if not fresh(stock_at, now, STOCK_TTL):
         return "unknown", []
-    if retailer == "sportland":
+    if retailer in ("sportland", "outlet_ee"):
+        branches = normalize_branches(retailer, branches)
         quantities = branches.get(size)
         if quantities is None:
             return "unknown", []
@@ -120,7 +123,13 @@ def sale_evidence(candidate, venue, ask, now):
         notes.append(f"top bid at {bid_ratio:.0%} of ask")
     elif sale_ratio and not sale_note:
         notes.append(f"last sale at {sale_ratio:.0%} of ask")
-    return (sales, bid_ratio, sale_ratio, depth), ", ".join(notes) or "limited demand data"
+    recency = 0
+    if venue == "Alias" and last and fresh(sold_at, now, timedelta(days=30)):
+        days = (now - datetime.fromisoformat(sold_at)).days
+        recency = 30 - days
+        if not sale_note:
+            notes.append(f"last sale {days} days ago")
+    return (sales, bid_ratio, recency, sale_ratio, depth), ", ".join(notes) or "limited demand data"
 
 
 def index_listings(controls):
@@ -145,7 +154,8 @@ def evolve(candidate, old, facts, listed, pricing, now):
     stock_at, by_branch, retail = facts
     key, pair, sku, size = (candidate[k] for k in ("key", "pair", "sku", "size"))
     retailer = candidate.get("retailer", "ballzy")
-    store_name = "Sportland" if retailer == "sportland" else "Ballzy"
+    store_name = {"sportland": "Sportland", "outlet_ee": "Sportland Outlet"}.get(retailer, "Ballzy")
+    by_branch = normalize_branches(retailer, by_branch)
     stock, branches = exact_stock(size, by_branch, stock_at, now, retailer)
     before = old.get("retail")
     now_text = now.isoformat()
@@ -205,9 +215,11 @@ def evolve(candidate, old, facts, listed, pricing, now):
         if len(listed) > 1:
             notes.append("Verify that two pairs are available for two listings.")
     elif available_venues:
-        best = max(available_venues, key=lambda item: item[1].profit)[0]
+        best = max(available_venues, key=lambda item: (
+            sale_evidence(candidate, item[0], x if item[0]=="StockX" else a, now)[0],
+            item[1].profit))[0]
         same_branch_qty = (max(by_branch.get(size, {}).values(), default=0)
-                           if retailer == "sportland" else 0)
+                           if retailer in ("sportland", "outlet_ee") else 0)
         if len(available_venues) == 2 and same_branch_qty >= 2:
             action = "LIST BOTH"
             notes.append("Two units reported at one Sportland branch. Use one unit per listing.")
@@ -237,7 +249,7 @@ def evolve(candidate, old, facts, listed, pricing, now):
            stock_at, stockx_at, alias_at, " ".join(notes), candidate["url"],
            candidate["stockx_url"], candidate.get("alias_url"), key, store_name,
            action.removeprefix("LIST ") if action.startswith("LIST ") else None]
-    state = dict(candidate=candidate, action=action, stock=stock, sale_rank=sale_rank,
+    state = dict(candidate=candidate, action=action, stock=stock, sale_rank=sale_rank, branches=branches,
                  last_stock=stock if stock != "unknown" else last_stock,
                  retail=retail if retail is not None else before, previous_retail=row[6],
                  risks=list(risks) if retail is not None else old.get("risks", []))
@@ -259,12 +271,15 @@ def pickup_alerts(row, old, item, events, now):
             event["notify"] = True
             event["cells"][5] += f" {row[21]} {branches} {row[17]}"
     if listing and action != last:
-        detail = [f"{row[21]} {branches} · €{price:.2f} online. Verify pickup and price.",
+        detail = [f"{branches} · €{price:.2f} online. Verify pickup and price.",
                   "Possible ask only. Sale is not guaranteed."]
         for venue, currency, ask, profit in (("StockX", "€", row[7], row[8]),
                                                ("Alias", "$", row[10], row[11])):
             if ask and row[22] in (venue, "BOTH"):
                 detail.append(f"{venue} {currency}{ask:g} → estimated €{profit:+.2f}")
+        detail.append(row[16])
+        for shop, labels in item.get("size_run", {}).items():
+            detail.append(f"{shop} · all observed EU sizes {', '.join(labels)}")
         detail.append(row[17])
         at = now.isoformat()
         key = row[20]
@@ -277,7 +292,7 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
     tracked = previous.get("tracked", {})
     listed = index_listings(controls)
     current = {pair["key"]: pair for pair in market["candidates"]}
-    targets = {"ballzy": {}, "sportland": {}}
+    targets = {"ballzy": {}, "sportland": {}, "outlet_ee": {}}
     # Keep watching listed and formerly available sizes even when a market
     # quote expires. Do not use old quote data to create an opportunity.
     for key, item in tracked.items():
@@ -285,6 +300,7 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
             current.setdefault(key, dict(item["candidate"], stockx_ask=None, alias_ask=None))
     for pair in current.values():
         targets[pair.get("retailer", "ballzy")].setdefault(pair["slug"], []).append(pair)
+    cursor = catalog_batch(retail_db, previous, targets)
     fetcher = PoliteFetcher(2.5, db=retail_db)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + pickup_budget if pickup_budget is not None else None
@@ -295,11 +311,13 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
     async def check_ballzy():
         def priority(entry):
             _, pairs = entry
+            if pairs[0].get("catalog_only"):
+                return (1, "", 0)
             keys = [pair["key"] for pair in pairs]
             already_watched = any(key in listed or tracked.get(key, {}).get("last_stock") == "available"
                                   for key in keys)
             last_checked = min(tracked.get(key, {}).get("attempted_at", "") for key in keys)
-            return (not already_watched, last_checked)
+            return (0 if already_watched else 2, last_checked, -max(p.get("profit", 0) for p in pairs))
 
         results = {}
         for slug, pairs in sorted(targets["ballzy"].items(), key=priority):
@@ -308,19 +326,21 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
                 break
             try:
                 results[slug] = await asyncio.wait_for(
-                    observe(fetcher, slug, {pair["size"] for pair in pairs}), timeout)
+                    observe(fetcher, slug, None if pairs[0].get("catalog_only") else
+                            {pair["size"] for pair in pairs}), timeout)
             except TimeoutError:
                 results[slug] = None, {}, None
                 break
         return results
 
-    async def check_sportland():
+    async def check_sportland(shop):
         results = {}
-        products = [(slug, pairs[0]["sku"]) for slug, pairs in targets["sportland"].items()]
+        products = [(slug, pairs[0]["sku"]) for slug, pairs in targets[shop].items()]
         for offset in range(0, len(products), 12):
             try:
                 batch = dict(products[offset:offset + 12])
-                results.update(await asyncio.wait_for(pickup_batch(fetcher, batch), remaining()))
+                results.update(await asyncio.wait_for(pickup_batch(
+                    fetcher, batch, approved_only=True, outlet=shop=="outlet_ee"), remaining()))
             except TimeoutError:
                 break
             except (KeyError, TypeError, ValueError, OverflowError):
@@ -328,43 +348,68 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
         return results
 
     try:
-        ballzy, sportland = await asyncio.gather(check_ballzy(), check_sportland())
+        ballzy, sportland, outlet = await asyncio.gather(
+            check_ballzy(), check_sportland("sportland"), check_sportland("outlet_ee"))
     finally:
         await fetcher.close()
     now = utcnow()
     changes = list(previous.get("changes", []))
-    rows, state = [], {}
+    rows, state, updates = [], {}, {}
+    records = recent_map(previous, now)
     coverage = market.get("coverage", {})
-    for retailer, observations in (("ballzy", ballzy), ("sportland", sportland)):
+    for retailer, observations in (("ballzy", ballzy), ("sportland", sportland), ("outlet_ee", outlet)):
         stats = coverage.setdefault(retailer, {})
-        stats["pickup_products_checked"] = len(observations) if retailer == "ballzy" else len(targets[retailer])
+        stats["pickup_products_checked"] = len(observations)
         stats["exact_sizes_checked"] = 0
         stats["exact_sizes_unknown"] = 0
         for slug, pairs in targets[retailer].items():
             stock_at, branches, price = observations.get(
-                slug, (None, {}, {} if retailer == "sportland" else None))
+                slug, (None, {}, {} if retailer != "ballzy" else None))
+            if fresh(stock_at, now, STOCK_TTL):
+                update_map(records, pairs[0], stock_at, branches, price)
+            else:
+                price = None if retailer == "ballzy" else {}
+            if pairs[0].get("catalog_only"):
+                continue
             for pair in pairs:
                 key = pair["key"]
-                retail = price.get(pair["size"]) if retailer == "sportland" else price
-                if retailer == "sportland" and not fresh(stock_at, now, STOCK_TTL):
-                    retail = None
-                row, item, events = evolve(pair, tracked.get(key, {}), (stock_at, branches, retail),
+                retail = price.get(pair["size"]) if retailer != "ballzy" else price
+                old = tracked.get(key, {})
+                if "branches" not in old and key not in listed:
+                    # Pre-allowlist records could have been available only at an excluded store.
+                    old = {}
+                row, item, events = evolve(pair, old, (stock_at, branches, retail),
                                            listed.get(key, {}), market["pricing"], now)
-                pickup_alerts(row, tracked.get(key, {}), item, events, now)
+                updates[key] = (row, old, events)
                 item["attempted_at"] = (now.isoformat() if slug in observations
                                         else tracked.get(key, {}).get("attempted_at", ""))
                 # Keep watch and delist states in the ledger. The sheet is
                 # reserved for profitable, currently available new asks.
                 if row[0].startswith("LIST "):
                     rows.append(row)
-                stats["exact_sizes_checked"] += retailer == "sportland" or slug in observations
+                stats["exact_sizes_checked"] += slug in observations
                 stats["exact_sizes_unknown"] += item["stock"] == "unknown"
                 state[key] = item
-                changes.extend(events)
     rows.sort(key=lambda row: (
         *(-metric for metric in state[row[20]]["sale_rank"]),
         -max(row[8] or 0, row[11] or 0), row[2], row[3],
     ))
+    selected = choose_rows(rows, state)
+    rows = [r for r in rows if r[20] in selected]
+    order = [row[20] for row in rows] + [k for k in updates if k not in selected]
+    for key in order:
+        row, old, events = updates[key]
+        item = state[key]
+        if key in selected:
+            stock = records.get(row[17], {}).get("shops", {})
+            item["size_run"] = {shop: sorted([s for s,v in stock.get(shop, {}).items()
+                                              if fresh(v["at"], now, STOCK_TTL)], key=size_order)
+                                for shop in item["branches"]}
+            row[16] += " Shortlisted at " + ", ".join(selected[key]) + "."
+        elif row[0].startswith("LIST "):
+            item["action"] = row[0] = "WATCH"
+        pickup_alerts(row, old, item, events, now)
+        changes.extend(events)
     for event in changes:
         key = event.get("opportunity")
         if key and event["notify"] and not event["delivered"] and (
@@ -374,8 +419,9 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
             if key in state and not any(e.get("opportunity") == key and e["notify"]
                                         and not e["delivered"] for e in changes):
                 state[key]["last_list_action"] = None
-    return {"tracked": state, "changes": changes}, {
+    return {"tracked": state, "changes": changes, "inventory": records, "catalog_cursor": cursor}, {
         "at": now.isoformat(), "rows": rows,
+        "stores": store_map(records, rows, selected, now),
         "coverage": coverage,
         "changes": [event["cells"] for event in changes[-100:]][::-1],
         "pending": [event for event in changes if event["notify"] and not event["delivered"]],

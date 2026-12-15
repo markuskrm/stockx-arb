@@ -39,7 +39,11 @@ class GhostWorker:
                    if event["notify"] and not event["delivered"]]
         if not pending:
             return 0
-        notifier = DiscordNotifier(Secrets())
+        destination = Secrets().ghost_destination()
+        if destination is None:
+            log.warning("Dedicated Discord destination missing, pickup alerts retained")
+            return 0
+        notifier = DiscordNotifier(destination)
         delivered = 0
         try:
             for event in pending:
@@ -82,7 +86,7 @@ class GhostWorker:
         finally:
             retail_db.close()
         save(self.state, state)
-        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage")}
+        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage", "stores")}
         save(self.board, visible)
         delivered = await self.deliver(state)
         published = False

@@ -146,7 +146,7 @@ class DiscordNotifier(Notifier):
                     "allowed_mentions": {"parse": []},
                 })
             except httpx.HTTPError as e:
-                log.error("Discord send failed (network): %s", e)
+                log.error("Discord send failed (network): %s", type(e).__name__)
                 return False
             if resp.status_code in (200, 204):
                 return True
@@ -155,8 +155,7 @@ class DiscordNotifier(Notifier):
                 log.warning("Discord rate limited; retrying in %.1fs", delay)
                 await asyncio.sleep(delay)
                 continue
-            log.error("Discord send failed: %s %s",
-                      resp.status_code, resp.text[:300])
+            log.error("Discord send failed with HTTP %s", resp.status_code)
             return False
         return False
 

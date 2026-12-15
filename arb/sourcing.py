@@ -15,7 +15,7 @@ from .inventory_store import digest
 from .matching import normalize_style_code
 from .models import RetailSize, StockXVariant, utcnow
 from .retail import apply_policy, valid_price
-from .retailers.ballzy_store import BRANCHES
+from .ghost_stores import BALLZY as BRANCHES
 from .retailers.base import PoliteFetcher
 from .retailers.sportland_store import pickup_batch
 from .scanner import _product_from_row
@@ -343,7 +343,7 @@ async def check_pickups(board, db, limit, cursor=0):
         try:
             if shop == "sportland":
                 keys = {slug: items[0][3].style_code for slug, items in group.items()}
-                result = await pickup_batch(fetcher, keys, include_shelf_signals=True)
+                result = await pickup_batch(fetcher, keys, include_shelf_signals=True, approved_only=True)
                 for slug, entries in group.items():
                     board.branches(entries, *result.get(slug, (None, {}, {})))
             else:

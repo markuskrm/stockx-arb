@@ -28,6 +28,7 @@ class Secrets(BaseSettings):
     stockx_client_secret: str = ""
     stockx_refresh_token: str = ""
     discord_webhook_url: str = ""
+    discord_ghost_webhook_url: str = Field(default="", repr=False)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     packet_api_key: str = ""
@@ -49,6 +50,17 @@ class Secrets(BaseSettings):
     @property
     def discord_configured(self) -> bool:
         return self.discord_webhook_url.startswith("https://discord.com/api/webhooks/")
+
+    def ghost_destination(self):
+        """Only a separate Discord webhook may receive pickup and planning alerts."""
+        import re
+        url = self.discord_ghost_webhook_url.strip()
+        pattern = r"https://discord\.com/api/webhooks/(\d+)/[A-Za-z0-9._-]+"
+        match = re.fullmatch(pattern, url)
+        main = re.match(pattern, self.discord_webhook_url.strip())
+        if not match or (main and match[1] == main[1]):
+            return None
+        return self.model_copy(update={"discord_webhook_url": url})
 
 
 class ProfitConfig(BaseModel):

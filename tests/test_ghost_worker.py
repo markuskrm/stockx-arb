@@ -51,6 +51,7 @@ def test_outbox_records_success_and_retries_failed_delivery(tmp_path, monkeypatc
               for kind in ('STOCK LOST', 'PRICE RISK')]
     save(instance.state, {'changes': events})
     monkeypatch.setattr(ghost_worker, 'DiscordNotifier', Discord)
+    monkeypatch.setenv("DISCORD_GHOST_WEBHOOK_URL", "https://discord.com/api/webhooks/1234/ghost")
     assert asyncio.run(instance.deliver({'changes': events})) == 1
     assert [event['delivered'] for event in load(instance.state, {})['changes']] == [True, False]
     assert asyncio.run(instance.deliver({'changes': events})) == 0

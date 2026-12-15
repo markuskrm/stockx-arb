@@ -21,6 +21,12 @@ Use the same database as the scanner for normal operation. `ARB_DB_PATH` selects
 
 ## Read the board
 
+The primary Discord webhook is for sell-now alerts. A separate `DISCORD_GHOST_WEBHOOK_URL` receives pickup inventory, stock changes, price risk and conditional sourcing alerts. Missing or reused webhook credentials never redirect these messages into the primary channel. Web stock with a verified bid and both observations within five minutes can use the sell-now channel.
+
+The **Store map** tab shows all EU sizes observed at each approved branch on a rolling 24-hour basis. It rotates through catalog products and separately prioritizes existing listings and previously available sizes. Blank quantities mean the store only reports whether it has that size. The check time is the oldest size observation in the row. The displayed price is a web reference, so confirm the pickup price and condition.
+
+**Opportunities** selects up to three profitable size recommendations per store. Recent sales lead the ranking, then bid proximity, sale recency, sale price and depth, with profit breaking ties. A size seen at several stores can be recommended only once per store. Both venues require two units at one store. Unknown observations cannot trigger a delist. Enter actual listings manually in **My listings**. The scanner never places a marketplace listing.
+
 - **Bid matches** show the best qualifying source plan for the size. Each venue contributes one top bid at most unless fresh, corroborated depth is supplied. Unknown stock count limits planning to one pair total. Only one source plan per size contributes to estimated profit. An alternate source may refer to the same physical pair.
 - **Discount scenarios** need separate verification. **Ask only** requires a competitive price anchored to a same-size bid or sale. Ask prices are alternatives and never add to bid totals. The timing estimate uses three days times the queue ahead plus planned units, divided by observed 72-hour sales. Missing demand or queue data leaves timing unknown.
 - **Over ceiling** shows stock that has yet to meet the floor or lot minimum. **Find stock** means that the board has a target but lacks verified web stock or a priced supply signal. Missing responses remain unknown. A branch count may coexist with a web sellout. It does not guarantee pickup, price, box condition or reservation.
