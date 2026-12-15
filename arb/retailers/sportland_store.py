@@ -102,7 +102,8 @@ def parse_pickup(payload, slug, sku, *, include_shelf_signals=False, approved_on
     return branches, amounts
 
 
-async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approved_only=False, outlet=False):
+async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approved_only=False,
+                       outlet=False, research=None):
     """One storefront request, verified independently for each requested SKU."""
     if not products or any(not _KEY.fullmatch(slug) for slug in products):
         raise ValueError("Invalid Sportland product URL key")
@@ -139,6 +140,8 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approv
         try:
             results[slug] = observed_at.isoformat(), *parse_pickup(
                 one, slug, sku, include_shelf_signals=include_shelf_signals, approved_only=approved_only)
+            if research is not None:
+                research[slug] = observed_at.isoformat(), *parse_pickup(one, slug, sku)
         except ValueError:
             continue
     return results

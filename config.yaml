@@ -201,6 +201,15 @@ notifications:
   method: discord                 # discord | telegram | console
                                   # --dry-run always overrides to console
 
+ghost:
+  collection_eur: 7
+  risk_eur: 3
+  min_net_eur: 0
+  min_score: 45
+  market_minutes: 180
+  rademar_products: 5
+  stockx_read: true  # reconciliation only, no listing writes
+
 sourcing:
   enabled: true
   regional: true

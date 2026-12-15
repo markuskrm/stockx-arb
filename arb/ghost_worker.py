@@ -11,7 +11,11 @@ import httpx
 
 from .config import Secrets
 from .db import Database
-from .ghost_inventory import load, refresh, save
+from .ghost_inventory import index_listings, load, refresh, save
+from .ghost_pricing import Inputs
+from .ghost_account import reconcile
+from .ghost_shadow import watch_keys
+from .models import utcnow
 from .ghost_pilot_market import snapshot
 from .ghost_sheets import SHEET_URL, Sheets
 from .ghost_stocklist import sync_card
@@ -78,8 +82,11 @@ class GhostWorker:
         # Persist the latest approved market input so watched stock can still be
         # rechecked if the main scanner's SQLite cache has a temporary outage.
         market_path = self.directory / "market.json"
+        controls = load(self.controls, [])
+        watched = watch_keys(previous.get("shadow", {}), index_listings(controls), utcnow())
+        watched.update(previous.get("tracked", {}))
         try:
-            market = await asyncio.to_thread(snapshot, self.database, previous.get("tracked", {}))
+            market = await asyncio.to_thread(snapshot, self.database, watched)
             save(market_path, market)
         except Exception as error:
             log.warning("Ghost inventory market cache unavailable (%s)", type(error).__name__)
@@ -87,14 +94,20 @@ class GhostWorker:
             if market is None:
                 raise
 
+        try:
+            inputs = Inputs.model_validate(load(self.directory / "evidence.json", {}))
+        except (ValueError, OSError):
+            log.warning("Invalid Ghost evidence file, ignoring optional inputs")
+            inputs = Inputs()
         retail_db = Database(self.database)
         try:
-            state, report = await refresh(market, previous, load(self.controls, []),
+            market["account"] = await reconcile(retail_db, market.get("ghost", {}).get("stockx_read"))
+            state, report = await refresh(market, previous, controls, inputs=inputs,
                                           retail_db=retail_db, pickup_budget=200)
         finally:
             retail_db.close()
         save(self.state, state)
-        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage", "stores", "listed")}
+        visible = {key: report[key] for key in ("at", "rows", "changes", "coverage", "stores", "listed", "shadow")}
         save(self.board, visible)
         delivered = await self.deliver(state, report)
         published = False
@@ -134,6 +147,11 @@ class GhostWorker:
                     return
 
     def serve(self):
+        # Contended retailer semaphores must stay on the same event loop across cycles.
+        with asyncio.Runner() as runner:
+            self._serve(runner)
+
+    def _serve(self, runner):
         next_check = 0.0
         while not self.stopping.wait(1):
             if not (self.scanner_marker.exists() and self.enabled.exists()):
@@ -144,7 +162,7 @@ class GhostWorker:
                 continue
             next_check = now + INTERVAL
             try:
-                asyncio.run(self.scan_with_retry())
+                runner.run(self.scan_with_retry())
             except Exception as error:
                 log.error("Ghost inventory refresh failed (%s)", getattr(error, "sqlite_errorname", type(error).__name__))
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import sys
 from collections import Counter
@@ -18,6 +19,11 @@ from arb.models import GoatProduct, MarketData, RetailSize, StockXProduct, Stock
 from arb.profit import alias_breakdown, breakdown
 from arb.retail import apply_policy, valid_price
 from arb.scanner import _match_retail_size, _product_from_row
+from arb.inventory_store import digest
+
+
+PICKUP = ("ballzy", "sportland", "outlet_ee", "rademar")
+WEB = ("teamsport", "reede")
 
 
 def alias_market(db, goat, now):
@@ -77,15 +83,25 @@ def snapshot(path, tracked_keys=()):
         net_fx = None
         if fx:
             rate, at = fx[0].split("|", 1)
-            if timedelta(0) <= now - datetime.fromisoformat(at) <= timedelta(hours=24):
+            if (timedelta(0) <= now - datetime.fromisoformat(at) <= timedelta(hours=24)
+                    and math.isfinite(float(rate)) and float(rate) > 0):
                 net_fx = float(rate) * (1 - cfg.goat.fx_spread_pct)
         market = {}
         for row in db.execute("""
             SELECT variant_id,product_id,data_json FROM market_snapshots
-            WHERE fetched_at>=? AND json_extract(data_json,'$.lowest_ask')>0
+            WHERE fetched_at>=? AND json_valid(data_json)
+              AND (json_extract(data_json,'$.lowest_ask')>0 OR json_extract(data_json,'$.highest_bid')>0)
         """, (cutoff,)):
-            market.setdefault(row["product_id"], {})[row["variant_id"]] = (
-                MarketData.model_validate_json(row["data_json"]))
+            try:
+                md = MarketData.model_validate_json(row["data_json"])
+                if (md.variant_id == row["variant_id"] and md.currency == "EUR"
+                        and "fetched_at" in md.model_fields_set
+                        and timedelta() <= now - md.fetched_at <= timedelta(hours=6)
+                        and all(x is None or math.isfinite(x) and x >= 0
+                                for x in (md.lowest_ask, md.highest_bid, md.last_sale))):
+                    market.setdefault(row["product_id"], {})[row["variant_id"]] = md
+            except (TypeError, ValueError):
+                continue
         products, by_style = {}, {}
         for row in db.execute("""
             SELECT product_json, confidence FROM stockx_products
@@ -95,19 +111,26 @@ def snapshot(path, tracked_keys=()):
             products[p.product_id] = p
             if p.style_id:
                 by_style.setdefault(normalize_style_code(p.style_id), set()).add(p.product_id)
+        shops = json.dumps(PICKUP + WEB)
         watch_ids = {}
         for row in db.execute("""
             SELECT retailer,url,product_id FROM retail_watch
-            WHERE retailer IN ('ballzy','sportland','outlet_ee')
-        """):
+            WHERE retailer IN (SELECT value FROM json_each(?))
+        """, (shops,)):
             watch_ids.setdefault((row["retailer"], row["url"]), set()).add(row["product_id"])
         variants = {}
         alias_cache = {}
         alias_by_style, alias_by_product = alias_matches(db, cutoff)
-        coverage = {retailer: Counter() for retailer in ("ballzy", "sportland", "outlet_ee")}
+        coverage = {retailer: Counter() for retailer in PICKUP + WEB}
+        verified = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_state'").fetchone():
+            verified = {(r[0], r[1]): (r[2], r[3]) for r in db.execute("""
+                SELECT retailer,url,stock_checked_at,stock_hash FROM inventory_state
+                WHERE retailer IN ('teamsport','reede') AND NOT coalesce(length(stock_error),0)
+                  AND stock_checked_at>=?""", (cutoff,))}
         for row in db.execute("""
-            SELECT * FROM retail_products WHERE retailer IN ('ballzy','sportland','outlet_ee')
-        """):
+            SELECT * FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))
+        """, (shops,)):
             stats = coverage[row["retailer"]]
             stats["catalog_products"] += 1
             if not row["style_code"] or not row["price"]:
@@ -147,16 +170,26 @@ def snapshot(path, tracked_keys=()):
                     if result[0]
                 ]
             pair = apply_policy(_product_from_row(dict(row)), cfg)
-            sizes = {size.label: size for size in pair.sizes if size.system == "EU"}
+            if (pair.retailer != row["retailer"] or pair.url != row["url"]
+                    or normalize_style_code(pair.style_code or "") != style):
+                continue
+            web = pair.retailer in WEB
+            web_at, stock_hash = verified.get((pair.retailer, pair.url), (None, None))
+            if web and (not web_at or digest(pair) != stock_hash):
+                stats["unverified_web"] += 1
+                continue
+            sizes = {(s.system, s.label): s for s in pair.sizes
+                     if (s.system in ("EU", "US") and s.in_stock is True and pair.in_stock
+                         if web else s.system == "EU")}
             # The online catalog can omit sizes that are still on a store shelf.
             # A candidate inferred from a size chart still needs the retailer's
             # exact EU label in its physical pickup feed before publication.
-            for variant in variants[pid]:
+            for variant in ([] if web else variants[pid]):
                 eu = (variant.conversions.get("eu") or variant.conversions.get("eu w")
                       or variant.conversions.get("eu m"))
                 if eu:
                     label = eu.removeprefix("EU ").strip()
-                    sizes.setdefault(label, RetailSize(label=label, system="EU"))
+                    sizes.setdefault(("EU", label), RetailSize(label=label, system="EU"))
             seen_variants = set()
             for size in sizes.values():
                 variant, confidence = _match_retail_size(size, variants[pid])
@@ -181,7 +214,7 @@ def snapshot(path, tracked_keys=()):
                 stats["exact_sizes_screened"] += 1
                 quote = stockx_quotes.get(variant.variant_id) if variant else None
                 exact = pair.for_size(size)
-                if not valid_price(exact, cfg):
+                if not valid_price(exact, cfg, product.retail_price if product else None):
                     continue
                 alias_raw = alias_quote.raw if alias_quote is not None else {}
                 alias_low = positive_cents(alias_raw.get("lowest_price_cents"))
@@ -189,7 +222,8 @@ def snapshot(path, tracked_keys=()):
                 alias_last = alias_last_at = None
                 try:
                     sold_at = datetime.fromisoformat(alias_raw.get("last_sold_at", ""))
-                    if timedelta(0) <= now - sold_at <= timedelta(days=30):
+                    if (timedelta(0) <= now - sold_at <= timedelta(days=30)
+                            and sold_at <= datetime.fromisoformat(alias_at)):
                         alias_last = positive_cents(alias_raw.get("last_sold_price_cents"))
                         alias_last_at = sold_at.isoformat() if alias_last else None
                 except (ValueError, TypeError):
@@ -206,6 +240,9 @@ def snapshot(path, tracked_keys=()):
                 if not viable and key not in tracked_keys:
                     continue
                 entry = dict(key=key, retailer=pair.retailer, sku=pair.style_code,
+                             system=size.system, web_at=web_at, web_price=exact.price,
+                             stockx_id=variant.variant_id if variant else None,
+                             alias_id=goat.product_id + ":" + alias_quote.size if alias_quote else None,
                              pair=pair.name, size=size.label,
                              url=pair.url, slug=pair.url.split("?")[0].rstrip("/").split("/")[-1],
                              cost=exact.landed_cost, product_id=pid, variant_id=variant_id,
@@ -228,6 +265,7 @@ def snapshot(path, tracked_keys=()):
                 alias_fields.update(item.keys())
         values = sorted(candidates.values(), key=lambda x: x["roi"], reverse=True)
         return {"at": now.isoformat(), "candidates": values, "coverage": coverage,
+            "ghost": cfg.ghost.model_dump(), "fx_at": at if net_fx else None,
             "alias_fields": alias_fields,
             "pricing": {"profit": cfg.profit.model_dump(), "vat": cfg.vat.model_dump(), "net_fx": net_fx,
                         "alias": cfg.alias.model_dump(), "minimum_profit": 0}}

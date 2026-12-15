@@ -19,6 +19,8 @@ from .ghost_stores import (BALLZY as BRANCHES, catalog_batch, choose_rows, norma
                            recent_map, size_order, store_map, update_map)
 from .retailers.base import PoliteFetcher
 from .retailers.sportland_store import pickup_batch
+from .ghost_sources import rademar_batch
+from .ghost_shadow import simulate, watch_keys
 
 STOCK_TTL = timedelta(minutes=5)
 MARKET_TTL = timedelta(hours=6)
@@ -186,8 +188,10 @@ def evolve(candidate, old, facts, listed, pricing, now):
         profit = pnl(venue, ask, retail, pricing)
         if profit is None:
             unpriced.append(venue)
-        elif not meets_floor(profit, floor):
-            risks[venue] = f"{venue} current ask nets €{profit.profit:+.2f}/pair"
+        elif (not meets_floor(profit, floor) or
+              round(profit.profit - pricing.get("local_cost", 0), 2) < max(.01, pricing.get("net_floor", 0))):
+            value = profit.profit - pricing.get("local_cost", 0)
+            risks[venue] = f"{venue} current ask nets €{value:+.2f}/pair"
     if risks and (set(risks) - set(old.get("risks", ())) or
                   (retail is not None and before is not None and retail > before)):
         event("PRICE RISK", "Reprice or delist. " + "; ".join(risks.values()), True)
@@ -288,16 +292,27 @@ def pickup_alerts(row, old, item, events, now):
                            notify=True, delivered=False, opportunity=key))
 
 
-async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=None):
+async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=None, inputs=None):
     tracked = previous.get("tracked", {})
     listed = index_listings(controls)
+    shadow = previous.get("shadow", {})
+    urgent = watch_keys(shadow, listed, utcnow())
+    policy = market.get("ghost", {})
+    pricing = dict(market["pricing"], local_cost=policy.get("collection_eur", 0) + policy.get("risk_eur", 0),
+                   net_floor=policy.get("min_net_eur", 0))
     current = {pair["key"]: pair for pair in market["candidates"]}
-    targets = {"ballzy": {}, "sportland": {}, "outlet_ee": {}}
+    targets = {shop: {} for shop in ("ballzy", "sportland", "outlet_ee", "rademar", "reede", "teamsport")}
+    research = {"sportland": {}, "outlet_ee": {}}
     # Keep watching listed and formerly available sizes even when a market
     # quote expires. Do not use old quote data to create an opportunity.
     for key, item in tracked.items():
-        if key in listed or item.get("last_stock") == "available":
-            current.setdefault(key, dict(item["candidate"], stockx_ask=None, alias_ask=None))
+        if key in urgent or item.get("last_stock") == "available":
+            # Earlier worker snapshots only supported EU branch feeds.
+            current.setdefault(key, {"system": "EU", **item["candidate"],
+                                     "stockx_ask": None, "alias_ask": None})
+    for key in urgent - current.keys():
+        if key in previous.get("extra", {}):
+            current[key] = dict(previous["extra"][key], stockx_ask=None, alias_ask=None)
     for pair in current.values():
         targets[pair.get("retailer", "ballzy")].setdefault(pair["slug"], []).append(pair)
     cursor = catalog_batch(retail_db, previous, targets)
@@ -314,8 +329,7 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
             if pairs[0].get("catalog_only"):
                 return (1, "", 0)
             keys = [pair["key"] for pair in pairs]
-            already_watched = any(key in listed or tracked.get(key, {}).get("last_stock") == "available"
-                                  for key in keys)
+            already_watched = any(key in urgent for key in keys)
             last_checked = min(tracked.get(key, {}).get("attempted_at", "") for key in keys)
             return (0 if already_watched else 2, last_checked, -max(p.get("profit", 0) for p in pairs))
 
@@ -335,24 +349,42 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
 
     async def check_sportland(shop):
         results = {}
-        products = [(slug, pairs[0]["sku"]) for slug, pairs in targets[shop].items()]
+        products = [(slug, pairs[0]["sku"]) for slug, pairs in sorted(targets[shop].items(),
+                    key=lambda item: not any(p.get("key") in urgent for p in item[1]))]
         for offset in range(0, len(products), 12):
             try:
                 batch = dict(products[offset:offset + 12])
                 results.update(await asyncio.wait_for(pickup_batch(
-                    fetcher, batch, approved_only=True, outlet=shop=="outlet_ee"), remaining()))
+                    fetcher, batch, approved_only=True, outlet=shop=="outlet_ee",
+                    research=research[shop]), remaining()))
             except TimeoutError:
                 break
             except (KeyError, TypeError, ValueError, OverflowError):
                 continue  # Missing products are unknown, not out of stock.
         return results
 
+    async def check_rademar():
+        attempts = previous.get("rademar_attempts", {})
+        products = sorted(targets["rademar"].items(), key=lambda item: (
+            not any(p["key"] in urgent for p in item[1]), attempts.get(item[0], "")))
+        try:
+            return await rademar_batch(fetcher, [(s, ps[0]["sku"]) for s, ps in products],
+                                       policy.get("rademar_products", 0), remaining())
+        except TimeoutError:
+            return {}
+
     try:
-        ballzy, sportland, outlet = await asyncio.gather(
-            check_ballzy(), check_sportland("sportland"), check_sportland("outlet_ee"))
+        ballzy, sportland, outlet, rademar = await asyncio.gather(
+            check_ballzy(), check_sportland("sportland"), check_sportland("outlet_ee"), check_rademar())
     finally:
         await fetcher.close()
     now = utcnow()
+    research.update(ballzy=ballzy, rademar=rademar)
+    account = market.get("account", {})
+    committed = {r["variant"] for r in account.get("items", [])} if (
+        account.get("status") == "verified" and fresh(account.get("at"), now, STOCK_TTL)) else set()
+    if not fresh(market.get("fx_at"), now, timedelta(hours=24)) and "ghost" in market:
+        pricing["net_fx"] = None
     changes = list(previous.get("changes", []))
     rows, state, updates = [], {}, {}
     records = recent_map(previous, now)
@@ -379,7 +411,7 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
                     # Pre-allowlist records could have been available only at an excluded store.
                     old = {}
                 row, item, events = evolve(pair, old, (stock_at, branches, retail),
-                                           listed.get(key, {}), market["pricing"], now)
+                                           listed.get(key, {}), pricing, now)
                 if key not in listed and not old.get("last_list_action"):
                     # Keep exploratory losses in Changes. No delist warning for a size
                     # that was never recommended or entered in My listings.
@@ -392,7 +424,10 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
                 # Keep watch and delist states in the ledger. The sheet is
                 # reserved for profitable, currently available new asks.
                 if row[0].startswith("LIST "):
-                    rows.append(row)
+                    if pair.get("stockx_id") in committed:
+                        item["action"] = row[0] = "WATCH"
+                    else:
+                        rows.append(row)
                 stats["exact_sizes_checked"] += slug in observations
                 stats["exact_sizes_unknown"] += item["stock"] == "unknown"
                 state[key] = item
@@ -433,8 +468,19 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
             status = {"MONITOR LISTED":"In stock", "DELIST":"Delist", "REPRICE / DELIST":"Price risk",
                       "VERIFY PRICE":"Check price"}.get(entry["action"], "Check stock")
             held.append(dict(sku=pair["sku"], size=pair["size"], venue=" / ".join(venues), status=status))
-    return {"tracked": state, "changes": changes, "inventory": records, "catalog_cursor": cursor}, {
+    saved = {"tracked": state, "changes": changes, "inventory": records, "catalog_cursor": cursor}
+    if "ghost" in market:
+        saved["rademar_attempts"] = {slug: now.isoformat() if slug in rademar else
+            previous.get("rademar_attempts", {}).get(slug, "") for slug in targets["rademar"]}
+        saved["extra"] = {k: p for k, p in current.items() if k not in state}
+        saved["shadow"], paper = simulate(market, current, research, shadow, listed, now, inputs)
+        for row in rows:
+            row[16] += " Gross before local costs. See Ghost simulation for net estimates."
+    else:
+        paper = {}
+    return saved, {
         "at": now.isoformat(), "rows": rows,
+        "shadow": paper,
         "listed": held,
         "stores": store_map(records, rows, selected, now),
         "coverage": coverage,

@@ -22,6 +22,12 @@ seconds.
 **The bot only finds and notifies. It never buys, lists, or transacts.**
 Execution is manual, by you.
 
+## Ghost simulation
+
+Open [Ghost simulation](/ghost) on the dashboard for the rolling 14-day pickup
+experiment, fee-adjusted paper asks, exact-size demand, timed stock checks and
+listing risk. The StockX account integration is read-only. [Guide](docs/GHOST.md)
+
 ## Reverse sourcing
 
 Open **Sourcing board** at `/sourcing` on the dashboard for the maximum landed

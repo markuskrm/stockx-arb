@@ -269,6 +269,17 @@ class SourcingConfig(BaseModel):
     inputs: str = "sourcing.local.json"
 
 
+class GhostConfig(BaseModel):
+    """Paper trading only. Never used by the buy-alert scanner."""
+    collection_eur: float = Field(default=7, ge=0, allow_inf_nan=False)
+    risk_eur: float = Field(default=3, ge=0, allow_inf_nan=False)
+    min_net_eur: float = Field(default=0, ge=0, allow_inf_nan=False)
+    min_score: int = Field(default=45, ge=0, le=100)
+    market_minutes: int = Field(default=180, ge=1, le=360)
+    rademar_products: int = Field(default=5, ge=0, le=15)
+    stockx_read: bool = True
+
+
 class AppConfig(BaseModel):
     db_path: str = "state.db"
     execution_country: Literal['EE', 'LV', 'LT', 'FI'] = 'EE'
@@ -285,6 +296,7 @@ class AppConfig(BaseModel):
     retention: RetentionConfig = RetentionConfig()
     inventory: InventoryConfig = InventoryConfig()
     sourcing: SourcingConfig = SourcingConfig()
+    ghost: GhostConfig = GhostConfig()
     retailers: dict[str, RetailerConfig] = Field(default_factory=dict)
 
     @property
