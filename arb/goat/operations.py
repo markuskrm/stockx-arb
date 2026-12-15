@@ -6,14 +6,33 @@ import math
 import sqlite3
 import time
 import uuid
+from contextvars import ContextVar
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 
 PILOT_KEY = 'packet:pilot'
+_JOB = ContextVar('packet_job', default='Other')
+
+
+def packet_job(name):
+    """Attribute a shared client's physical calls to their requesting async task."""
+    def decorate(fn):
+        @wraps(fn)
+        async def run(*args, **kwargs):
+            token = _JOB.set(name)
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                _JOB.reset(token)
+        return run
+    return decorate
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packet_usage (
  id INTEGER PRIMARY KEY,started_at TEXT NOT NULL,completed_at TEXT,
  endpoint TEXT NOT NULL,purpose TEXT NOT NULL,identity TEXT,
- estimated_credits REAL NOT NULL,status INTEGER,remaining_credits REAL,error_kind TEXT
+ estimated_credits REAL NOT NULL,status INTEGER,remaining_credits REAL,error_kind TEXT,job TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_packet_usage_time ON packet_usage(started_at);
 CREATE TABLE IF NOT EXISTS packet_leases (
@@ -82,6 +101,12 @@ class PacketOperations:
     def __init__(self, db):
         self.db = db
         db.conn.executescript(SCHEMA)
+        if not has_job_column(db.conn):
+            try:
+                db.conn.execute('ALTER TABLE packet_usage ADD COLUMN job TEXT')
+            except sqlite3.OperationalError:
+                if not has_job_column(db.conn):
+                    raise
 
     def pilot(self):
         return json.loads(self.db.kv_get(PILOT_KEY) or '{}')
@@ -169,8 +194,9 @@ class PacketOperations:
                         (pilot['started_at'], '/v1/alias/search')).fetchone()[0]
                     if discovery_used + cost > discovery_limit:
                         raise PilotDeferred('GOAT catalog allowance reached; known-market credits preserved')
-            cur = conn.execute('INSERT INTO packet_usage(started_at,endpoint,purpose,identity,estimated_credits) '
-                'VALUES (?,?,?,?,?)', (utcnow(), endpoint[:120], purpose[:40], str(identity or '')[:200], cost))
+            cur = conn.execute('INSERT INTO packet_usage(started_at,endpoint,purpose,identity,estimated_credits,job) '
+                'VALUES (?,?,?,?,?,?)', (utcnow(), endpoint[:120], purpose[:40],
+                                         str(identity or '')[:200], cost, _JOB.get()))
             conn.commit()
             return cur.lastrowid
         except BaseException:
@@ -213,6 +239,36 @@ class PacketOperations:
             self.db.conn.execute('DELETE FROM packet_leases WHERE identity=? AND owner=?', (identity, owner))
 
 
+def has_job_column(conn):
+    return any(r[1] == 'job' for r in conn.execute('PRAGMA table_info(packet_usage)'))
+
+
+def credit_breakdown(conn, since):
+    """Separate local charges from net balance movement between matching observations."""
+    job = "coalesce(job,'Before tracking')" if has_job_column(conn) else "'Before tracking'"
+    jobs = [dict(r) for r in conn.execute(f"""
+        SELECT {job} AS worker, sum(estimated_credits) credits,
+               sum(CASE WHEN error_kind IS NOT NULL THEN estimated_credits ELSE 0 END) unusable,
+               count(DISTINCT CASE WHEN endpoint='/v1/alias/prices' THEN identity END) products
+        FROM packet_usage WHERE started_at>=? AND estimated_credits>0 AND completed_at IS NOT NULL
+        GROUP BY 1 ORDER BY credits DESC""", (since,))]
+    result = {'by_worker': jobs, 'unusable_credits': sum(r['unusable'] for r in jobs)}
+    # Use completed calls here. A reservation, a top-up or an out-of-order header
+    # should never be labelled as a verified external purchase.
+    bounds = conn.execute("""
+        SELECT min(id),max(id) FROM packet_usage WHERE started_at>=?
+        AND remaining_credits IS NOT NULL AND completed_at IS NOT NULL""", (since,)).fetchone()
+    if bounds[0] is not None and bounds[0] != bounds[1]:
+        first, last = bounds
+        start, end = conn.execute('SELECT remaining_credits FROM packet_usage WHERE id IN (?,?) ORDER BY id',
+                                  (first, last)).fetchall()
+        tracked = conn.execute('SELECT sum(estimated_credits) FROM packet_usage '
+                               'WHERE id>? AND id<=? AND completed_at IS NOT NULL', (first,last)).fetchone()[0]
+        result['balance_change'] = round(end[0] - start[0], 2)
+        result['unreconciled_drop'] = round(start[0] - end[0] - tracked, 2)
+    return result
+
+
 def usage_summary(conn):
     """Read-only; safe for dashboards backed by an older database."""
     try:
@@ -250,7 +306,8 @@ def usage_summary(conn):
                     'historical_pilot_caps_enforced': False}
             except PilotDeferred as error:
                 operating = {'mode': 'invalid', 'error': str(error)}
-        return {'operating': operating, 'credits_24h': round(credits, 2), 'monthly_at_24h_rate': round(credits*30, 2),
+        return {**credit_breakdown(conn, since), 'operating': operating, 'credits_24h': round(credits, 2),
+            'monthly_at_24h_rate': round(credits*30, 2),
             'by_endpoint_and_purpose': groups, 'daily': daily, 'remaining': remaining,
             'pilot': pilot_view, 'provider_pause_until': kv('packet:provider_pause_until'),
             'last_error': kv('packet:last_error'),

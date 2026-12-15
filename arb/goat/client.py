@@ -299,8 +299,12 @@ class PacketClient:
         deferred = self.db.kv_get(unknown_key)
         if deferred:
             try:
-                retry_at = datetime.fromisoformat(json.loads(deferred)['retry_at'])
+                state = json.loads(deferred)
+                retry_at = datetime.fromisoformat(state['retry_at'])
+                if _CONFIRMATION.get() and state.get('confirmation_retry_at'):
+                    retry_at = datetime.fromisoformat(state['confirmation_retry_at'])
                 if retry_at > datetime.now(timezone.utc):
+                    self.operations.reuse('unknown_cooldown')
                     raise PacketResponseError(200, "product response remains UNKNOWN; "
                         f"retry after {retry_at.isoformat()}", path)
             except (ValueError, TypeError, KeyError):
@@ -345,9 +349,30 @@ class PacketClient:
 
     def _defer_unknown_price(self, slug, reason, minutes):
         observed = datetime.now(timezone.utc)
-        self.db.kv_set(self._unknown_price_key(slug), json.dumps({
+        key = self._unknown_price_key(slug)
+        state = {
             'observed_at': observed.isoformat(), 'reason': reason,
-            'retry_at': (observed + timedelta(minutes=minutes)).isoformat()}))
+            'retry_at': (observed + timedelta(minutes=minutes)).isoformat()}
+        # A paid 200 can contain a permanently unusable region, variant or
+        # condition. Back off only this slug after consecutive validation errors.
+        # Keep the existing transport, empty-market and live confirmation rules.
+        if reason == 'invalid_market' and not _CONFIRMATION.get():
+            try:
+                previous = json.loads(self.db.kv_get(key) or '{}')
+                age = observed - datetime.fromisoformat(previous['observed_at'])
+                repeat = (previous['reason'] == reason and timedelta(0) <= age < timedelta(days=1))
+                count = min(5, max(1, int(previous.get('failures', 1))) + 1) if repeat else 1
+            except (TypeError, ValueError, KeyError, OverflowError):
+                count = 1
+            if count > 1 and self.db.conn.execute(
+                    """SELECT 1 FROM packet_usage WHERE started_at>=? AND identity=?
+                       AND endpoint='/v1/alias/prices' AND status=200 AND error_kind IS NULL LIMIT 1""",
+                    ((observed-timedelta(days=1)).isoformat(), slug)).fetchone():
+                count = 1  # Recently working product, retain the fast retry.
+            state['failures'] = count
+            state['confirmation_retry_at'] = state['retry_at']
+            state['retry_at'] = (observed + timedelta(minutes=minutes * 2**(count-1))).isoformat()
+        self.db.kv_set(key, json.dumps(state))
 
     def _invalid_response(self):
         request_id = getattr(self, '_last_usage_id', None)

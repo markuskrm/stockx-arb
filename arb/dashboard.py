@@ -439,6 +439,9 @@ async function tick(){
    "last completed scan "+ago(d.scanner.seconds_since_heartbeat)
    +" · last log activity "+ago(d.scanner.seconds_since_activity);
  const c=d.coverage,m=d.market,a=d.api,al=d.alerts,s=d.settings;
+ const usage=d.goat.usage||{}, remaining=usage.remaining?.credits, limits=usage.operating;
+ const budget=limits?.credits_per_24h??d.goat.budget;
+ const used=limits?.credits_used??usage.credits_24h??d.goat.credits_24h;
  let h=`<div class="grid">
  ${card("Products checked vs StockX",fmt(c.checked_against_stockx),
         `${c.percent}% of ${fmt(c.distinct_style_codes)} style codes · ${fmt(c.pending)} pending`,c.percent)}
@@ -451,9 +454,10 @@ async function tick(){
         `${fmt(m.fresh)} fresh · ${m.with_live_bid_pct}% have a live bid`)}
  ${card("Median bid vs ask",m.median_bid_ask_pct==null?"—":m.median_bid_ask_pct+"%",
         "why sell-now rarely clears")}
- ${card("GOAT offers (Packet, 24h)",fmt(d.goat.credits_24h)+" cr",
-        `${d.goat.budget==null?"No local credit limit":`budget ${fmt(d.goat.budget)} credits`} · ${fmt(d.goat.matched)}/${fmt(d.goat.looked_up)} matched on GOAT`
-        +(d.goat.usd_to_eur?` · $1 = €${d.goat.usd_to_eur}`:""),d.goat.percent)}
+ ${card("Packet balance",remaining==null?"Unknown":fmt(remaining)+" cr",
+        `Scanner used ${fmt(used)}${budget==null?"":" of "+fmt(budget)} cr in 24h`
+        +(usage.remaining?.observed_at?" · Balance at "+esc(usage.remaining.observed_at.slice(0,16).replace("T"," "))+" UTC":""),
+        budget?100*used/budget:null)}
  ${card("Barcodes resolved",fmt(d.gtin.matched),
         `${fmt(d.gtin.looked_up)} looked up · ${d.gtin.hit_rate}% on StockX · exact size matches`)}
  ${card("Alerts sent",fmt(al.total),`${fmt(al.last_24h)} in last 24h · ${fmt(al.review_queue)} in review queue`)}
@@ -462,6 +466,14 @@ async function tick(){
         ` · fees ${(s.transaction_fee_pct*100).toFixed(1)}%+${(s.processing_fee_pct*100).toFixed(0)}% · ship €${s.shipping_eur}`)}
  </div>`;
  h+=`<h2><a href="/ghost">Ghost simulation →</a> &nbsp; <a href="/sourcing">Find pairs to source →</a> &nbsp; <a href="/inventory">Open pickup stock list →</a></h2>`;
+ if(usage.by_worker?.length){
+  h+=`<details><summary>Packet use in the last 24 hours · ${fmt(usage.unusable_credits)} credits on unusable responses</summary>
+   <div class="scroll"><table><tr><th>Worker</th><th class="num">Products priced</th><th class="num">Credits</th><th class="num">Unusable</th></tr>
+   ${usage.by_worker.map(r=>`<tr><td>${esc(r.worker)}</td><td class="num">${fmt(r.products)}</td><td class="num">${fmt(r.credits)}</td><td class="num">${fmt(r.unusable)}</td></tr>`).join("")}</table></div>
+   <p class="muted">Each worker counts distinct products. Unusable responses are included in credits.
+   ${usage.unreconciled_drop>0?fmt(usage.unreconciled_drop)+" credits of account decline beyond recorded calls between balance readings. This can include separate scans or reporting delays.":""}
+   ${fmt(d.goat.matched)} of ${fmt(d.goat.looked_up)} matched on GOAT${d.goat.usd_to_eur?" · $1 = €"+fmt(d.goat.usd_to_eur):""}</p></details>`;
+ }
  h+=`<h2>Retailers</h2><div class="scroll"><table><tr><th>Retailer</th><th>Status</th>
  <th class="num">Last scan</th><th class="num">Products</th><th class="num">Candidates</th>
  <th class="num">Opportunities</th><th class="num">Alerts</th></tr>`;

@@ -60,7 +60,7 @@ def groups(originals):
     return result
 
 
-async def refresh(cfg, db, resolver, provider, goat, group):
+async def refresh(cfg, db, resolver, provider, goat, group, *, watch_only=False):
     origin = group[0]
     sku = origin.retail.style_code
     sx, v = origin.stockx, origin.variant
@@ -109,9 +109,15 @@ async def refresh(cfg, db, resolver, provider, goat, group):
             gp = await goat.resolve(sx, [sku])
         if (cfg.goat.enabled and cfg.alias.enabled and gp and gp.slug and not gp.size_map
                 and style_ids_match(sku, gp.sku, gp.name)):
-            rows = db.get_goat_snapshot(packet_snapshot_key(gp.product_id), 2)
+            # With no spare supply, share the live scanner's last validated
+            # five-minute check. Candidate purchases still use two minutes.
+            rows = db.get_goat_snapshot(packet_snapshot_key(gp.product_id), 5 if watch_only else 2)
+            if rows and any(not q.execution_verified or q.product_slug != gp.slug for q in rows):
+                rows = None
             if rows is None and alias_allowed(cfg, goat, sku):
                 rows, _ = await goat.quotes(gp, 2)
+            elif rows is not None and goat and watch_only:
+                goat.operations.reuse("reverse_watch")
             if rows is None or any(not q.execution_verified or q.product_slug != gp.slug for q in rows):
                 pending |= bool(alias)
             else:

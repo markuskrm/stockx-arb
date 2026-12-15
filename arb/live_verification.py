@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime,timedelta,timezone
 import asyncio,base64,hashlib,http.client,json,os,sqlite3,threading,time
 from pathlib import Path
+from .goat.operations import packet_job
 
 # Only immutable identities/history are compared; live prices and stock may change.
 IDENTITIES={'retail_products':['retailer','url','first_seen'],
@@ -66,6 +67,7 @@ def dashboard_probe(port,username,password):
         finally:conn.close()
     return result
 
+@packet_job("Provider verification")
 async def provider_probes(cfg):
     from .config import Secrets
     from .db import Database

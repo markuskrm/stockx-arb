@@ -10,7 +10,8 @@ import time
 from datetime import datetime, timezone
 
 from .goat.market import GoatMarket
-from .matching import style_ids_match
+from .goat.operations import packet_job
+from .matching import normalize_style_code, style_ids_match
 from .inventory_store import InventoryStore, digest, inventory_summary, now
 from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
 from .retail import apply_policy, same_identity, valid_price
@@ -126,13 +127,35 @@ class ConfirmingScraper:
         await self.scraper.close()
 
 
+def requires_size_chart(product, cfg):
+    """Sportland footwear publishes EU labels only. Alias bids are in US sizes.
+
+    Only apply to verified inventory when the entire product lacks a direct
+    conversion. New stock, barcodes, supplied mappings or a StockX chart can
+    restore the path immediately, without a negative catalog cache entry.
+    """
+    if (product.retailer != "sportland" or not product.style_code or product.ean
+            or product.size_stock_unverified or not product.sizes):
+        return False
+    if any(normalize_style_code(link.sku) == normalize_style_code(product.style_code)
+           for link in getattr(cfg, "alias_size_links", ())):
+        return False
+    return all(s.system.upper() == "EU" and not s.us_size and not s.ean
+               and re.fullmatch(r"[1-5]\d(?:[.,]5| [12]/3)?", s.label.strip())
+               for s in product.sizes)
+
+
 class ObservedGoat(GoatMarket):
     """Keep no-match, no-bid and failed requests distinct in the work queue."""
     def begin(self):
         self.observed_status = 'not_checked'
         self.observed_error = None
+        self.needs_chart = False
 
     async def resolve(self, product, codes):
+        if product is None and getattr(self, 'needs_chart', False):
+            self.observed_status = 'size_unverified'
+            return None
         result = await super().resolve(product, codes)
         self.observed_status = 'matched' if result else 'no_match'
         if self.deferred_reason:
@@ -268,6 +291,7 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
             await scraper.close()
 
 
+@packet_job("Live inventory")
 async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                           *, once=False, dry_run=False):
     pool = ScraperPool(cfg, store)
@@ -344,6 +368,8 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     continue
                 # GOAT needs an exact stocked size. StockX may still support a sizeless item.
                 product_goat = goat if goat_screen and stock_fresh and goat_sized_stock(product) else None
+                if isinstance(product_goat, ObservedGoat):
+                    product_goat.needs_chart = requires_size_chart(product, cfg)
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
                     provider, scraper, market_calls < cfg.stockx.market_calls_per_scan and not stock_pending,
                     force_fresh=False, goat=product_goat, dry_run=dry_run)

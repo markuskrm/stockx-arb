@@ -8,6 +8,7 @@ import logging
 import re
 
 from .goat.market import size_key
+from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
 from .models import Opportunity, utcnow
 from .regions import live_bid_retailers
@@ -106,13 +107,25 @@ def originals(cfg, db, entry):
     return [o for raw, in rows if eligible(cfg, o := Opportunity.model_validate_json(raw))]
 
 
+def watch_only(group, result, inputs):
+    """Conservative precheck. Any possible extra pair keeps the normal refresh."""
+    reserved = {pool(o.retail.retailer) for o in group}
+    if inputs.lots or any(pool(p.retailer) not in reserved or p.units_by_size for p in result.products):
+        return False
+    for _, stores, _ in result.pickups.values():
+        if any(sum(stock.values()) > 1 for stock in stores.values()):
+            return False
+    return True
+
+
 async def evaluate(cfg, db, resolver, provider, goat, origins, inputs):
     sku = origins[0].retail.style_code
     result = await search(cfg, db, sku, [o.retail for o in origins],
                           {labels(o) for o in origins if labels(o)})
     sizes, plans, keep, used = [], {}, [], set()
     for group in groups(origins):
-        demand = await refresh(cfg, db, resolver, provider, goat, group)
+        demand = await refresh(cfg, db, resolver, provider, goat, group,
+                               watch_only=watch_only(group, result, inputs))
         t = demand.target
         label = (f"EU {t.eu} · " if t.eu else "") + f"US {demand.us}"
         keys = {q.key for q in t.quotes}
@@ -149,6 +162,7 @@ async def evaluate(cfg, db, resolver, provider, goat, origins, inputs):
     return keep, report, payload(sku, origins[0].retail.name, plans)
 
 
+@packet_job("Reverse sourcing")
 async def step(cfg, db, resolver, provider, goat, notifier):
     queue = json.loads(db.kv_get(QUEUE) or "{}")
     if not queue:

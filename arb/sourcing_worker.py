@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from .matching import normalize_style_code, style_ids_match
+from .goat.operations import packet_job
 from .models import utcnow
 from .retail import valid_price
 from .retailers import create_scraper
@@ -240,6 +241,7 @@ async def cycle(cfg, db=None, *, inputs=None, limit=0, previous=None, goat=None)
     return report
 
 
+@packet_job("Sourcing board")
 async def run_sourcing(cfg, db, resolver, provider, goat, *, alerts_enabled=False):
     """Runs only in the full inventory scheduler. Shop and market errors are isolated."""
     from .config import Secrets
@@ -288,6 +290,7 @@ async def run_sourcing(cfg, db, resolver, provider, goat, *, alerts_enabled=Fals
             await planning.close()
 
 
+@packet_job("Manual sourcing")
 async def command(args):
     from .cli import _build_goat, _build_stockx
     from .config import Secrets, load_config
