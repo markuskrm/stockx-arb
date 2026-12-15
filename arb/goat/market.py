@@ -589,7 +589,10 @@ class GoatMarket:
                 rate = await self.usd_to_eur()
                 if rate is None:
                     return None, False
-                raw = await self.client.alias_prices(product.slug)
+                if isinstance(self.client, PacketClient) and getattr(self, 'inventory_signal', False):
+                    raw = await self.client.alias_prices(product.slug, stock_changed=True)
+                else:
+                    raw = await self.client.alias_prices(product.slug)
         except PacketDiscoveryDeferred as e:
             self._handle(e, "offers")
             # Historical validated bids can ONLY trigger a fresh confirmation.

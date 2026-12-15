@@ -292,7 +292,7 @@ class PacketClient:
     async def alias_product(self, slug: str):
         return await self.get('/v1/alias/product', {'slug': slug})
 
-    async def alias_prices(self, slug: str) -> AliasPrices:
+    async def alias_prices(self, slug: str, *, stock_changed=False) -> AliasPrices:
         """Alias EU Sell Now bids, new + good box, in USD cents."""
         path = "/v1/alias/prices"
         unknown_key = self._unknown_price_key(slug)
@@ -301,7 +301,7 @@ class PacketClient:
             try:
                 state = json.loads(deferred)
                 retry_at = datetime.fromisoformat(state['retry_at'])
-                if _CONFIRMATION.get() and state.get('confirmation_retry_at'):
+                if (_CONFIRMATION.get() or stock_changed) and state.get('confirmation_retry_at'):
                     retry_at = datetime.fromisoformat(state['confirmation_retry_at'])
                 if retry_at > datetime.now(timezone.utc):
                     self.operations.reuse('unknown_cooldown')
@@ -355,19 +355,24 @@ class PacketClient:
             'retry_at': (observed + timedelta(minutes=minutes)).isoformat()}
         # A paid 200 can contain a permanently unusable region, variant or
         # condition. Back off only this slug after consecutive validation errors.
-        # Keep the existing transport, empty-market and live confirmation rules.
-        if reason == 'invalid_market' and not _CONFIRMATION.get():
+        # A missing availability field is also unknown. Only extend repeated
+        # misses for a product without a recent valid response. Keep a valid
+        # empty market separate and preserve confirmation and restock timing.
+        if reason in ('invalid_market', 'missing_availability') and not _CONFIRMATION.get():
+            missing = reason == 'missing_availability'
+            horizon = timedelta(days=7 if missing else 1)
+            cap = 3 if missing else 5
             try:
                 previous = json.loads(self.db.kv_get(key) or '{}')
                 age = observed - datetime.fromisoformat(previous['observed_at'])
-                repeat = (previous['reason'] == reason and timedelta(0) <= age < timedelta(days=1))
-                count = min(5, max(1, int(previous.get('failures', 1))) + 1) if repeat else 1
+                repeat = (previous['reason'] == reason and timedelta(0) <= age < horizon)
+                count = min(cap, max(1, int(previous.get('failures', 1))) + 1) if repeat else 1
             except (TypeError, ValueError, KeyError, OverflowError):
                 count = 1
             if count > 1 and self.db.conn.execute(
                     """SELECT 1 FROM packet_usage WHERE started_at>=? AND identity=?
                        AND endpoint='/v1/alias/prices' AND status=200 AND error_kind IS NULL LIMIT 1""",
-                    ((observed-timedelta(days=1)).isoformat(), slug)).fetchone():
+                    ((observed-horizon).isoformat(), slug)).fetchone():
                 count = 1  # Recently working product, retain the fast retry.
             state['failures'] = count
             state['confirmation_retry_at'] = state['retry_at']

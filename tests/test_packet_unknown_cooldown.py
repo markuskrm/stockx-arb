@@ -64,6 +64,45 @@ def test_unknown_response_is_retried_after_expiry_and_valid_result_clears_it():
     asyncio.run(run())
 
 
+def test_missing_availability_backs_off_only_repeated_failures():
+    async def run():
+        db = Database(':memory:')
+        body, calls = {}, []
+        client = await make_client(db, calls, body)
+        key = client._unknown_price_key(SLUG)
+        try:
+            for hours in (6, 12, 24, 24):
+                with pytest.raises(PacketResponseError, match='missing availability'):
+                    await client.alias_prices(SLUG)
+                state = json.loads(db.kv_get(key))
+                observed = datetime.fromisoformat(state['observed_at'])
+                assert datetime.fromisoformat(state['retry_at']) - observed == timedelta(hours=hours)
+                assert datetime.fromisoformat(state['confirmation_retry_at']) - observed == timedelta(hours=6)
+                state['retry_at'] = observed.isoformat()
+                db.kv_set(key, json.dumps(state))
+            state['retry_at'] = (observed + timedelta(hours=24)).isoformat()
+            state['confirmation_retry_at'] = observed.isoformat()
+            db.kv_set(key, json.dumps(state))
+            body.update(copy.deepcopy(VALID))
+            with pytest.raises(PacketResponseError, match='remains UNKNOWN'):
+                await client.alias_prices(SLUG)
+            assert len(calls) == 4
+            assert (await client.alias_prices(SLUG, stock_changed=True))['availability']
+            assert db.kv_get(key) == ''
+            body.clear()
+            for _ in range(2):
+                with pytest.raises(PacketResponseError, match='missing availability'):
+                    await client.alias_prices(SLUG)
+                state = json.loads(db.kv_get(key))
+                assert state['failures'] == 1
+                state['retry_at'] = observed.isoformat()
+                db.kv_set(key, json.dumps(state))
+        finally:
+            await client.close()
+            db.close()
+    asyncio.run(run())
+
+
 def test_valid_no_bid_is_not_an_unknown_response():
     async def run():
         db = Database(':memory:'); calls = []
