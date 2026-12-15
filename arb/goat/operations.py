@@ -10,6 +10,8 @@ from contextvars import ContextVar
 from functools import wraps
 from datetime import datetime, timedelta, timezone
 
+from . import budget as shared
+
 PILOT_KEY = 'packet:pilot'
 _JOB = ContextVar('packet_job', default='Other')
 LIVE_BUFFER = 8
@@ -149,7 +151,12 @@ class PacketOperations:
         conn = self.db.conn
         conn.execute('BEGIN IMMEDIATE')
         try:
+            live = shared.configured()
+            if live and not shared.is_authority(conn):
+                raise PilotDeferred("Packet requires the shared Railway ledger")
             pilot = self.pilot()
+            if live and 'spending_mode' not in pilot:
+                raise PilotDeferred("The shared Packet operating policy is missing")
             if pilot.get('phase') in {'pilot', 'review'}:
                 if (pilot.get('phase') == 'review' or
                         (pilot.get('scope') != 'eligible_inventory' and utcnow() >= pilot['ends_at'])):
@@ -158,9 +165,16 @@ class PacketOperations:
             # caps. Ordinary expansion still retains its cumulative bound.
             if 'spending_mode' in pilot:
                 cutoff, after_id, daily_limit, catalog_limit = operating_limits(pilot)
-                used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
-                    'WHERE started_at>=? AND id>?', (cutoff, after_id)).fetchone()[0]
-                if used + cost > daily_limit:
+                if live:
+                    cost = shared.request_cost(endpoint, cost)
+                    account = shared.reserve(conn, endpoint, cost, daily_limit, catalog_limit,
+                                             datetime.now(timezone.utc))
+                    used = account["credits_used"]
+                    daily_limit = account["credits_per_24h"]
+                else:
+                    used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
+                        'WHERE started_at>=? AND id>?', (cutoff, after_id)).fetchone()[0]
+                if not live and used + cost > daily_limit:
                     raise OperatingBudgetDeferred('GOAT rolling daily budget full; resumes automatically as credits leave the 24h window')
                 # Keep room for final bid checks during catch-up. Confirmations
                 # already made in this window count towards the reserve.
@@ -173,7 +187,7 @@ class PacketOperations:
                         raise OperatingBudgetDeferred(
                             'Packet low-balance rotation full; preserving final bid checks', catalog_only=True)
                 if background and used + cost > daily_limit - reserve:
-                    confirmed = conn.execute(
+                    confirmed = account["confirmed_credits"] if live else conn.execute(
                         "SELECT coalesce(sum(estimated_credits),0) FROM packet_usage "
                         "WHERE started_at>=? AND id>? AND purpose='confirmation'",
                         (cutoff, after_id)).fetchone()[0]
@@ -181,7 +195,7 @@ class PacketOperations:
                         raise OperatingBudgetDeferred(
                             'GOAT background allowance used; preserving final bid checks',
                             catalog_only=True)
-                if endpoint == '/v1/alias/search':
+                if not live and endpoint == '/v1/alias/search':
                     catalog_used = conn.execute('SELECT coalesce(sum(estimated_credits),0) FROM packet_usage '
                         'WHERE started_at>=? AND id>? AND endpoint=?', (cutoff, after_id, endpoint)).fetchone()[0]
                     if catalog_used + cost > catalog_limit:
@@ -234,9 +248,26 @@ class PacketOperations:
         except (TypeError, ValueError):
             remaining = None
         with self.db.conn:
-            self.db.conn.execute('UPDATE packet_usage SET completed_at=?,status=?,remaining_credits=?,error_kind=?, '
-                'estimated_credits=CASE WHEN ? BETWEEN 200 AND 299 THEN estimated_credits ELSE 0 END WHERE id=?',
-                (utcnow(), status, remaining, error_kind, status, request_id))
+            now = datetime.now(timezone.utc)
+            # A timeout after transmission can be billable. Keep that credit
+            # reserved even if a different attempt ultimately succeeds.
+            uncertain = (shared.configured() and not status and error_kind not in
+                         {"ConnectTimeout", "ConnectError", "PoolTimeout", "not_sent"})
+            changed = self.db.conn.execute(
+                "UPDATE packet_usage SET completed_at=?,status=?,remaining_credits=?,error_kind=?, "
+                "estimated_credits=CASE WHEN ? THEN estimated_credits ELSE 0 END "
+                "WHERE id=? AND completed_at IS NULL",
+                (now.isoformat(), status, remaining, error_kind, 200 <= status < 300 or uncertain, request_id))
+            if not changed.rowcount:
+                # A JSON parse error is discovered after the HTTP response.
+                if error_kind and status == 200:
+                    self.db.conn.execute("UPDATE packet_usage SET error_kind=? WHERE id=? AND status=200",
+                                         (error_kind, request_id))
+                return
+            if shared.configured():
+                charged = self.db.conn.execute("SELECT estimated_credits FROM packet_usage WHERE id=?",
+                                               (request_id,)).fetchone()[0]
+                shared.settle_balance(self.db.conn, now, charged, remaining)
             if remaining is not None:
                 self.db.conn.execute('INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)',
                     ('packet:remaining', json.dumps({'credits': remaining, 'observed_at': utcnow()})))
@@ -355,6 +386,10 @@ def usage_summary(conn):
                     'catalog_credits_used': catalog_used, 'catalog_credits_per_24h': catalog_limit,
                     'window_start': cutoff, 'renews_automatically': True,
                     'historical_pilot_caps_enforced': False}
+                if shared.configured():
+                    operating.update(shared.window(conn, limit, catalog_limit, now))
+                    operating["authority_verified"] = shared.is_authority(conn)
+                    credits = operating["credits_used"]
             except PilotDeferred as error:
                 operating = {'mode': 'invalid', 'error': str(error)}
         return {**credit_breakdown(conn, since), 'operating': operating, 'credits_24h': round(credits, 2),

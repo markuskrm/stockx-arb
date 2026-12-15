@@ -115,6 +115,14 @@ def run_verification(runtime,port):
                 usage=usage_summary(conn)
                 report['packet_accounting']={key:usage.get(key) for key in ('credits_24h','remaining','provider_pause_until','last_price_success_at','by_endpoint_and_purpose')}
                 report['packet_accounting']['pilot_phase']=(usage.get('pilot') or {}).get('phase')
+                from .goat.budget import sweep_evidence, SWEEP_RELEASE
+                account = usage.get('operating') or {}
+                report['packet_accounting']['shared_budget'] = account
+                if account.get('sweep_hold') and datetime.now(timezone.utc) < SWEEP_RELEASE:
+                    report['packet_accounting']['sweep_audit'] = sweep_evidence(conn)
+                report['packet_accounting']['jobs'] = [
+                    {'job': item['worker'], 'credits': round(item['credits'], 3)}
+                    for item in usage.get('by_worker', [])[:15]]
                 report['retailers']={name:{key:(conn.execute('SELECT v FROM kv WHERE k=?',(f'scan_{key}:{name}',)).fetchone() or [None])[0]
                     for key in ('status','finished')} for name,rc in runtime.cfg.retailers.items() if rc.enabled}
             report['dashboard']=dashboard_probe(port,os.environ['DASHBOARD_USERNAME'],os.environ['DASHBOARD_PASSWORD'])

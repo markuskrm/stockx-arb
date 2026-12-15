@@ -24,6 +24,7 @@ import httpx
 
 from ..config import PROJECT_ROOT, GoatConfig, data_dir
 from ..db import Database
+from . import budget as shared
 from .operations import PacketOperations, PilotDeferred, OperatingBudgetDeferred
 from ..stockx.client import (RETRY_AFTER_CAP_S, CrossProcessThrottle,
                              _retry_after_seconds)
@@ -163,12 +164,23 @@ class PacketClient:
         self.operations = PacketOperations(db)
         # short connect timeout: an unreachable edge must fail fast, not hold
         # a scan for minutes (2026-10-26: the UK edge dropped every connection)
+        self._reservation = None
         self._http = httpx.AsyncClient(base_url=cfg.base_url or BASE_URL,
-                                       timeout=httpx.Timeout(30, connect=10))
+                                       timeout=httpx.Timeout(30, connect=10),
+                                       event_hooks={"request": [self._require_reservation]})
         self._lock = asyncio.Lock()
         # the plan's req/s limit is per key, shared with any other arb process
         self._throttle = CrossProcessThrottle(
             str(data_dir() / ".packet_ratelimit"), cfg.min_request_interval_s)
+
+    async def _require_reservation(self, request):
+        """Last check before the real HTTP transport, even on an unconfigured host."""
+        if (not shared.is_authority(self.db.conn) or self._reservation is None
+                or not self.db.conn.execute(
+                    "SELECT 1 FROM packet_usage WHERE id=? AND endpoint=? "
+                    "AND estimated_credits>0 AND completed_at IS NULL",
+                    (self._reservation, request.url.path)).fetchone()):
+            raise PacketBudgetExhausted("Live Packet access requires a reservation on Railway", 300)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -201,6 +213,8 @@ class PacketClient:
                     if remaining > 0:
                         error = PacketProviderCreditsExhausted if provider_paused else PacketBudgetExhausted
                         raise error("Packet credit cooldown active", remaining)
+                if shared.configured() and not shared.is_authority(self.db.conn):
+                    raise PacketBudgetExhausted("Packet cannot use a different Railway ledger", 300)
                 if not self.db.goat_budget_available(cost, self.cfg.daily_credit_budget):
                     raise PacketBudgetExhausted("daily Packet credit budget reached", 300)
                 await self._throttle.wait_turn()
@@ -225,24 +239,27 @@ class PacketClient:
                         usage_id = self.operations.begin(path, purpose,
                             (params or {}).get('slug') or (params or {}).get('query'), cost)
                     except OperatingBudgetDeferred as exc:
-                        self.db.release_goat_api_request(reservation)
                         error = PacketDiscoveryDeferred if exc.catalog_only else PacketBudgetExhausted
                         raise error(str(exc), exc.retry_after_s) from None
                     except PilotDeferred as exc:
-                        self.db.release_goat_api_request(reservation)
                         raise PacketDiscoveryDeferred(str(exc), 900) from None
-                    resp = await self._http.get(path, params=params, headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Accept": "application/json",
-                    })
+                    self._reservation = usage_id
+                    try:
+                        resp = await self._http.get(path, params=params, headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Accept": "application/json",
+                        })
+                    finally:
+                        self._reservation = None
                 except httpx.HTTPError as e:
                     self.operations.finish(usage_id, 0, error_kind=type(e).__name__)
                     last = f"network: {e}"
                     resp = None
-                except BaseException:
+                except BaseException as exc:
                     self.db.release_goat_api_request(reservation)
                     if usage_id is not None:
-                        self.operations.finish(usage_id, 0, error_kind='interrupted')
+                        self.operations.finish(usage_id, 0, error_kind=(
+                            "not_sent" if isinstance(exc, PacketBudgetExhausted) else "interrupted"))
                     raise
                 if resp is not None:
                     self._last_usage_id = usage_id

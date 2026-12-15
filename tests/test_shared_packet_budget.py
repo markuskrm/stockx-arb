@@ -1,0 +1,175 @@
+"""The production budget is shared across jobs, connections and restarts."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+from threading import Barrier
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from arb.config import GoatConfig
+from arb.db import Database
+from arb.goat import budget
+from arb.goat.client import PacketBudgetExhausted, PacketClient
+from arb.goat.operations import (OperatingBudgetDeferred, PacketOperations, PilotDeferred,
+                                 packet_job)
+from test_packet_daily_operation import policy
+
+
+PRICE = "/v1/alias/prices"
+SEARCH = "/v1/alias/search"
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+@pytest.fixture
+def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("RAILWAY_SERVICE_ID", "scanner")
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "prod")
+    monkeypatch.setenv("ARB_PACKET_AUTHORITY", "scanner:prod")
+    path = tmp_path / "state.db"
+    monkeypatch.setattr(budget, "LEDGER", path)
+    monkeypatch.setattr(budget, "SWEEP_START", now() + timedelta(days=1))
+    db = Database(path)
+    policy(db, daily=6000, catalog=1000)
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def seed(db, cost, endpoint=PRICE):
+    with db.conn:
+        db.conn.execute("""INSERT INTO packet_usage
+            (started_at,completed_at,status,endpoint,purpose,estimated_credits,job)
+            VALUES (?,?,200,?,'refresh',?,'Prior job')""",
+            (now().isoformat(), now().isoformat(), endpoint, cost))
+
+
+def test_a_separate_db_or_policy_reset_cannot_grant_new_credit(ledger):
+    other = Database(":memory:")
+    try:
+        policy(other, daily=6000, catalog=1000)
+        with pytest.raises(PilotDeferred, match="shared Railway"):
+            PacketOperations(other).begin(PRICE, "confirmation", "alternate", 1)
+    finally:
+        other.close()
+    seed(ledger, 6000)
+    policy(ledger, daily=9000, catalog=2000)
+    with pytest.raises(OperatingBudgetDeferred):
+        PacketOperations(ledger).begin(PRICE, "confirmation", "reset", 1)
+    ledger.kv_set("packet:pilot", "{}")
+    with pytest.raises(PilotDeferred):
+        PacketOperations(ledger).begin(PRICE, "refresh", "missing", 1)
+
+
+def test_two_workers_race_for_last_credit_then_restart(ledger):
+    seed(ledger, 5999)
+    barrier = Barrier(2)
+
+    def try_last(name):
+        db = Database(budget.LEDGER)
+        try:
+            ops = PacketOperations(db)
+            barrier.wait(timeout=10)
+            try:
+                ops.begin(PRICE, "confirmation", name, 1)
+                return True
+            except OperatingBudgetDeferred:
+                return False
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(try_last, ["manual", "scanner"])) == [False, True]
+    state = budget.window(ledger.conn, 6000, 1000, now())
+    assert state["pending_credits"] == 1 and state["credits_available"] == 0
+    with pytest.raises(OperatingBudgetDeferred):
+        PacketOperations(ledger).begin("/v1/yahoo/fx", "fx", "", 0.5)
+    assert budget.window(ledger.conn, 6000, 1000, now()+timedelta(days=1, seconds=2))["credits_used"] == 0
+
+
+def test_prior_sweep_blocks_every_job_and_expires_once(ledger, monkeypatch):
+    monkeypatch.setattr(budget, "SWEEP_START", now()-timedelta(hours=1))
+    monkeypatch.setattr(budget, "SWEEP_RELEASE", now()+timedelta(minutes=10))
+    seed(ledger, 5804.2)
+    ops = PacketOperations(ledger)
+    for endpoint, purpose in [(PRICE, "refresh"), (PRICE, "confirmation"), (SEARCH, "discovery"),
+                              ("/v1/yahoo/fx", "fx"), ("/v1/stockx/asks", "refresh")]:
+        with pytest.raises(OperatingBudgetDeferred):
+            ops.begin(endpoint, purpose, "", 1)
+    state = budget.window(ledger.conn, 6000, 1000, now())
+    assert state["credits_used"] == 7919.2 and state["credits_available"] == 0
+    later = budget.window(ledger.conn, 6000, 1000, now()+timedelta(minutes=11))
+    assert later["credits_used"] == 5804.2 and later["sweep_hold"] == 0
+
+
+def test_drift_is_held_once_across_clients_and_not_refunded_by_a_top_up(ledger):
+    ops = PacketOperations(ledger)
+    ops.finish(ops.begin(PRICE, "refresh", "a", 1), 200, remaining=10000)
+    first = ops.begin(PRICE, "refresh", "b", 1)
+    second = ops.begin(PRICE, "refresh", "c", 1)
+    ops.finish(second, 200, remaining=9998)
+    ops.finish(first, 200, remaining=9999)
+    assert budget.window(ledger.conn, 6000, 1000, now())["balance_hold"] == 0
+    ops.finish(ops.begin(PRICE, "refresh", "d", 1), 200, remaining=9900)
+    ops.finish(ops.begin(PRICE, "refresh", "e", 1), 200, remaining=9899)
+    ops.finish(ops.begin(PRICE, "refresh", "f", 1), 200, remaining=11000)
+    state = budget.window(ledger.conn, 6000, 1000, now())
+    assert state["balance_hold"] == 97 and state["credits_used"] == 103
+    assert budget.window(ledger.conn, 6000, 1000, now()+timedelta(hours=25))["balance_hold"] == 0
+
+
+def test_ambiguous_timeouts_remain_covered_clear_rejections_release(ledger):
+    ops = PacketOperations(ledger)
+    bad = ops.begin(PRICE, "refresh", "timeout", 1)
+    ops.finish(bad, 0, error_kind="ReadTimeout")
+    ops.finish(bad, 0, error_kind="ConnectTimeout")
+    ops.finish(ops.begin(PRICE, "refresh", "retry", 1), 503)
+    ops.finish(ops.begin(PRICE, "refresh", "valid", 0.01), 200)
+    ops.finish(ops.begin("/v1/yahoo/fx", "fx", "", 0.5), 200)
+    assert budget.window(ledger.conn, 6000, 1000, now())["credits_used"] == 2.5
+
+
+def test_catalog_is_a_sublimit_and_not_an_extra_pool(ledger):
+    seed(ledger, 1000, SEARCH)
+    ops = PacketOperations(ledger)
+    with pytest.raises(OperatingBudgetDeferred) as exc:
+        ops.begin(SEARCH, "confirmation", "search", 1)
+    assert exc.value.catalog_only
+    assert ops.begin(PRICE, "refresh", "existing", 1)
+    assert budget.window(ledger.conn, 6000, 1000, now())["credits_used"] == 1001
+
+
+def test_real_transport_hook_requires_reserved_authority(ledger, monkeypatch):
+    seed(ledger, 5849)
+    calls = []
+
+    async def run():
+        client = PacketClient("fake", ledger, GoatConfig())
+        hooks = client._http.event_hooks
+        await client._http.aclose()
+        client._throttle = AsyncMock()
+        client._http = httpx.AsyncClient(base_url="https://api.pckt.sh", event_hooks=hooks,
+            transport=httpx.MockTransport(lambda req: calls.append(req.url.path) or httpx.Response(200, json={})))
+        try:
+            with pytest.raises(PacketBudgetExhausted):
+                await client._http.get(PRICE)
+            await packet_job("Sourcing board")(client.get)(PRICE)
+            with pytest.raises(PacketBudgetExhausted):
+                await packet_job("Alias repricing")(client.get)(PRICE)
+            with client.confirmation():
+                await packet_job("Live inventory")(client.get)(PRICE)
+            monkeypatch.delenv("RAILWAY_SERVICE_ID")
+            monkeypatch.delenv("ARB_PACKET_AUTHORITY")
+            with client.confirmation(), pytest.raises(PacketBudgetExhausted, match="Live Packet"):
+                await client.get(PRICE)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert calls == [PRICE, PRICE]

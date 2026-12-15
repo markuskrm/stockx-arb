@@ -19,6 +19,7 @@ import zlib
 
 from arb.config import Secrets
 from arb.db import Database
+from arb.goat.budget import SWEEP_RELEASE as RELEASE, window
 from arb.goat.client import PacketClient, validate_alias_prices
 from arb.goat.market import GoatMarket, packet_snapshot_key, size_key
 from arb.goat.operations import operating_limits, packet_job
@@ -30,9 +31,6 @@ from arb.profit import alias_payout
 JOB = "Alias repricing a37231e8c344"
 STATE = "alias-repricing-a37231e8c344.json"
 SINCE = "2026-12-15T21:40:19+00:00"
-# An earlier sweep on this account is outside the scanner's ledger.
-# Hold the entire amount until its final request has aged out.
-RELEASE = datetime.fromisoformat("2026-12-16T09:19:21+00:00")
 BATCH = 4
 INTERVAL = 300
 
@@ -65,31 +63,31 @@ class PriceMarket(GoatMarket):
         return rate if fresh else None
 
 
-def room(conn, external, now):
+def room(conn, now):
     """Leave the full confirmation reserve intact, in addition to independent usage."""
     def value(key):
         row = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
         return row[0] if row else None
 
     policy = json.loads(value("packet:pilot") or "{}")
-    cutoff, last_id, daily, _ = operating_limits(policy)
-    used, pending = conn.execute("""
-        SELECT coalesce(sum(estimated_credits),0),
-               coalesce(sum(CASE WHEN completed_at IS NULL THEN estimated_credits ELSE 0 END),0)
-        FROM packet_usage WHERE started_at>=? AND id>?""", (cutoff, last_id)).fetchone()
+    _, _, daily, catalog = operating_limits(policy)
+    account = window(conn, daily, catalog, now)
+    daily = account["credits_per_24h"]
+    pending = account["pending_credits"]
     reserve = min(150, int(daily * .025))
     balance = json.loads(value("packet:remaining") or "{}")
     observed = datetime.fromisoformat(balance["observed_at"]) if balance else None
     current = bool(observed and timedelta(0) <= now - observed < timedelta(hours=1))
     remaining = float(balance["credits"]) if current else 0
-    if not math.isfinite(remaining) or not math.isfinite(external) or external < 0:
+    if not math.isfinite(remaining) or remaining < 0:
         raise ValueError("Invalid balance or usage")
     pause = value("packet:provider_pause_until")
-    cap = min(daily - used - external, remaining - pending) - reserve
+    cap = min(account["credits_available"], remaining - pending) - reserve
     paused = bool(pause and datetime.fromisoformat(pause) > now)
-    return dict(used=used, daily=daily, external=external, reserve=reserve,
-                remaining=remaining if current else None, paused=paused,
-                available=0 if paused or external else max(0, math.floor(cap)))
+    return dict(used=account["credits_used"], daily=daily, tracked=account["tracked_credits"],
+                external=account["sweep_hold"], balance_hold=account["balance_hold"],
+                reserve=reserve, remaining=remaining if current else None, paused=paused,
+                available=0 if paused or now < RELEASE else max(0, math.floor(cap)))
 
 
 def products(conn, ids):
@@ -157,7 +155,7 @@ def cooldown(value):
     return state
 
 
-def inspect_cache(conn, cfg, ids, since, external, job, memo):
+def inspect_cache(conn, cfg, ids, since, job, memo):
     now = utcnow()
     books = {}
     charges = {r[0]: r[1:] for r in conn.execute("""
@@ -177,7 +175,7 @@ def inspect_cache(conn, cfg, ids, since, external, job, memo):
         books[pid] = dict(identity=identity(p), book=memo[pid][1],
                           retry=retry.get("retry_at"), reason=retry.get("reason"),
                           usage=charges.get(p.slug, (0, 0, None)))
-    return dict(at=now.isoformat(), books=books, budget=room(conn, external, now),
+    return dict(at=now.isoformat(), books=books, budget=room(conn, now),
                 empty_minutes=cfg.goat.refresh_minutes_nobid,
                 charged=conn.execute("SELECT coalesce(sum(estimated_credits),0) FROM packet_usage "
                                      "WHERE job=? AND started_at>=?", (job, since)).fetchone()[0])
@@ -201,7 +199,7 @@ def eligible(conn, cfg, gp, since, now, job):
     return not retry or datetime.fromisoformat(retry) <= now
 
 
-async def fill(db, cfg, goat, wanted, since, external, job, stop=None):
+async def fill(db, cfg, goat, wanted, since, job, stop=None):
     """Each paid operation uses regular refresh pacing. No confirmation override."""
     found = products(db.conn, set(wanted))
     attempts = 0
@@ -213,7 +211,7 @@ async def fill(db, cfg, goat, wanted, since, external, job, stop=None):
             continue
         if not goat.active or not eligible(db.conn, cfg, gp, since, utcnow(), job):
             continue
-        if not room(db.conn, external, utcnow())["available"]:
+        if not room(db.conn, utcnow())["available"]:
             break
         # The main worker owns FX refresh. Do not incur an extra request.
         if not goat._cached_fx()[1]:
@@ -297,10 +295,9 @@ def checkpoint(directory, state):
 
 
 def sync(conn, cfg, directory, listings, previous, memo):
-    external = 2115 if utcnow() < RELEASE else 0
     with conn:
         conn.execute("BEGIN")
-        info = inspect_cache(conn, cfg, listings, SINCE, external, JOB, memo)
+        info = inspect_cache(conn, cfg, listings, SINCE, JOB, memo)
     state, batch = reconcile(listings, info, previous)
     checkpoint(directory, state)
     return state, batch
@@ -316,7 +313,7 @@ async def cycle(cfg, directory, stop, listings, conn, get_market, memo):
     if batch and utcnow() >= RELEASE and not stop.is_set():
         market = get_market()
         attempts = await packet_job(JOB)(fill)(
-            market.db, cfg, market, batch, datetime.fromisoformat(SINCE), 0, JOB, stop)
+            market.db, cfg, market, batch, datetime.fromisoformat(SINCE), JOB, stop)
         if attempts:
             state, _ = sync(conn, cfg, directory, listings, state["rows"], memo)
     summary = state["summary"]

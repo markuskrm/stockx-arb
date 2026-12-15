@@ -32,18 +32,20 @@ def shared():
         db.close()
 
 
-def test_hold_and_budget_reserve(shared):
+def test_hold_and_budget_reserve(shared, monkeypatch):
     cfg, db, gp = shared
-    assert job.room(db.conn, 2115, utcnow())["available"] == 0
-    assert job.room(db.conn, 0, utcnow())["available"] == 5850
+    monkeypatch.setattr(job, "RELEASE", utcnow() + timedelta(hours=1))
+    assert job.room(db.conn, utcnow())["available"] == 0
+    monkeypatch.setattr(job, "RELEASE", utcnow() - timedelta(hours=1))
+    assert job.room(db.conn, utcnow())["available"] == 5850
     with db.conn:
         db.conn.execute("INSERT INTO packet_usage(started_at,endpoint,purpose,estimated_credits) "
                         "VALUES (?,?,?,?)", (utcnow().isoformat(), "/v1/alias/prices", "refresh", 5849))
-    assert job.room(db.conn, 0, utcnow())["available"] == 1
+    assert job.room(db.conn, utcnow())["available"] == 1
     db.kv_set("packet:remaining", json.dumps(dict(credits=150, observed_at=utcnow().isoformat())))
-    assert job.room(db.conn, 0, utcnow())["available"] == 0
+    assert job.room(db.conn, utcnow())["available"] == 0
     db.kv_set("packet:remaining", "")
-    assert job.room(db.conn, 0, utcnow())["available"] == 0
+    assert job.room(db.conn, utcnow())["available"] == 0
     with pytest.raises(ValueError):
         job.cohort({f"ARB_ALIAS_PASS_{n}": "1:X:abc12345:1" for n in range(1, 9)})
 

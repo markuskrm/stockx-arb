@@ -254,6 +254,11 @@ def _collect_stats(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, Any]:
     }
     from .goat.operations import usage_summary
     out['goat']['usage'] = usage_summary(conn)
+    account = out['goat']['usage'].get('operating') or {}
+    if 'credits_available' in account:
+        budget = account['credits_per_24h']
+        used = account['credits_used']
+        out['goat'].update(credits_24h=used, budget=budget, percent=round(100 * used / budget, 1))
     pause = out['goat']['usage'].get('provider_pause_until')
     out['goat']['provider_paused'] = bool(pause and _age(pause) is not None and _age(pause) < 0)
     out['goat']['last_success_at'] = kv('packet:last_price_success_at')
@@ -455,7 +460,11 @@ async function tick(){
  ${card("Median bid vs ask",m.median_bid_ask_pct==null?"—":m.median_bid_ask_pct+"%",
         "why sell-now rarely clears")}
  ${card("Packet balance",remaining==null?"Unknown":fmt(remaining)+" cr",
-        `Scanner used ${fmt(used)}${budget==null?"":" of "+fmt(budget)} cr in 24h`
+        `Rolling 24h · ${fmt(used)}${budget==null?"":" of "+fmt(budget)} cr`
+        +(limits?.credits_available==null?"":" · "+fmt(limits.credits_available)+" available"
+          +" · "+fmt(limits.tracked_credits)+" recorded including "+fmt(limits.pending_credits)+" pending"
+          +" · "+fmt(limits.sweep_hold+limits.balance_hold)+" held for other usage")
+        +(limits?.authority_verified===false?" · Shared ledger unavailable":"")
         +(usage.remaining?.observed_at?" · Balance at "+esc(usage.remaining.observed_at.slice(0,16).replace("T"," "))+" UTC":""),
         budget?100*used/budget:null)}
  ${usage.efficiency ? card("New Alias pairs / 1,000 cr (24h)",
@@ -472,6 +481,8 @@ async function tick(){
  h+=`<h2><a href="/ghost">Ghost simulation →</a> &nbsp; <a href="/sourcing">Find pairs to source →</a> &nbsp; <a href="/inventory">Open pickup stock list →</a></h2>`;
  if(usage.by_worker?.length){
   h+=`<details><summary>Packet use in the last 24 hours · ${fmt(usage.unusable_credits)} credits on unusable responses</summary>
+   ${limits?.sweep_hold ? `<p>Earlier clearance sweep · ${fmt(limits.sweep_hold)} credits held until ${esc(limits.sweep_hold_until.slice(0,16).replace("T"," "))} UTC</p>` : ""}
+   ${limits?.balance_hold ? `<p>Unexplained account decline · ${fmt(limits.balance_hold)} credits held for 24 hours</p>` : ""}
    <div class="scroll"><table><tr><th>Worker</th><th class="num">Products priced</th><th class="num">Credits</th><th class="num">Unusable</th></tr>
    ${usage.by_worker.map(r=>`<tr><td>${esc(r.worker)}</td><td class="num">${fmt(r.products)}</td><td class="num">${fmt(r.credits)}</td><td class="num">${fmt(r.unusable)}</td></tr>`).join("")}</table></div>
    ${usage.price_responses?.length ? `<div class="scroll"><table><tr><th>Alias price responses</th><th class="num">Requests</th><th class="num">Distinct products</th></tr>
