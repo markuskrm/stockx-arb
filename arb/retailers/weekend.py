@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from typing import Any, Optional
 from urllib.parse import quote
@@ -69,7 +70,10 @@ _VARIANT_QUERY = """
         regular_price { value }
       } }
       ... on ConfigurableProduct {
-        variants { product { sku stock_status } }
+        variants { product {
+          sku stock_status
+          price_range { minimum_price { final_price { value currency } } }
+        } }
       }
     }
   }
@@ -106,6 +110,9 @@ def size_from_variant_sku(variant_sku: str) -> Optional[str]:
     if "/" not in (variant_sku or ""):
         return None
     label = variant_sku.rsplit("/", 1)[-1].strip().replace(",", ".")
+    # Weekend encodes Hoka/adidas thirds as 37,13 and 44,23 in child SKUs.
+    if variant_sku.upper().startswith(("HK", "AD")) and re.fullmatch(r"[2-5]\d\.[12]3", label):
+        return f"{label[:2]} {label[3]}/3"
     return label or None
 
 
@@ -219,11 +226,18 @@ class WeekendScraper(RetailerScraper):
         sizes: list[RetailSize] = []
         for variant in item.get("variants") or []:
             child = variant.get("product") or {}
-            label = size_from_variant_sku(str(child.get("sku") or ""))
-            if not label:
+            child_sku = str(child.get("sku") or "")
+            label = size_from_variant_sku(child_sku)
+            if not label or child_sku.rpartition("/")[0] != sku:
+                continue
+            minimum = (child.get("price_range") or {}).get("minimum_price") or {}
+            price = minimum.get("final_price") or {}
+            value = price.get("value")
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0 or price.get("currency") != "EUR"):
                 continue
             sizes.append(RetailSize(
-                label=label, system="EU",
+                label=label, system="EU", price=float(value), currency="EUR",
                 in_stock=str(child.get("stock_status")) == "IN_STOCK"))
 
         confirmed = self._product_from_item(

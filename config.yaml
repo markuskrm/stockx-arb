@@ -227,6 +227,19 @@ sourcing:
 
 inventory:
   enabled: true
+  # Footwear with verified historical marketplace bids in the December code audit.
+  # Check individual secondary listings without enabling their entire catalogs.
+  style_watch: [
+    "10001-100", "1155131-BWHT", "1162011-BWHT", "1162011-MVR", "1162012-BRGL", "1162012-VCH",
+    "1162031-BRGL", "14573001", "207937-001", "207937-2YJ", "394055-100", "395205-02",
+    "398846-02", "454350-700", "621716-008", "819352-001", "AR3565-004", "AR3565-101",
+    "AR3566-002", "AR3566-100", "DD1503-101", "DD8959-001", "DD8959-100", "H754LFT",
+    "ID6285", "IH3083", "IH3662", "JH6234", "JI4352", "M1906REE",
+    "M1906RER", "M2002RBK", "M2002RST", "MR530SG", "NF0A8A96-KX7", "TB1100617131",
+    "U1906ROG", "U1906WFD", "U2002RP", "U204LSWA", "U7404OO", "U740BO2",
+    "U740NW2", "U740WM2", "U740WW2", "U9060BLK", "U9060BPM", "U9060GRY",
+    "U9060NRI", "U9060NRJ", "U9060WHT", "VN0009QC6BT1", "WL574EVB"
+  ]
   stock_batch: 12
   stock_refresh_minutes: 60
   bid_refresh_minutes: 30

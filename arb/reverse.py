@@ -33,13 +33,15 @@ def enabled(cfg):
 
 
 def eligible(cfg, opp):
+    from .style_watch import watches
     sku = code_for(opp.retail)
     us = size_key(opp.us_size or (opp.variant.size if opp.variant else None))
     if (not sku or not re.fullmatch(r"[a-zA-Z0-9._ -]{4,36}", sku) or len(normalize_style_code(sku)) < 4
             or not us or us[0] != "us" or not opp.size_label or opp.retail.size_stock_unverified
             or opp.match_confidence < max(.95, cfg.filters.alert_min_confidence)
             or not opp.retail.price_verified or not opp.retail.in_stock
-            or opp.retail.retailer not in live_bid_retailers(cfg)):
+            or (opp.retail.retailer not in live_bid_retailers(cfg)
+                and not watches(cfg, opp.retail.retailer, sku))):
         return False
     if opp.stockx and (not stockx_matches(sku, opp.stockx)
                        or opp.variant.product_id != opp.stockx.product_id

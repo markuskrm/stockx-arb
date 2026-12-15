@@ -560,6 +560,11 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
                    for name in price_names}
         extra = []
+        if (cfg.inventory.style_watch and not dry_run and not retailer_filter
+                and cfg.execution_country == "EE" and not cfg.operator_profile_id):
+            from .style_watch import run_style_watch
+            extra.append(run_style_watch(market_cfg, db, resolver, provider,
+                                         goat.client if goat else None, notifier))
         if (cfg.sourcing.enabled and not dry_run and not retailer_filter
                 and cfg.execution_country == "EE" and not cfg.operator_profile_id):
             from .sourcing_worker import run_sourcing

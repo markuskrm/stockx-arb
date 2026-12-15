@@ -88,11 +88,17 @@ class SnsScraper(RetailerScraper):
         offers = node.get("offers") or []
         if isinstance(offers, dict):
             offers = [offers]
+        parent_sku = str(node.get("sku") or "")
+        parent = re.fullmatch(r"([A-Z]{2}\d{4}[-_]\d{3})(?:[-_]W?\d{1,2}(?:\.5)?)?", parent_sku, re.I)
         sizes: list[RetailSize] = []
         for offer in offers:
             sku = str(offer.get("sku") or "")
+            if parent and sku and not re.fullmatch(
+                    re.escape(parent[1]) + r"[-_]W?\d{1,2}(?:\.5)?Y?", sku, re.I):
+                continue
             m = _US_SUFFIX_RE.search(sku)
-            us = m.group(1) if m else None
+            womens = re.fullmatch(r"(?:[A-Z]{2}\d{4}|\d{6})[-_]\d{3}[-_]W(\d{1,2}(?:\.5)?)", sku, re.I)
+            us = womens[1] + "W" if womens else (m.group(1) if m else None)
             try:
                 price = float(offer.get("price"))
             except (TypeError, ValueError):
@@ -113,7 +119,6 @@ class SnsScraper(RetailerScraper):
         buyable = [s for s in sizes if s.in_stock] or sizes
         cheapest = min(buyable, key=lambda s: s.price)
 
-        parent_sku = str(node.get("sku") or "")
         style = None
         if parent_sku:
             candidates = style_code_candidates_from_sku(parent_sku.replace("-", "_"))

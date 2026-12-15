@@ -248,6 +248,7 @@ class RetentionConfig(BaseModel):
 
 class InventoryConfig(BaseModel):
     enabled: bool = False
+    style_watch: list[str] = Field(default_factory=list, max_length=250)
     stock_batch: int = Field(default=12, ge=1, le=100)
     market_batch: int = Field(default=100, ge=1, le=2000)
     stock_refresh_minutes: int = Field(default=60, ge=1)
@@ -321,9 +322,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     else:
         raw = {}
-    # Railway keeps account settings on the volume. Older volume configs
-    # inherit just the new sourcing section, never the bundled seller policy.
-    if path is None and os.environ.get("ARB_CONFIG_PATH") and "sourcing" not in raw:
+    # Railway keeps account settings on the volume. Inherit only the missing
+    # sourcing section and watch list. An explicit empty list opts out.
+    if path is None and os.environ.get("ARB_CONFIG_PATH"):
         defaults = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
-        raw["sourcing"] = defaults["sourcing"]
+        raw.setdefault("sourcing", defaults["sourcing"])
+        if raw.get("inventory", {}).get("enabled"):
+            raw["inventory"].setdefault("style_watch", defaults["inventory"].get("style_watch", []))
     return AppConfig(**raw)
