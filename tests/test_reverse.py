@@ -281,7 +281,12 @@ def test_delivery_failure_wrong_webhook_and_size_grouping(setup):
     now = utcnow()
     q = Quote("StockX:v", now, 150, "https://stockx.com/shoe")
     o = Offer("rademar", "@everyone", None, 70, 2, now)
-    units = allocate(cfg,[o],[q],{q.key:book(q,(150,3))},now,{"ballzy":1})
+    snapshot = book(q, (150, 3))
+    # Evaluate at the time the book was observed, including on sub-ms clocks.
+    units = allocate(cfg, [o], [q], {q.key: snapshot}, snapshot.observed_at, {"ballzy": 1})
+    assert len(units) == 2
+    before = snapshot.observed_at - timedelta(microseconds=1)
+    assert not allocate(cfg, [o], [q], {q.key: snapshot}, before, {"ballzy": 1})
     body = payload("SKU", "Shoe", {"EU 42": units, "EU 43": units})
     assert len(body["embeds"][0]["fields"]) == 2
     assert "@everyone" not in str(body) and "2×" in str(body)
