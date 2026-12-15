@@ -29,6 +29,7 @@ def test_retail_oauth_catalog_market_delivery_dedup_and_restock(tmp_path, monkey
     monkeypatch.setenv("RAILWAY_SERVICE_ID", "test-service")
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "test-environment")
     monkeypatch.setenv("ARB_PACKET_AUTHORITY", "test-service:test-environment")
+    monkeypatch.setenv("PACKET_API_KEY", "test-packet")
     monkeypatch.setattr(budget, "LEDGER", cfg.db_file)
     ledger = Database(cfg.db_file)
     try:

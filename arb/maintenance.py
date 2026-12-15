@@ -170,7 +170,8 @@ class Maintenance:
             archive = work / "archive.zip"
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zipped:
                 zipped.write(snapshot, "state.db")
-                zipped.write(env_path, ".env")
+                from .packet_credentials import recovery_env
+                zipped.writestr(".env", recovery_env(env_path.read_text(encoding="utf-8-sig")))
                 zipped.write(cfg_path, "config.yaml")
             digest = hashlib.sha256()
             with archive.open("rb") as stream:

@@ -101,6 +101,7 @@ async def provider_probes(cfg):
 
 def run_verification(runtime,port):
     report_path=runtime.directory/'live-verification.json'
+    session_start = datetime.now(timezone.utc).isoformat()
     while not runtime.stopping.wait(10):
         if runtime.importing or not runtime.imported.exists() or not runtime.marker.exists():continue
         try:
@@ -118,6 +119,13 @@ def run_verification(runtime,port):
                 from .goat.budget import sweep_evidence, SWEEP_RELEASE
                 account = usage.get('operating') or {}
                 report['packet_accounting']['shared_budget'] = account
+                # Passive verification only. No credit exceptions during rotation.
+                if account.get('authority_verified'):
+                    auth = conn.execute("""SELECT status,completed_at FROM packet_usage
+                        WHERE started_at>=? AND (status BETWEEN 200 AND 299 OR status IN (401,403))
+                        ORDER BY id DESC LIMIT 1""", (session_start,)).fetchone()
+                    report['packet_accounting']['session_auth'] = (
+                        {'http_status': auth[0], 'observed_at': auth[1]} if auth else None)
                 if account.get('sweep_hold') and datetime.now(timezone.utc) < SWEEP_RELEASE:
                     report['packet_accounting']['sweep_audit'] = sweep_evidence(conn)
                 report['packet_accounting']['jobs'] = [

@@ -31,7 +31,14 @@ class Secrets(BaseSettings):
     discord_ghost_webhook_url: str = Field(default="", repr=False)
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
-    packet_api_key: str = ""
+    packet_api_key: str = Field(default="", repr=False, exclude=True)
+
+    def model_post_init(self, __context):
+        if os.environ.get("ARB_PACKET_AUTHORITY") or os.environ.get("RAILWAY_SERVICE_ID"):
+            # Even an explicit file or constructor override cannot reactivate
+            # a retired key on the production scanner.
+            from .packet_credentials import service_key
+            self.packet_api_key = service_key()
 
     @property
     def packet_configured(self) -> bool:

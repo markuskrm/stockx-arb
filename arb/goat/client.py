@@ -175,7 +175,11 @@ class PacketClient:
 
     async def _require_reservation(self, request):
         """Last check before the real HTTP transport, even on an unconfigured host."""
-        if (not shared.is_authority(self.db.conn) or self._reservation is None
+        from ..packet_credentials import service_key
+        if (not self.api_key or self.api_key != service_key()
+                or request.url.scheme != "https" or request.url.port not in (None, 443)
+                or request.url.host not in {"api.pckt.sh", "va.edge.api.pckt.sh", "kr.edge.api.pckt.sh"}
+                or not shared.is_authority(self.db.conn) or self._reservation is None
                 or not self.db.conn.execute(
                     "SELECT 1 FROM packet_usage WHERE id=? AND endpoint=? "
                     "AND estimated_credits>0 AND completed_at IS NULL",
@@ -253,7 +257,7 @@ class PacketClient:
                         self._reservation = None
                 except httpx.HTTPError as e:
                     self.operations.finish(usage_id, 0, error_kind=type(e).__name__)
-                    last = f"network: {e}"
+                    last = f"network: {type(e).__name__}"
                     resp = None
                 except BaseException as exc:
                     self.db.release_goat_api_request(reservation)
@@ -289,8 +293,8 @@ class PacketClient:
                         return None
                     if resp.status_code in (401, 403):
                         raise PacketUnavailable(resp.status_code,
-                                                _error_message(resp), path)
-                    message = _error_message(resp)
+                                                "Packet denied access", path)
+                    message = str(_error_message(resp))
                     if resp.status_code == 426 and "credit" in message.lower():
                         self.db.kv_set("packet:provider_pause_until", (datetime.now(timezone.utc)
                                        + timedelta(hours=1)).isoformat())
@@ -298,7 +302,7 @@ class PacketClient:
                             f"Packet account is out of credits: {message}")
                     if (400 <= resp.status_code < 500
                             and resp.status_code not in (426, 429)):
-                        raise PacketError(resp.status_code, message, path)
+                        raise PacketError(resp.status_code, "Packet request rejected", path)
                     last = f"HTTP {resp.status_code}"
                 if attempt == MAX_RETRIES:
                     break

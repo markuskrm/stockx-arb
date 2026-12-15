@@ -31,6 +31,7 @@ def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("RAILWAY_SERVICE_ID", "scanner")
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "prod")
     monkeypatch.setenv("ARB_PACKET_AUTHORITY", "scanner:prod")
+    monkeypatch.setenv("PACKET_API_KEY", "fake")
     path = tmp_path / "state.db"
     monkeypatch.setattr(budget, "LEDGER", path)
     monkeypatch.setattr(budget, "SWEEP_START", now() + timedelta(days=1))
@@ -173,3 +174,26 @@ def test_real_transport_hook_requires_reserved_authority(ledger, monkeypatch):
 
     asyncio.run(run())
     assert calls == [PRICE, PRICE]
+
+
+@pytest.mark.parametrize("base, supplied", [
+    ("https://api.pckt.sh", "old-file-value"),
+    ("https://other.invalid", "fake"),
+    ("http://api.pckt.sh", "fake"),
+])
+def test_other_credential_or_destination_never_reaches_transport(ledger, base, supplied):
+    async def run():
+        client = PacketClient(supplied, ledger, GoatConfig())
+        hooks = client._http.event_hooks
+        await client._http.aclose()
+        client._throttle = AsyncMock()
+        client._http = httpx.AsyncClient(base_url=base, event_hooks=hooks,
+            transport=httpx.MockTransport(lambda req: pytest.fail("Unexpected provider request")))
+        try:
+            with pytest.raises(PacketBudgetExhausted):
+                await client.get(PRICE)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert budget.window(ledger.conn, 6000, 1000, now())["credits_used"] == 0

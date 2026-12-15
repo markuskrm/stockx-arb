@@ -125,7 +125,8 @@ class Runtime(ResumableUpload):
                         required = archive.getinfo('state.db').file_size + IMPORT_DISK_RESERVE
                         if shutil.disk_usage(self.directory).free < required:
                             raise ValueError('Insufficient volume space for database import')
-                        imported_env = archive.read('.env').decode('utf-8-sig')
+                        from .packet_credentials import recovery_env
+                        imported_env = recovery_env(archive.read('.env').decode('utf-8-sig'))
                         imported_config = archive.read('config.yaml').decode('utf-8-sig')
                         from .config import AppConfig
                         imported_cfg = AppConfig.model_validate(yaml.safe_load(imported_config) or {})
@@ -239,6 +240,8 @@ def main():
     if not os.environ.get('DASHBOARD_USERNAME') or not os.environ.get('DASHBOARD_PASSWORD'):
         raise SystemExit('Railway requires dashboard credentials')
     runtime = Runtime(load_config(), data_dir())
+    from .packet_credentials import source_status
+    print("Packet credential " + json.dumps(source_status(runtime.directory)), flush=True)
     from .dashboard import create_server
     server = create_server(runtime.cfg, '0.0.0.0', int(os.environ.get('PORT', '8080')), runtime)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

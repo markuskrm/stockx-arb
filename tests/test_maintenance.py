@@ -52,6 +52,8 @@ def test_export_is_consistent_and_restore_preserves_alerts(runtime, monkeypatch,
     restore.mkdir()
     with zipfile.ZipFile(path) as archive:
         assert set(archive.namelist()) == {"state.db", ".env", "config.yaml"}
+        assert b"private-test-secret" not in archive.read(".env")
+        assert b"PACKET_API_KEY" not in archive.read(".env")
         archive.extract("state.db", restore)
     with closing(sqlite3.connect(restore / "state.db")) as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
@@ -258,3 +260,38 @@ def test_automatic_backup_retries_failed_daily_job_once_per_start(runtime, monke
     assert finished(ops, job)["status"] == "completed"
     assert ops.start("backup", job, retry_backup=True)["status"] == "completed"
     assert attempts == [job, job]
+
+
+def test_packet_file_never_overrides_or_replaces_service_key(tmp_path, monkeypatch):
+    from arb.config import Secrets
+    from arb.packet_credentials import source_status
+    path = tmp_path / ".env"
+    path.write_text("export PACKET_API_KEY=retired-value\nSTOCKX_CLIENT_ID=preserved\n")
+    monkeypatch.setenv("ARB_ENV_FILE", str(path))
+    monkeypatch.setenv("ARB_PACKET_AUTHORITY", "scanner:prod")
+    monkeypatch.delenv("PACKET_API_KEY", raising=False)
+    assert not Secrets(_env_file=path).packet_configured
+    monkeypatch.setenv("PACKET_API_KEY", "new-service-value")
+    settings = Secrets(_env_file=path, packet_api_key="constructor-value")
+    assert settings.packet_api_key == "new-service-value"
+    assert settings.stockx_client_id == "preserved"
+    assert "new-service-value" not in repr(settings)
+    assert "packet_api_key" not in settings.model_dump()
+    status = source_status(tmp_path)
+    assert status == {"source": "service_variable", "different_from_file": True, "file_fallback": False}
+    monkeypatch.setenv("PACKET_API_KEY", "retired-value")
+    assert source_status(tmp_path)["different_from_file"] is False
+    monkeypatch.delenv("PACKET_API_KEY")
+    assert not Secrets(_env_file=path).packet_configured
+
+
+def test_recovery_excludes_exports_duplicates_and_multiline_values(monkeypatch):
+    from arb.packet_credentials import recovery_env
+    monkeypatch.setenv("PACKET_API_KEY", "runtime-only-value")
+    body = ("\ufeffexport PACKET_API_KEY = 'old\nvalue'\n"
+            "KEEP=1\npacket_api_key=duplicate\nOTHER='two words'\n")
+    assert recovery_env(body).split() == "KEEP=1\nOTHER='two words'".split()
+    with pytest.raises(ValueError):
+        recovery_env("EXTRA=runtime-only-value")
+    with pytest.raises(ValueError):
+        recovery_env("PACKET_API_KEY='unterminated")
