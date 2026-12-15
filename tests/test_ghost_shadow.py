@@ -172,8 +172,14 @@ def test_market_snapshot_and_worker_path(setup, monkeypatch):
     p.price = 55
     p.url = "https://www.rademar.ee/toode/nike"
     db.upsert_retail_product(p)
+    old = p.model_copy(update={"url": p.url + "-retired", "price": 45})
+    db.upsert_retail_product(old)
+    with db.conn:
+        db.conn.execute("UPDATE retail_products SET last_seen='2025-01-01' WHERE url=?", (old.url,))
     market = snapshot(cfg.db_file)
-    assert market["coverage"]["rademar"]["catalog_products"] == 1
+    assert market["coverage"]["rademar"]["catalog_products"] == 2
+    assert market["coverage"]["rademar"]["retired_urls"] == 1
+    assert all(c["url"] == p.url for c in market["candidates"])
     assert market["candidates"]
     market["account"] = dict(at=utcnow().isoformat(), status="verified", items=[])
     mock = AsyncMock(return_value={"nike": (utcnow().isoformat(), {"42": {"Shop": 2}}, {"42": 55})})
@@ -183,6 +189,17 @@ def test_market_snapshot_and_worker_path(setup, monkeypatch):
     assert not report["pending"] and not report["rows"]
     json.dumps(saved, allow_nan=False)
     json.dumps(report, allow_nan=False)
+
+
+def test_prioritize_manual_then_shortlist_over_discovery(monkeypatch):
+    pairs = [dict(PAIR, key="ballzy:" + x, slug=x) for x in ("new", "shortlist", "urgent")]
+    previous = {"tracked": {p["key"]: dict(candidate=p, attempted_at=AT.isoformat(),
+        last_list_action="LIST Alias") for p in pairs[1:]}}
+    mock = AsyncMock(return_value=(None, {}, None))
+    monkeypatch.setattr(ghost_inventory, "observe", mock)
+    asyncio.run(ghost_inventory.refresh(dict(candidates=pairs, pricing=PRICING), previous,
+                                       [["ballzy:urgent", "Alias", 140, "LISTED"]]))
+    assert [c.args[1] for c in mock.await_args_list] == ["urgent", "shortlist", "new"]
 
 
 def test_worker_upgrade_retains_old_watch_without_using_expired_ask(monkeypatch):

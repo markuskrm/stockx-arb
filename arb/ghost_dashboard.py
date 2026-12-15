@@ -76,7 +76,7 @@ function render(){
  esc(q.ahead)+small(q.days==null?'Timing unknown':'~'+q.days+' days'),date(r.checked)+small('Market '+date(q.at))]});
  note='One paper ask per size across shops and venues. The score uses quantity, freshness, backup stores and repeated observations. Hover over the score for details.';
  }
- $('grid').innerHTML=table(head,rows);$('count').textContent=rows.length+' rows';$('note').textContent=note;
+ $('grid').innerHTML=table(head,rows);$('count').textContent=rows.length+(rows.length===1?' row':' rows');$('note').textContent=note;
 }
 async function refresh(){
  try{const response=await fetch('/api/ghost',{cache:'no-store'});if(!response.ok)throw Error('Refresh failed');

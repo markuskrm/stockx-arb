@@ -327,11 +327,20 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
         def priority(entry):
             _, pairs = entry
             if pairs[0].get("catalog_only"):
-                return (1, "", 0)
+                return (3, "", 0)
             keys = [pair["key"] for pair in pairs]
-            already_watched = any(key in urgent for key in keys)
+            # Keep today's shortlist warm even while the paper portfolio
+            # considers more branches and charges its own collection allowance.
+            if any(key in urgent for key in keys):
+                tier = 0
+            elif any(tracked.get(key, {}).get("last_list_action") for key in keys):
+                tier = 1
+            elif any(tracked.get(key, {}).get("last_stock") == "available" for key in keys):
+                tier = 2
+            else:
+                tier = 4
             last_checked = min(tracked.get(key, {}).get("attempted_at", "") for key in keys)
-            return (0 if already_watched else 2, last_checked, -max(p.get("profit", 0) for p in pairs))
+            return (tier, last_checked, -max(p.get("profit", 0) for p in pairs))
 
         results = {}
         for slug, pairs in sorted(targets["ballzy"].items(), key=priority):

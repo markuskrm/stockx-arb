@@ -128,6 +128,10 @@ def snapshot(path, tracked_keys=()):
                 SELECT retailer,url,stock_checked_at,stock_hash FROM inventory_state
                 WHERE retailer IN ('teamsport','reede') AND NOT coalesce(length(stock_error),0)
                   AND stock_checked_at>=?""", (cutoff,))}
+        latest_rademar = dict(db.execute("""
+            SELECT style_code, MAX(last_seen) FROM retail_products
+            WHERE retailer='rademar' AND style_code IS NOT NULL GROUP BY style_code
+        """))
         for row in db.execute("""
             SELECT * FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))
         """, (shops,)):
@@ -135,6 +139,13 @@ def snapshot(path, tracked_keys=()):
             stats["catalog_products"] += 1
             if not row["style_code"] or not row["price"]:
                 continue
+            if (row["retailer"] == "rademar" and row["last_seen"]
+                    and row["last_seen"] < (latest_rademar.get(row["style_code"]) or "")):
+                # Retired URLs can remain cheaper than a replacement listing
+                # of the same style for months. Do not let them win forever.
+                if row["last_seen"] < (now - timedelta(days=7)).isoformat():
+                    stats["retired_urls"] += 1
+                    continue
             style = normalize_style_code(row["style_code"])
             ids = by_style.get(style, set())
             if len(ids) != 1:
@@ -184,7 +195,7 @@ def snapshot(path, tracked_keys=()):
             # The online catalog can omit sizes that are still on a store shelf.
             # A candidate inferred from a size chart still needs the retailer's
             # exact EU label in its physical pickup feed before publication.
-            for variant in ([] if web else variants[pid]):
+            for variant in ([] if web or pair.retailer == "rademar" else variants[pid]):
                 eu = (variant.conversions.get("eu") or variant.conversions.get("eu w")
                       or variant.conversions.get("eu m"))
                 if eu:

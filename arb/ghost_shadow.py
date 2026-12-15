@@ -43,7 +43,7 @@ def _identity(p):
 
 def _reason(stock, retail, score, q, cfg, floor):
     if stock == "out":
-        return "Stock lost"
+        return "Out of stock"
     if stock != "available":
         return "Verify branch" if stock == "web only" else "Stock unknown"
     if not retail:
@@ -237,7 +237,8 @@ def simulate(market, candidates, observations, previous, listed, now, inputs=Non
             shop=chosen["shop"], shops=list(chosen["shops"]), system=chosen["system"],
             opened=old["opened"] if unchanged else stamp, checked=stamp, id=q["id"],
             consumed=old.get("consumed", old["opened"]) if unchanged else stamp,
-            venue=q["venue"], ask=q["ask"], net=q["net"], ahead=old["ahead"] if unchanged else q["ahead"])
+            venue=q["venue"], ask=q["ask"], net=q["net"],
+            ahead=old["ahead"] if unchanged and old["ahead"] is not None else q["ahead"])
     for row in rows:
         if row["reason"] == "Eligible":
             row["reason"] = "Match observed"
