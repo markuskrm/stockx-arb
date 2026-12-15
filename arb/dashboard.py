@@ -635,6 +635,10 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 except ValueError:
                     self._send(b'{"error":"Invalid backup or range"}', "application/json", 400)
                 return
+            if runtime is not None and self.path in ("/api/alias-repricing", "/alias-repricing.csv"):
+                from .alias_repricing import report
+                self._send(*report(runtime.directory, self.path.endswith(".csv")))
+                return
             if runtime is not None and self.path == "/api/runtime":
                 self._send(json.dumps(runtime.status()).encode(), "application/json")
                 return

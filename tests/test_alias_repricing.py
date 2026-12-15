@@ -1,0 +1,107 @@
+"""Use mock provider responses and an isolated ledger during the Railway build."""
+import asyncio
+import copy
+from datetime import timedelta
+import json
+import threading
+
+import pytest
+
+from arb import alias_repricing as job
+from arb.config import AppConfig
+from arb.db import Database
+from arb.goat.market import FX_KV_KEY
+from arb.models import GoatProduct, utcnow
+from test_packet_contract import SLUG, VALID
+from test_packet_daily_operation import policy
+from test_packet_unknown_cooldown import make_client
+
+
+@pytest.fixture
+def shared():
+    db = Database(":memory:")
+    policy(db, daily=6000, catalog=1000)
+    cfg = AppConfig()
+    db.kv_set("packet:remaining", json.dumps(dict(credits=17000, observed_at=utcnow().isoformat())))
+    db.kv_set(FX_KV_KEY, "0.91|" + utcnow().isoformat())
+    gp = GoatProduct(product_id="777", sku="IW1282600", slug=SLUG, gender="youth")
+    db.put_goat_product("sku:" + gp.sku, gp)
+    try:
+        yield cfg, db, gp
+    finally:
+        db.close()
+
+
+def test_hold_and_budget_reserve(shared):
+    cfg, db, gp = shared
+    assert job.room(db.conn, 2115, utcnow())["available"] == 0
+    assert job.room(db.conn, 0, utcnow())["available"] == 5850
+    with db.conn:
+        db.conn.execute("INSERT INTO packet_usage(started_at,endpoint,purpose,estimated_credits) "
+                        "VALUES (?,?,?,?)", (utcnow().isoformat(), "/v1/alias/prices", "refresh", 5849))
+    assert job.room(db.conn, 0, utcnow())["available"] == 1
+    db.kv_set("packet:remaining", json.dumps(dict(credits=150, observed_at=utcnow().isoformat())))
+    assert job.room(db.conn, 0, utcnow())["available"] == 0
+    db.kv_set("packet:remaining", "")
+    assert job.room(db.conn, 0, utcnow())["available"] == 0
+    with pytest.raises(ValueError):
+        job.cohort({f"ARB_ALIAS_PASS_{n}": "1:X:abc12345:1" for n in range(1, 9)})
+
+
+@pytest.mark.parametrize("outcome", ["bid", "no_bid", "unusable_response"])
+def test_restart_only_charges_one_refresh(shared, monkeypatch, tmp_path, outcome):
+    cfg, db, gp = shared
+    now = utcnow()
+    monkeypatch.setattr(job, "SINCE", (now - timedelta(minutes=5)).isoformat())
+    monkeypatch.setattr(job, "RELEASE", now - timedelta(minutes=1))
+    records = {gp.product_id: (gp.sku, job.checksum(gp.slug + "|youth"), True)}
+    body = copy.deepcopy(VALID)
+    if outcome == "no_bid":
+        del body["availability"][0]["highest_offer_cents"]
+    if outcome == "unusable_response":
+        body = {}
+    calls = []
+
+    async def run():
+        client = await make_client(db, calls, body)
+        market = job.PriceMarket(client, db, cfg.goat)
+        try:
+            for _ in range(2):
+                assert await job.cycle(cfg, tmp_path, threading.Event(), records, db, market)
+        finally:
+            await market.close()
+
+    asyncio.run(run())
+    assert calls == [SLUG]
+    state = job.read_state(tmp_path)
+    assert state["summary"]["job_credits"] == 1
+    assert state["summary"]["checked"] == int(outcome != "unusable_response")
+    row = state["rows"]["777"]
+    assert row["status"] == outcome
+    assert row["gender"] == "youth"
+    assert db.conn.execute("SELECT purpose FROM packet_usage WHERE job=?", (job.JOB,)).fetchone()[0] == "refresh"
+    assert outcome in job.report(tmp_path, True)[0].decode()
+    assert json.loads(job.report(tmp_path, False)[0])["pending"] == 0
+
+
+def test_native_reuse_ttl_and_identity():
+    now = job.RELEASE + timedelta(hours=1)
+    records = {str(n): ("ABC1", job.checksum("shoe|women"), True) for n in range(10)}
+    books = {pid: dict(identity=["ABC1", "shoe", "women"], book=None) for pid in records}
+    books["0"]["book"] = dict(at=now.isoformat(), bids={"9": [110, 82]}, sizes=1)
+    books["1"]["book"] = dict(at=(now-timedelta(hours=13)).isoformat(), bids={}, sizes=2)
+    books["2"]["identity"][2] = "men"
+    books["3"]["retry"] = (now + timedelta(minutes=20)).isoformat()
+    info = dict(at=now.isoformat(), books=books, empty_minutes=1440,
+                budget={"available": 40}, charged=0)
+    state, batch = job.reconcile(records, info, {})
+    assert state["summary"]["checked"] == state["summary"]["with_bids"] == 1
+    assert state["summary"]["review"] == 1
+    assert state["rows"]["1"]["status"] == "empty_book_wait"
+    assert state["rows"]["2"]["status"] == "identity_review"
+    assert state["rows"]["3"]["status"] == "cooldown"
+    assert len(batch) == 4 and not set(batch).intersection({"0", "1", "2", "3"})
+    books["0"]["book"] = None
+    info["budget"]["available"] = 0
+    second, batch = job.reconcile(records, info, state["rows"])
+    assert second["rows"]["0"]["status"] == "bid" and not batch

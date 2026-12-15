@@ -202,6 +202,9 @@ class Runtime(ResumableUpload):
                                           text=True, encoding='utf-8', errors='replace')
             threading.Thread(target=self._forward_logs, daemon=True).start()
             print('Railway scanner started', flush=True)
+            if os.environ.get('ARB_ALIAS_PASS_1'):
+                from .alias_repricing import start
+                start(self.cfg, self.directory, self.stopping)
 
     def _forward_logs(self):
         logger = logging.getLogger('railway.scanner.output')
