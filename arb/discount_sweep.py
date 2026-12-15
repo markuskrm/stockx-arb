@@ -7,6 +7,7 @@ from collections import Counter
 from .goat.market import packet_snapshot_key
 from .goat.operations import packet_job
 from .matching import normalize_style_code
+from .product_codes import code_for
 from .models import utcnow
 from .reverse_supply import freight
 from .sourcing import Board, _retail
@@ -26,7 +27,7 @@ def eligible(conn, cfg, styles, counts, now, shop, fraction):
 async def fill_missing(cfg, db, goat, shop, fraction):
     """Deduplicate listings, reuse known empty books and rotate over missing SKUs."""
     now, counts = utcnow(), Counter()
-    codes = {normalize_style_code(p.style_code): p.style_code for p, *_ in
+    codes = {normalize_style_code(code_for(p)): code_for(p) for p, *_ in
              eligible(db.conn, cfg, None, counts, now, shop, fraction)}
     catalog = {code: (sx, gp) for code, sx, gp in _catalog(db.conn, cfg, counts) if code in codes}
     attempts = 0

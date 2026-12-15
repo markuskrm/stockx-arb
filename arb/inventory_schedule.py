@@ -7,6 +7,7 @@ import math
 import re
 
 from .matching import style_ids_match
+from .product_codes import code_for, stockx_matches
 
 
 def cached_market_wait(product, cfg, db):
@@ -30,19 +31,20 @@ def cached_market_wait(product, cfg, db):
         deadlines.append(observed + minutes * 60)
 
     try:
-        if not product.style_code:
+        sku = code_for(product)
+        if not sku:
             return None
-        sx = db.get_resolution(product.style_code, cfg.stockx.negative_cache_days)
+        sx = db.get_resolution(sku, cfg.stockx.negative_cache_days)
         if sx is None:
             return None
         variants = None
         if sx[0] is None:
             row = db.conn.execute('SELECT resolved_at FROM stockx_products WHERE cache_key=?',
-                                  (product.style_code,)).fetchone()
+                                  (sku,)).fetchone()
             expiry(row[0], cfg.stockx.negative_cache_days * 1440)
         else:
             if (sx[1] < cfg.filters.alert_min_confidence or
-                    not style_ids_match(product.style_code, sx[0].style_id, sx[0].title)):
+                    not stockx_matches(sku, sx[0])):
                 return None
             variants = db.get_variants(sx[0].product_id)
             if not variants:
@@ -57,7 +59,7 @@ def cached_market_wait(product, cfg, db):
                     return None
                 expiry(row[0], ttl)
         if cfg.goat.enabled and cfg.alias.enabled:
-            key = 'sku:' + product.style_code
+            key = 'sku:' + sku
             gp = db.get_goat_product(key, cfg.goat.negative_cache_days)
             if gp is None and sx[0] is not None:
                 key = sx[0].product_id
@@ -72,13 +74,13 @@ def cached_market_wait(product, cfg, db):
                 expiry(row[0], cfg.goat.negative_cache_days * 1440)
             else:
                 gp = gp[0]
-                if not style_ids_match(product.style_code, gp.sku, gp.name):
+                if not style_ids_match(sku, gp.sku, gp.name):
                     return None
                 from .goat.sizes import label_key, declared_sizes
                 if any(s.in_stock is True and (label_key(s.label, numeric=s.system.upper() == 'LETTER')
                            or s.label.strip().upper() == 'MISC') for s in product.sizes):
                     meta = json.loads(db.kv_get('alias:size-options:' + str(gp.slug)) or '{}')
-                    if not style_ids_match(product.style_code, meta.get('sku')) or meta.get('slug') != gp.slug or meta.get('error'):
+                    if not style_ids_match(sku, meta.get('sku')) or meta.get('slug') != gp.slug or meta.get('error'):
                         return None
                     expires = datetime.fromisoformat(meta['expires_at'])
                     if expires.tzinfo is None or expires.timestamp() > at + 7*86400 + 60:

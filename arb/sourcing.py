@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .ghost_inventory import observe
 from .inventory_store import digest
 from .matching import normalize_style_code
+from .product_codes import brand_consistent, code_for, market_code
 from .models import RetailSize, StockXVariant, utcnow
 from .retail import apply_policy, valid_price
 from .regions import live_bid_retailers
@@ -39,16 +40,19 @@ def _retail(conn, cfg, styles, counts, now, *, shop=None):
     join = ("LEFT JOIN inventory_state i USING(retailer,url)" if state else
             "LEFT JOIN (SELECT NULL stock_checked_at,NULL stock_error,NULL stock_hash) i ON 0")
     for row in conn.execute(f"""
-        SELECT r.*,i.stock_checked_at,i.stock_error,i.stock_hash FROM retail_products r {join}
+        SELECT r.*,i.stock_checked_at,i.stock_error,i.stock_hash,
+               CASE WHEN json_valid(r.product_json) THEN json_extract(r.product_json,'$.retailer_sku') END AS shop_sku
+        FROM retail_products r {join}
         WHERE r.retailer IN (SELECT value FROM json_each(?)) AND style_code IS NOT NULL
     """, (json.dumps(list(names)),)):
-        code = normalize_style_code(row["style_code"])
+        code = normalize_style_code(market_code(row["retailer"], row["style_code"], row["brand"],
+                                                row["name"], row["shop_sku"]))
         if not code or (styles is not None and code not in styles):
             continue
         try:
             p = apply_policy(_product_from_row(dict(row)), cfg)
             if (not valid_price(p, cfg) or p.url != row["url"] or p.retailer != row["retailer"]
-                    or normalize_style_code(p.style_code or "") != code):
+                    or normalize_style_code(code_for(p) or "") != code):
                 continue
             at = row["stock_checked_at"]
             verified = (not row["stock_error"] and recent(at, now, cfg.inventory.stock_refresh_minutes)
@@ -62,6 +66,12 @@ def _retail(conn, cfg, styles, counts, now, *, shop=None):
                 # Inventory-only pass for missing books. Exact chart and GTIN
                 # checks still run when joining bids to these listings.
                 yield p, None, at, verified, conflicts
+                continue
+            if code_for(p) != p.style_code and any(
+                    not brand_consistent(p, target) or
+                    (target.alias and styles[code].goat and not brand_consistent(p, styles[code].goat))
+                    for target in styles[code].targets):
+                counts["brand_conflicts"] += 1
                 continue
             for size in p.sizes:
                 if size.ean:

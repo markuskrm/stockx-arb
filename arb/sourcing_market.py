@@ -12,6 +12,7 @@ from .ghost_pilot_market import anchored_ask, positive_cents
 from .goat.client import validate_alias_prices
 from .goat.market import packet_snapshot_key, quote_for_retail_size, quote_for_variant, size_key
 from .matching import normalize_style_code, style_ids_match
+from .product_codes import stockx_codes
 from .models import GoatProduct, GoatSizeQuote, MarketData, RetailSize, StockXProduct, StockXVariant
 from .scanner import _liquidity_ok, _match_retail_size
 from .sourcing_plan import Quote, categories
@@ -119,9 +120,8 @@ def _catalog(conn, cfg, counts):
             counts["invalid_catalog"] += 1
             continue
         if p.style_id and (p.product_type or "sneakers").lower() in {"sneakers", "shoes", "footwear"}:
-            for sku in re.split(r"[/,]", p.style_id):
-                if style_ids_match(sku, p.style_id, p.title):
-                    styles[normalize_style_code(sku)][p.product_id] = p
+            for sku in stockx_codes(p):
+                styles[normalize_style_code(sku)][p.product_id] = p
     aliases = defaultdict(dict)
     if cfg.alias.enabled and cfg.goat.enabled:
         for payload, in conn.execute("SELECT product_json FROM goat_products WHERE found=1"):
@@ -225,6 +225,7 @@ def targets(conn, cfg, now, counts):
                 if q:
                     links[q.size].append(v.variant_id)
         unique = {links[q.size][0]: q for q in rows if len(links[q.size]) == 1}
+        sku = next((s for s in stockx_codes(sx) if normalize_style_code(s) == code), None) if sx else None
         for v in variants:
             quotes = []
             md = data.get(v.variant_id)
@@ -240,8 +241,6 @@ def targets(conn, cfg, now, counts):
                 if not ref or q.highest_offer <= ref * cfg.goat.max_offer_vs_reference:
                     quotes.append(_alias_quote(gp, q, fields, now))
             if quotes:
-                sku = next(s.strip() for s in re.split(r"[/,]", sx.style_id)
-                           if normalize_style_code(s) == code)
                 style.targets.append(Target(sku, sx.title or sku, sx.gender, sx.retail_price,
                                             v, chart_eu(v), q, quotes))
         for q in rows:

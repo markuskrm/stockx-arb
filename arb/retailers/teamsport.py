@@ -18,6 +18,7 @@ import logging
 import re
 from typing import Optional
 
+from ..product_codes import team_code
 from ..models import Product, RetailSize
 from .base import RetailerScraper
 
@@ -175,10 +176,10 @@ class TeamsportScraper(RetailerScraper):
         if not um:
             return None
         url = um.group(1)
-        style = None
-        if (sm := _STYLE_URL_RE.search(url.rsplit("/", 1)[-1])):
+        style = team_code(url)
+        if not style and (sm := _STYLE_URL_RE.search(url.rsplit("/", 1)[-1])):
             style = sm.group(1).upper()
-        elif (im := _STYLE_IMG_RE.search(tile)):
+        elif not style and (im := _STYLE_IMG_RE.search(tile)):
             style = im.group(1).upper()
         prices = [float(p) for p in _PRICE_RE.findall(tile) if float(p) > 0]
         if not prices:

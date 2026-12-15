@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from .config import RetailerConfig
 from .ghost_stores import BALLZY, normalize_branches
 from .matching import normalize_style_code
+from .product_codes import code_for
 from .models import Product, utcnow
 from .retailers import create_scraper
 from .retailers.ballzy_store import branch_availability
@@ -76,12 +77,14 @@ def catalog(db, sku, originals):
     products = defaultdict(dict)
     for row in db.conn.execute("""
         SELECT retailer,url,product_json FROM retail_products
-        WHERE upper(replace(replace(replace(replace(trim(style_code),'-',''),' ',''),'_',''),'.',''))=?
-        ORDER BY last_seen DESC""", (code,)):
+        WHERE instr(upper(replace(replace(replace(replace(trim(style_code),'-',''),' ',''),'_',''),'.','')),?)>0
+           OR (length(style_code)<length(?) AND CASE WHEN json_valid(product_json) THEN
+               instr(upper(replace(replace(json_extract(product_json,'$.retailer_sku'),'-',''),'_','')),?)>0 END)
+        ORDER BY last_seen DESC""", (code, code, code)):
         try:
             p = Product.model_validate_json(row["product_json"])
             if (p.url == row["url"] and p.retailer == row["retailer"]
-                    and normalize_style_code(p.style_code or "") == code):
+                    and normalize_style_code(code_for(p) or "") == code):
                 products[p.retailer][p.url] = p
         except (ValueError, TypeError):
             continue
@@ -130,6 +133,8 @@ def trusted(p, shop):
 
 async def sportland(scraper, sku, urls, pickups=None):
     codes = sorted({sku.upper(), sku.upper().replace("-", "_"), normalize_style_code(sku)})
+    codes = sorted(set(codes) | {p.retailer_sku for p in urls if p.retailer_sku
+                                and normalize_style_code(code_for(p) or "") == normalize_style_code(sku)})
     query = _DETAIL_QUERY.replace('filter: {url_key: {eq: "%s"}}',
         'filter: {sku: {in: [%s]}}, pageSize: 8')
     if pickups is not None:
@@ -141,7 +146,7 @@ async def sportland(scraper, sku, urls, pickups=None):
     products = []
     for item in items:
         p = scraper._product_from_item(item)
-        if (p and normalize_style_code(p.style_code or "") == normalize_style_code(sku)
+        if (p and normalize_style_code(code_for(p) or "") == normalize_style_code(sku)
                 and trusted(p, scraper.name)):
             enriched = scraper._enrich_item(p, item)
             if enriched:
@@ -149,7 +154,7 @@ async def sportland(scraper, sku, urls, pickups=None):
                 if pickups is not None:
                     try:
                         one = {"data": {"products": {"items": [item]}}}
-                        stores, prices = parse_pickup(one, item["url_key"], sku, approved_only=True)
+                        stores, prices = parse_pickup(one, item["url_key"], p.retailer_sku or p.style_code, approved_only=True)
                     except (ValueError, KeyError, TypeError):
                         continue
                     at = scraper.fetcher.oldest
@@ -233,14 +238,14 @@ async def lookup(cfg, db, shop, sku, pointers, labels, result):
                 data = await scraper._graphql(_LIST_QUERY % (json.dumps(sku), 1, 8))
                 for item in (data or {}).get("items") or []:
                     p = scraper._product_from_item(item, "weekend")
-                    if (p and trusted(p, shop) and normalize_style_code(p.style_code or "") == normalize_style_code(sku)
+                    if (p and trusted(p, shop) and normalize_style_code(code_for(p) or "") == normalize_style_code(sku)
                             and all(p.url != old.url for old in urls)):
                         urls.append(p)
             products = [await scraper.enrich(p) for p in urls[:4]]
         hits = 0
         for p in products:
             if (not p or not p.price_verified or not trusted(p, shop)
-                    or normalize_style_code(p.style_code or "") != normalize_style_code(sku)):
+                    or normalize_style_code(code_for(p) or "") != normalize_style_code(sku)):
                 continue
             hits += 1
             p.scraped_at = f.oldest or p.scraped_at

@@ -16,6 +16,7 @@ import httpx
 from .config import AppConfig
 from .db import Database
 from .goat.market import drop_implausible, quote_for_variant, quote_for_retail_size
+from .product_codes import brand_consistent, code_for
 from .matching import (
     region_mismatch,
     size_match_confidence,
@@ -206,9 +207,10 @@ def _prior_rank(p: Product, db: Database, cfg: AppConfig
     markdown depth). Known-close beats deep-discount-unknown beats
     known-hopeless and full-price-unknown, which share the discount tiebreak.
     Costs two indexed lookups and no API call."""
-    codes = style_code_candidates_from_sku(p.style_code or "")
-    if p.style_code and p.style_code not in codes:
-        codes.insert(0, p.style_code)
+    sku = code_for(p)
+    codes = style_code_candidates_from_sku(sku or "")
+    if sku and sku not in codes:
+        codes.insert(0, sku)
     prior = db.prior_best_profit(codes)
     close = (prior is not None
              and prior >= cfg.filters.min_profit_eur - cfg.stockx.near_miss_eur)
@@ -235,9 +237,10 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
     from .regions import can_price
     if not can_price(product, cfg):
         return [], False
-    candidates = style_code_candidates_from_sku(product.style_code or "")
-    if product.style_code and product.style_code not in candidates:
-        candidates.insert(0, product.style_code)
+    sku = code_for(product)
+    candidates = style_code_candidates_from_sku(sku or "")
+    if sku and sku not in candidates:
+        candidates.insert(0, sku)
     sx_product, confidence = None, 0.0
     try:
         if product.style_code:
@@ -255,7 +258,7 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
     # an empty styleId, so for them the EAN is the ONLY exact key there is.
     if sx_product is None:
         return await _evaluate_goat_only(product, candidates, cfg, db, scraper, goat, dry_run), False
-    if confidence < cfg.filters.alert_min_confidence:
+    if confidence < cfg.filters.alert_min_confidence or not brand_consistent(product, sx_product):
         db.add_review(product.retailer, product.url, product.style_code,
                       "low_match_confidence",
                       {"confidence": confidence, "stockx": sx_product.title})
@@ -571,7 +574,8 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
             or not goat.active or not codes):
         return []
     gp = await goat.resolve(None, codes)
-    if gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes):
+    if (gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes)
+            or not brand_consistent(product, gp)):
         return []
     gp = await goat.prepare_product(gp, product)
     if gp is None:
@@ -700,7 +704,7 @@ def _goat_ttl_minutes(best: float, prior_best: Optional[float], markets,
 
 
 def _unmapped_alias_size(product, size, variants, gp, quotes):
-    if (gp is None or not product.style_code or not style_ids_match(product.style_code, gp.sku, gp.name)
+    if (gp is None or not product.style_code or not style_ids_match(code_for(product), gp.sku, gp.name)
             or size.in_stock is not True or size.ean or product.size_stock_unverified):
         return None
     if size.system.upper() == "EU" and _match_variant(None, size.label, variants)[0]:
@@ -773,7 +777,8 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
         return None, {}, False
     try:
         gp = await goat.resolve(sx_product, codes)
-        if gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes):
+        if (gp is None or not any(style_ids_match(code, gp.sku, gp.name) for code in codes)
+                or (retail_product is not None and not brand_consistent(retail_product, gp))):
             if gp is not None:
                 goat.last_error = 'GOAT product SKU does not match the retailer SKU; offers UNKNOWN'
             return None, {}, False

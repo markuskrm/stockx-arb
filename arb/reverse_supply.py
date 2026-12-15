@@ -7,6 +7,7 @@ import re
 
 from .goat.market import quote_for_retail_size, size_key
 from .matching import normalize_style_code
+from .product_codes import brand_consistent, code_for
 from .models import RetailSize
 from .retail import apply_policy, valid_price
 from .reverse_plan import Offer, pool
@@ -85,8 +86,8 @@ def supplies(cfg, db, demand, result, inputs, now):
     t = demand.target
     code = normalize_style_code(t.sku)
     for p in result.products:
-        if (normalize_style_code(p.style_code or "") != code or not p.price_verified
-                or p.currency != "EUR"):
+        if (normalize_style_code(code_for(p) or "") != code or not p.price_verified
+                or p.currency != "EUR" or not brand_consistent(p, t)):
             continue
         shop = p.retailer
         matches = [s for s in p.sizes if demand.matches(s)]

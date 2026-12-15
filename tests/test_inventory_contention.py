@@ -30,7 +30,8 @@ def test_cooldown_read_does_not_claim_the_wal_writer_lock(tmp_path):
 def test_transient_contention_retries_worker_without_closing_the_shared_db(monkeypatch, worker):
     async def scenario():
         db = Database(":memory:")
-        store = SimpleNamespace(db=db, seed=lambda names:None, prune=lambda days:None)
+        store = SimpleNamespace(db=db, seed=lambda names:None, update_market_keys=lambda names:None,
+                                prune=lambda days:None)
         cfg = AppConfig(retailers={"ballzy":RetailerConfig()})
         cfg.inventory.idle_seconds = 0.01
         client = AsyncMock()

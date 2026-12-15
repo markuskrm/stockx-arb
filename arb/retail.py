@@ -4,6 +4,7 @@ import math
 from .config import AppConfig
 from .matching import normalize_style_code
 from .models import Product
+from .product_codes import code_for
 
 
 def apply_policy(product: Product, cfg: AppConfig) -> Product:
@@ -26,7 +27,10 @@ def same_identity(original: Product, confirmed: Product) -> bool:
     if original.ean and confirmed.ean and original.ean != confirmed.ean:
         return False
     if original.style_code and confirmed.style_code:
-        if normalize_style_code(original.style_code) != normalize_style_code(confirmed.style_code):
+        same_raw = normalize_style_code(original.style_code) == normalize_style_code(confirmed.style_code)
+        if not same_raw and (not original.retailer_sku or original.retailer_sku != confirmed.retailer_sku):
+            return False
+        if normalize_style_code(code_for(original)) != normalize_style_code(code_for(confirmed)):
             return False
     return True
 

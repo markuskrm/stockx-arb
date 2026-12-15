@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from .goat.market import GoatMarket
 from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
+from .product_codes import code_for
 from .inventory_store import InventoryStore, digest, inventory_summary, now
 from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
 from .bid_cadence import followup_seconds
@@ -69,12 +70,12 @@ def cached_goat_absence(product, cfg, db):
     """Only the actual SKU's fresh negative catalog observation is absence."""
     if not product.style_code:
         return False
-    cached = db.get_goat_product('sku:' + product.style_code, cfg.goat.negative_cache_days)
+    cached = db.get_goat_product('sku:' + code_for(product), cfg.goat.negative_cache_days)
     if cached is None:
-        sx = db.get_resolution(product.style_code, cfg.stockx.negative_cache_days)
+        sx = db.get_resolution(code_for(product), cfg.stockx.negative_cache_days)
         if (sx is not None and sx[0] is not None and sx[1] >= cfg.filters.alert_min_confidence
                 and sx[0].style_id and not re.search(r'[/,]', sx[0].style_id)
-                and style_ids_match(product.style_code, sx[0].style_id, sx[0].title)):
+                and style_ids_match(code_for(product), sx[0].style_id, sx[0].title)):
             legacy = db.get_goat_product(sx[0].product_id, cfg.goat.negative_cache_days)
             if legacy is not None and legacy[0] is None:
                 cached = legacy
@@ -96,14 +97,16 @@ def unmatched_wait(product, cfg, db):
     """Avoid repeating source work for two valid catalog misses; honor expiry."""
     if not cached_goat_absence(product, cfg, db):
         return None
-    sx = db.get_resolution(product.style_code, cfg.stockx.negative_cache_days)
+    sx = db.get_resolution(code_for(product), cfg.stockx.negative_cache_days)
     if sx is None or sx[0] is not None:
         return None
     seconds = cfg.inventory.unmatched_refresh_minutes * 60
     for table, key, ttl in (('stockx_products', 'cache_key', cfg.stockx.negative_cache_days),
                             ('goat_products', 'stockx_product_id', cfg.goat.negative_cache_days)):
-        identity = product.style_code if table == 'stockx_products' else 'sku:' + product.style_code
+        identity = code_for(product) if table == 'stockx_products' else 'sku:' + code_for(product)
         row = db.conn.execute('SELECT resolved_at FROM ' + table + ' WHERE ' + key + '=?', (identity,)).fetchone()
+        if row is None:
+            return None
         expires = datetime.fromisoformat(row[0]).timestamp() + ttl * 86400
         seconds = min(seconds, max(1, expires - time.time()))
     return seconds
@@ -363,7 +366,7 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 stock_fresh = (checked_at and not item['stock_error'] and
                     (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
                     < cfg.inventory.stock_refresh_minutes*60 and item['stock_hash'] == digest(product))
-                goat_allowed = goat is not None and goat.operations.allowed([product.style_code])
+                goat_allowed = goat is not None and goat.operations.allowed([code_for(product)])
                 no_goat_match = cached_goat_absence(product, cfg, store.db) if goat_allowed else False
                 goat_screen = goat_allowed and goat.active and not no_goat_match
                 no_routes = unmatched_wait(product, cfg, store.db) if no_goat_match else None
@@ -461,6 +464,8 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         raise ValueError('No supported pickup retailers enabled')
     store = InventoryStore(db)
     store.seed(names)
+    if not dry_run:
+        store.update_market_keys(names)
     sync_pricing_policy(cfg, store)
     secrets = Secrets()
     market_cfg = cfg.model_copy(deep=True)

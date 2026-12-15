@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from .models import Product, RetailSize
 from .retail import same_identity
+from .product_codes import alternate_listing, code_for, market_code
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS inventory_state (
@@ -52,7 +53,7 @@ def later(seconds):
 
 
 def product_key(p):
-    return (p.style_code or p.ean or p.url).strip().upper().replace('_', '-')
+    return (code_for(p) or p.ean or p.url).strip().upper().replace('_', '-')
 
 
 def buy_signal(before, after):
@@ -106,6 +107,29 @@ class InventoryStore:
                 SELECT retailer,url,upper(replace(coalesce(style_code,url),'_','-'))
                 FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))""",
                 (json.dumps(list(retailers)),))
+
+    def update_market_keys(self, shops):
+        """Repair queue lookups once. Leave stock evidence and retry protections intact."""
+        for shop in shops:
+            marker = "inventory:market_keys:v1:" + shop
+            if self.db.kv_get(marker):
+                continue
+            rows = self.db.conn.execute("""
+                SELECT r.style_code,r.brand,r.name,r.url,i.product_key,
+                       CASE WHEN json_valid(r.product_json) THEN json_extract(r.product_json,'$.retailer_sku') END
+                FROM retail_products r JOIN inventory_state i USING(retailer,url)
+                WHERE r.retailer=? AND r.style_code IS NOT NULL""", (shop,))
+            updates = []
+            for raw, brand, name, url, key, shop_sku in rows:
+                code = market_code(shop, raw, brand, name, shop_sku)
+                fixed = code.strip().upper().replace('_', '-')
+                if key != fixed or alternate_listing(code):
+                    updates.append((fixed, shop, url))
+            with self.db.conn:
+                self.db.conn.executemany("""UPDATE inventory_state SET product_key=?,
+                    next_bid_at=CASE WHEN stock_error IS NULL AND profitable=0 THEN '' ELSE next_bid_at END
+                    WHERE retailer=? AND url=?""", updates)
+                self.db.conn.execute("INSERT OR REPLACE INTO kv VALUES (?,?)", (marker, str(len(updates))))
 
     def wake_unpriced_books(self):
         """Once, revisit Sportland pages previously skipped solely for EU labels."""
@@ -219,11 +243,11 @@ class InventoryStore:
         self.db.upsert_retail_product(p)
         with self.db.conn:
             self.db.conn.execute("""UPDATE inventory_state SET stock_checked_at=?,stock_hash=?,stock_error=NULL,
-                next_stock_at=?,revision=revision+?,
+                next_stock_at=?,revision=revision+?,product_key=?,
                 next_bid_at=CASE WHEN ? OR goat_status IN ('stock_pending','stock_unverified') THEN '' ELSE next_bid_at END,
                 goat_status=CASE WHEN goat_status IN ('stock_pending','stock_unverified') THEN 'stock_ready' ELSE goat_status END
                 WHERE retailer=? AND url=?""", (now(), digest(p), later(refresh_seconds),
-                    int(changed), changed, p.retailer, p.url))
+                    int(changed), product_key(p), changed, p.retailer, p.url))
             self._sizes(p, 'product_page', not p.size_stock_unverified)
             if changed:
                 self._event(p, 'product_page', old)

@@ -11,6 +11,7 @@ from uuid import uuid4
 from .goat.market import size_key
 from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
+from .product_codes import code_for, stockx_matches
 from .models import Opportunity, utcnow
 from .regions import live_bid_retailers
 from .reverse_discord import payload, sync
@@ -32,7 +33,7 @@ def enabled(cfg):
 
 
 def eligible(cfg, opp):
-    sku = opp.retail.style_code
+    sku = code_for(opp.retail)
     us = size_key(opp.us_size or (opp.variant.size if opp.variant else None))
     if (not sku or not re.fullmatch(r"[a-zA-Z0-9._ -]{4,36}", sku) or len(normalize_style_code(sku)) < 4
             or not us or us[0] != "us" or not opp.size_label or opp.retail.size_stock_unverified
@@ -40,7 +41,7 @@ def eligible(cfg, opp):
             or not opp.retail.price_verified or not opp.retail.in_stock
             or opp.retail.retailer not in live_bid_retailers(cfg)):
         return False
-    if opp.stockx and (not style_ids_match(sku, opp.stockx.style_id, opp.stockx.title)
+    if opp.stockx and (not stockx_matches(sku, opp.stockx)
                        or opp.variant.product_id != opp.stockx.product_id
                        or opp.market.variant_id != opp.variant.variant_id):
         return False
@@ -55,7 +56,7 @@ def enqueue(cfg, db, opp, *, delivered=False):
     """The live worker owns the first pair. Duplicate checks may restart a closed watch."""
     if not enabled(cfg) or not eligible(cfg, opp):
         return
-    code = normalize_style_code(opp.retail.style_code)
+    code = normalize_style_code(code_for(opp.retail))
     queue = json.loads(db.kv_get(QUEUE) or "{}")
     entry = queue.setdefault(code, dict(keys=[], due=""))
     if not delivered and opp.key in entry["keys"]:
@@ -71,7 +72,7 @@ def on_card(cfg, db, opp):
     """A later web scan of a source already on a fresh card is not a new sale."""
     if not enabled(cfg) or not eligible(cfg, opp):
         return False
-    code = normalize_style_code(opp.retail.style_code)
+    code = normalize_style_code(code_for(opp.retail))
     record = json.loads(db.kv_get(REPORT) or "{}").get(code, {})
     if not record.get("published") or not recent(record.get("at"), utcnow(), 5):
         return False
@@ -91,7 +92,7 @@ def resume(cfg, db):
         WHERE was_in_stock=1 AND last_profit>0 AND last_alerted>=? ORDER BY last_alerted""", (cutoff,)):
         try:
             opp = Opportunity.model_validate_json(raw)
-            code = normalize_style_code(opp.retail.style_code or "")
+            code = normalize_style_code(code_for(opp.retail) or "")
             if history.get(code, {}).get("at", "") < at:
                 enqueue(cfg, db, opp)
         except (ValueError, KeyError, TypeError):
@@ -123,7 +124,7 @@ def watch_only(group, result, inputs):
 
 
 async def evaluate(cfg, db, resolver, provider, goat, origins, inputs):
-    sku = origins[0].retail.style_code
+    sku = code_for(origins[0].retail)
     result = await search(cfg, db, sku, [o.retail for o in origins],
                           {labels(o) for o in origins if labels(o)})
     sizes, plans, keep, used = [], {}, [], set()

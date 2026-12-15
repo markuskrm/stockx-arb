@@ -13,6 +13,7 @@ from typing import Optional
 
 from ..db import Database
 from ..matching import code_in_title, style_ids_match
+from ..product_codes import alternate_listing, remember_search, search_text, stockx_matches
 from ..models import StockXProduct, StockXVariant
 from .client import StockXAPIError, StockXClient
 
@@ -112,6 +113,16 @@ class CatalogResolver:
             return None, 0.0
         cache_key = candidates[0]
         cached = self.db.get_resolution(cache_key, self.negative_cache_days)
+        # A reviewed StockX identifier never becomes a second GOAT SKU.
+        # The full code has an independent cache, including ordinary misses.
+        alternate = alternate_listing(cache_key)
+        if alternate and (not cached or not cached[0] or cached[1] < .95):
+            full, pid = alternate
+            product, confidence = await self.resolve([full], brand=brand, name=name)
+            if (product and product.product_id == pid and confidence >= .95
+                    and stockx_matches(cache_key, product)):
+                self.db.put_resolution(cache_key, product, confidence)
+                return product, confidence
         if cached is not None:
             if self._cached_match_still_valid(cache_key, cached, brand):
                 return cached
@@ -150,7 +161,7 @@ class CatalogResolver:
         product, confidence = cached
         if product is None or confidence < 0.95:
             return True
-        if style_ids_match(cache_key, product.style_id, product.title):
+        if stockx_matches(cache_key, product):
             return True
         if not (product.style_id or "").strip():
             # title-code path: needs the code in the title AND brand agreement
@@ -162,15 +173,21 @@ class CatalogResolver:
                                 brand: Optional[str], name: Optional[str]
                                 ) -> tuple[Optional[StockXProduct], float]:
         for rank, code in enumerate(candidates):
-            data = await self.client.search(code, page_size=10)
+            query = search_text(self.db, code, "stockx")
+            data = await self.client.search(query, page_size=10)
+            remember_search(self.db, code, "stockx", query)
             hits = data.get("products") or []
-            for hit in hits:
-                if style_ids_match(code, hit.get("styleId"), hit.get("title")):
-                    product = _product_from_search_hit(hit)
-                    confidence = 1.0 if rank == 0 else 0.95
-                    log.info("resolved %s -> %s (%s) conf=%.2f",
-                             code, product.product_id, product.title, confidence)
-                    return product, confidence
+            exact = {hit["productId"]: hit for hit in hits if hit.get("productId")
+                     and style_ids_match(code, hit.get("styleId"), hit.get("title"))}
+            if len(exact) > 1:
+                log.info("StockX: %s has multiple exact product IDs, skipping", code)
+                return None, 0.0
+            if exact:
+                product = _product_from_search_hit(next(iter(exact.values())))
+                confidence = 1.0 if rank == 0 else 0.95
+                log.info("resolved %s -> %s (%s) conf=%.2f",
+                         code, product.product_id, product.title, confidence)
+                return product, confidence
             # Non-sneaker categories carry an EMPTY styleId, so the loop above
             # can never match them. Their identifying code sits in the title
             # ('... Set 75192', '... GA-110PKM-7A') instead.

@@ -19,6 +19,7 @@ import re
 from typing import Optional
 
 from ..matching import style_code_candidates_from_sku
+from ..product_codes import sport_color
 from ..models import Product, RetailSize
 from .base import RetailerScraper
 
@@ -124,6 +125,13 @@ class SnsScraper(RetailerScraper):
         brand = node.get("brand")
         if isinstance(brand, dict):
             brand = brand.get("name")
+        if parent_sku and str(brand).lower() in ("puma", "saucony"):
+            # A two-digit color can precede a two-digit size. Derive the
+            # complete parent directly instead of stripping both as sizes.
+            parts = parent_sku.upper().replace("-", "_").split("_")
+            full = sport_color(str(brand) + " footwear", "_".join(parts[:2]))
+            if full and (len(parts) == 2 or (len(parts) == 3 and _US_SUFFIX_RE.search(parent_sku))):
+                style = full
 
         return Product(
             retailer=self.name,

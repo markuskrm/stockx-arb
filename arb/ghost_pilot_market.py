@@ -15,6 +15,7 @@ from arb.config import load_config
 from arb.goat.client import validate_alias_prices
 from arb.goat.market import FX_KV_KEY, packet_snapshot_key, quote_for_retail_size, quote_for_variant
 from arb.matching import normalize_style_code, style_ids_match
+from arb.product_codes import brand_consistent, code_for, market_code, stockx_codes, stockx_matches
 from arb.models import GoatProduct, MarketData, RetailSize, StockXProduct, StockXVariant
 from arb.profit import alias_breakdown, breakdown
 from arb.retail import apply_policy, valid_price
@@ -110,7 +111,8 @@ def snapshot(path, tracked_keys=()):
             p = StockXProduct.model_validate_json(row["product_json"])
             products[p.product_id] = p
             if p.style_id:
-                by_style.setdefault(normalize_style_code(p.style_id), set()).add(p.product_id)
+                for sku in stockx_codes(p):
+                    by_style.setdefault(normalize_style_code(sku), set()).add(p.product_id)
         shops = json.dumps(PICKUP + WEB)
         watch_ids = {}
         for row in db.execute("""
@@ -133,7 +135,8 @@ def snapshot(path, tracked_keys=()):
             WHERE retailer='rademar' AND style_code IS NOT NULL GROUP BY style_code
         """))
         for row in db.execute("""
-            SELECT * FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))
+            SELECT *, CASE WHEN json_valid(product_json) THEN json_extract(product_json,'$.retailer_sku') END AS shop_sku
+            FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))
         """, (shops,)):
             stats = coverage[row["retailer"]]
             stats["catalog_products"] += 1
@@ -146,21 +149,22 @@ def snapshot(path, tracked_keys=()):
                 if row["last_seen"] < (now - timedelta(days=7)).isoformat():
                     stats["retired_urls"] += 1
                     continue
-            style = normalize_style_code(row["style_code"])
+            sku = market_code(row["retailer"], row["style_code"], row["brand"], row["name"], row["shop_sku"])
+            style = normalize_style_code(sku)
             ids = by_style.get(style, set())
             if len(ids) != 1:
                 # A prior verified mapping can disambiguate duplicates.
                 ids = {pid for pid in watch_ids.get((row["retailer"], row["url"]), ())
-                       if pid in products and style_ids_match(row["style_code"], products[pid].style_id)}
+                       if pid in products and stockx_matches(sku, products[pid])}
             pid = next(iter(ids)) if len(ids) == 1 else None
             product = products.get(pid)
-            if product and not style_ids_match(row["style_code"], product.style_id, product.title):
+            if product and not stockx_matches(sku, product):
                 pid = product = None
             goat = alias_by_product.get(pid)
-            if goat is None or not style_ids_match(row["style_code"], goat.sku):
+            if goat is None or not style_ids_match(sku, goat.sku, goat.name):
                 hits = alias_by_style.get(style, {})
                 goat = next(iter(hits.values())) if len(hits) == 1 else None
-                if goat and not style_ids_match(row["style_code"], goat.sku):
+                if goat and not style_ids_match(sku, goat.sku, goat.name):
                     goat = None
             if not product and not goat:
                 continue
@@ -182,7 +186,9 @@ def snapshot(path, tracked_keys=()):
                 ]
             pair = apply_policy(_product_from_row(dict(row)), cfg)
             if (pair.retailer != row["retailer"] or pair.url != row["url"]
-                    or normalize_style_code(pair.style_code or "") != style):
+                    or normalize_style_code(code_for(pair) or "") != style
+                    or (product and not brand_consistent(pair, product))
+                    or (goat and not brand_consistent(pair, goat))):
                 continue
             web = pair.retailer in WEB
             web_at, stock_hash = verified.get((pair.retailer, pair.url), (None, None))

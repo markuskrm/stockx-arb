@@ -6,6 +6,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 from ..matching import _letter, style_ids_match
+from ..product_codes import code_for
 
 
 def label_key(label, numeric=False):
@@ -22,7 +23,7 @@ def label_key(label, numeric=False):
 def declared_sizes(raw, gp, retail):
     product = raw.get('product') if isinstance(raw, dict) else None
     if (not isinstance(product, dict) or product.get('id') != gp.slug or
-            not style_ids_match(retail.style_code, product.get('sku'), product.get('name')) or
+            not style_ids_match(code_for(retail), product.get('sku'), product.get('name')) or
             product.get('product_category') not in {'clothing', 'apparel', 'accessories', 'bags'}):
         raise ValueError('Alias size metadata identity/category mismatch')
     rows = product.get('size_options')
@@ -63,7 +64,7 @@ async def prepare_sizes(market, gp, retail):
             return False, None
         try:
             cached = json.loads(raw)
-            if (style_ids_match(retail.style_code, cached.get('sku')) and cached.get('slug') == gp.slug and
+            if (style_ids_match(code_for(retail), cached.get('sku')) and cached.get('slug') == gp.slug and
                     now < datetime.fromisoformat(cached['expires_at'])):
                 if cached.get('error'):
                     market.last_error = cached['error']
@@ -113,10 +114,10 @@ async def prepare_sizes(market, gp, retail):
                 market.db.kv_set('alias:size-metadata:pause-until', (now+timedelta(minutes=15)).isoformat())
                 return None  # Metadata authorization must not disable live pricing.
             minutes = 15 if isinstance(error, PacketError) and error.status not in {404, 422} else 360
-            market.db.kv_set(key, json.dumps({'sku': retail.style_code, 'slug': gp.slug,
+            market.db.kv_set(key, json.dumps({'sku': code_for(retail), 'slug': gp.slug,
                 'error': market.last_error, 'expires_at': (now+timedelta(minutes=minutes)).isoformat()}))
             return None
-        market.db.kv_set(key, json.dumps({'sku': retail.style_code, 'slug': gp.slug,
+        market.db.kv_set(key, json.dumps({'sku': code_for(retail), 'slug': gp.slug,
             'response': response, 'expires_at': (now+timedelta(days=7)).isoformat()}))
         return gp.model_copy(update=parsed)
     finally:

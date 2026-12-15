@@ -21,6 +21,7 @@ import re
 from typing import Iterator, Optional
 
 from ..matching import style_code_candidates_from_sku, style_ids_match
+from ..product_codes import code_for, market_code
 from ..models import Product, RetailSize
 from .base import RetailerScraper
 
@@ -134,7 +135,7 @@ class BallzyScraper(RetailerScraper):
             return None
 
         price, currency, offer_in_stock = self._parse_jsonld_offer(html, product.style_code)
-        sizes = self._parse_variant_sizes(_decode_flight(html), product.style_code)
+        sizes = self._parse_variant_sizes(_decode_flight(html), product.style_code, product)
 
         enriched = product.model_copy(deep=True)
         if price is not None:
@@ -184,7 +185,7 @@ class BallzyScraper(RetailerScraper):
         return None, None, None
 
     @staticmethod
-    def _parse_variant_sizes(flight: str, expected_sku=None) -> list[RetailSize]:
+    def _parse_variant_sizes(flight: str, expected_sku=None, product=None) -> list[RetailSize]:
         """Per-size rows from the ConfigurableProduct variants block:
         EU label from attributes, US size from the simple-product SKU suffix,
         stock from stock_status."""
@@ -210,9 +211,13 @@ class BallzyScraper(RetailerScraper):
                 if not isinstance(simple, dict):
                     continue
                 simple_sku = (simple.get("sku") or "").strip()
-                if expected_sku and not any(style_ids_match(expected_sku, candidate)
-                        for candidate in style_code_candidates_from_sku(simple_sku)):
-                    continue
+                if expected_sku:
+                    codes = style_code_candidates_from_sku(simple_sku)
+                    if not any(style_ids_match(expected_sku, c) for c in codes):
+                        if (product is None or code_for(product) == expected_sku or not any(
+                                style_ids_match(code_for(product), market_code(product.retailer, c,
+                                    product.brand, product.name)) for c in codes)):
+                            continue
                 stem = simple_sku[:-4] if simple_sku.upper().endswith('_CNF') else simple_sku
                 us = stem.rsplit("_", 1)[-1] if "_" in stem else ""
                 us_size = us if _US_SUFFIX_RE.match(us) else None

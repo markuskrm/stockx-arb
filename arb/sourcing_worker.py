@@ -11,6 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from .matching import normalize_style_code, style_ids_match
+from .product_codes import market_code, stockx_matches
 from .goat.operations import packet_job
 from .models import utcnow
 from .retail import valid_price
@@ -148,8 +149,10 @@ def market_queue(cfg, db, inputs, now):
         for code in sorted({r["sku"] for r in public_leads(db, now) if r["sku"]}):
             candidates[code] = (False, -1)
     pickup = [n for n in ("sportland", "ballzy") if n in cfg.retailers and cfg.retailers[n].enabled]
-    for code, retailer, price, regular in db.conn.execute("""
-        SELECT style_code,retailer,price,list_price FROM retail_products
+    for code, retailer, price, regular, brand, name, shop_sku in db.conn.execute("""
+        SELECT style_code,retailer,price,list_price,brand,name,
+               CASE WHEN json_valid(product_json) THEN json_extract(product_json,'$.retailer_sku') END
+        FROM retail_products
         WHERE style_code IS NOT NULL AND (
             (retailer IN (SELECT value FROM json_each(?)) AND in_stock=1 AND last_seen>=?)
             OR (retailer IN (SELECT value FROM json_each(?)) AND in_stock=0))
@@ -158,6 +161,7 @@ def market_queue(cfg, db, inputs, now):
         ORDER BY last_seen DESC LIMIT 5000""", (json.dumps(shops),
             (now - timedelta(minutes=cfg.inventory.stock_refresh_minutes)).isoformat(), json.dumps(pickup))):
         discount = 1 - price / regular if regular and price else 0
+        code = market_code(retailer, code, brand, name, shop_sku)
         candidates.setdefault(code, (retailer not in shops, -discount))
     for code in wanted:
         candidates[code] = (False, -2)
@@ -198,7 +202,7 @@ async def refresh_markets(cfg, db, resolver, provider, goat, inputs, priority=()
                     cfg.stockx.daily_request_budget * cfg.stockx.watch_budget_ceiling_pct):
                 sx, confidence = await resolver.resolve([code])
                 if sx and (confidence < max(.95, cfg.filters.alert_min_confidence)
-                           or not style_ids_match(code, sx.style_id, sx.title)):
+                           or not stockx_matches(code, sx)):
                     sx = None
                 if sx:
                     variants = await resolver.variants(sx.product_id)

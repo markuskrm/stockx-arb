@@ -34,7 +34,8 @@ from ..config import GoatConfig
 from ..db import Database
 from .operations import PacketOperations
 from . import ecb
-from ..matching import _letter, style_ids_match
+from ..matching import _letter, normalize_style_code, style_ids_match
+from ..product_codes import remember_search, search_text
 from ..models import GoatProduct, GoatSizeQuote, RetailSize, StockXProduct, StockXVariant
 from .client import (AliasPrices, PacketBudgetExhausted, PacketDiscoveryDeferred,
                      PacketProviderCreditsExhausted, PacketClient, PacketError,
@@ -432,11 +433,18 @@ class GoatMarket:
         ambiguous = False
         for code in tried[:2]:       # one search almost always settles it
             try:
-                hits = await self.client.alias_search(code.replace("-", " "))
+                query = search_text(self.db, code, "alias")
+                hits = await self.client.alias_search(query)
+                remember_search(self.db, code, "alias", query)
             except (PacketError, PacketBudgetExhausted) as e:
                 self._handle(e, "search")
                 return None
             product, n = match_goat_hits(code, hits)
+            ambiguity_key = "alias:ambiguous:" + normalize_style_code(code)
+            if n > 1:
+                self.db.kv_set(ambiguity_key, "1")
+            elif product and self.db.kv_get(ambiguity_key):
+                self.db.kv_set(ambiguity_key, "")
             if product is not None:
                 self.db.put_goat_product(cache_key, product)
                 if canonical_key != cache_key:

@@ -8,6 +8,7 @@ import math
 from .goat.market import packet_snapshot_key, quote_for_variant, size_key
 from .bid_cadence import live_check_scheduled
 from .matching import style_ids_match
+from .product_codes import code_for, stockx_matches
 from .models import utcnow
 from .reverse_plan import additional, pool
 from .reverse_supply import Demand
@@ -63,7 +64,7 @@ def groups(originals):
 
 async def refresh(cfg, db, resolver, provider, goat, group, *, watch_only=False):
     origin = group[0]
-    sku = origin.retail.style_code
+    sku = code_for(origin.retail)
     sx, v = origin.stockx, origin.variant
     alias = next((o.goat for o in group if o.goat and o.goat.quote.validated_sell_now_source), None)
     gp, aq = (alias.product, alias.quote) if alias else (None, None)
@@ -82,7 +83,7 @@ async def refresh(cfg, db, resolver, provider, goat, group, *, watch_only=False)
                 resolved = await resolver.resolve([sku])
             if resolved and resolved[0] and resolved[1] >= max(.95, cfg.filters.alert_min_confidence):
                 candidate = resolved[0]
-                if style_ids_match(sku, candidate.style_id, candidate.title):
+                if stockx_matches(sku, candidate):
                     variants = db.get_variants(candidate.product_id)
                     if not variants and resolver and stockx_room(cfg, db):
                         variants = await resolver.variants(candidate.product_id)

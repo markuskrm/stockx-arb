@@ -23,6 +23,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from ..matching import style_code_candidates_from_sku
+from ..product_codes import sport_color
 from ..models import Product, RetailSize
 from .base import RetailerScraper
 
@@ -140,7 +141,7 @@ class SportlandScraper(RetailerScraper):
             country_code=self.country_code,
             retailer=self.name,
             name=(item.get("name") or url_key).strip().title(),
-            style_code=candidates[0] if candidates else None,
+            style_code=sport_color(item.get("name"), sku) or (candidates[0] if candidates else None),
             retailer_sku=sku,
             url=f"{self.base}/product/{url_key}",
             price=round(float(value), 2),

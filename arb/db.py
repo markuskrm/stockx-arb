@@ -12,6 +12,19 @@ from typing import Optional
 
 from .models import (GoatProduct, GoatSizeQuote, MarketData, Product,
                      StockXProduct, StockXVariant)
+from .matching import normalize_style_code, style_ids_match
+
+
+def _style_expression(field):
+    # Do not concatenate separate SKUs in a slash/comma listing. Only normalize
+    # ordinary punctuation, and keep the query identical to the SQLite index.
+    return ("CASE WHEN json_valid(product_json) THEN "
+            f"upper(replace(replace(replace(replace(json_extract(product_json,'$.{field}'),"
+            "'-',''),' ',''),'_',''),'.','')) END")
+
+
+_STYLE_SX = _style_expression("style_id")
+_STYLE_GOAT = _style_expression("sku")
 
 # Columns added after the first deployments; SQLite has no "ADD COLUMN IF NOT
 # EXISTS", so they are applied defensively at open time.
@@ -219,8 +232,10 @@ class Database:
                 WHERE product_json IS NULL""")
             self.conn.commit()
         self._alert_locks = WeakValueDictionary()
-        self.conn.executescript("""
+        self.conn.executescript(f"""
             CREATE INDEX IF NOT EXISTS idx_api_ts ON api_requests(ts);
+            CREATE INDEX IF NOT EXISTS idx_stockx_style ON stockx_products({_STYLE_SX}) WHERE found=1;
+            CREATE INDEX IF NOT EXISTS idx_goat_style ON goat_products({_STYLE_GOAT}) WHERE found=1;
             CREATE INDEX IF NOT EXISTS idx_scan_retailer_time ON scan_log(retailer, started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_market_history_time ON market_history(fetched_at);
             CREATE INDEX IF NOT EXISTS idx_scan_time ON scan_log(started_at);
@@ -314,12 +329,45 @@ class Database:
         return dict(row) if row else None
 
     # -- stockx catalog cache ------------------------------------------------
+    def _same_code(self, code, *, goat=False):
+        """Recover the one unambiguous exact product across other cache keys."""
+        key = normalize_style_code(code)
+        if len(key) < 5 or any(c in code for c in "/,:"):
+            return None
+        if goat:
+            query = f"SELECT product_json, 1 FROM goat_products WHERE found=1 AND {_STYLE_GOAT}=?"
+        else:
+            query = (f"SELECT product_json, confidence FROM stockx_products WHERE found=1 "
+                     f"AND confidence>=0.95 AND {_STYLE_SX}=?")
+        hit = None
+        score = 0.0
+        for payload, confidence in self.conn.execute(query, (key,)):
+            try:
+                p = (GoatProduct if goat else StockXProduct).model_validate_json(payload)
+            except (TypeError, ValueError):
+                return None
+            if goat and not p.slug:
+                continue
+            if not style_ids_match(code, p.sku if goat else p.style_id,
+                                   p.name if goat else p.title):
+                continue
+            if hit and (hit.product_id != p.product_id or
+                        (goat and (hit.slug, hit.gender) != (p.slug, p.gender))):
+                return None
+            hit = p
+            score = max(score, confidence)
+        return (hit, score) if hit else None
+
     def get_resolution(self, cache_key: str, negative_ttl_days: int
                        ) -> Optional[tuple[Optional[StockXProduct], float]]:
         """None = never resolved (or negative cache expired).
         (None, 0.0) = cached 'not on StockX'. (product, confidence) = hit."""
         row = self.conn.execute(
             "SELECT * FROM stockx_products WHERE cache_key=?", (cache_key,)).fetchone()
+        if not row or not row["found"] or row["confidence"] < .95:
+            exact = self._same_code(cache_key)
+            if exact:
+                return exact
         if row is None:
             return None
         if not row["found"]:
@@ -663,6 +711,12 @@ class Database:
         row = self.conn.execute(
             "SELECT found, product_json, resolved_at FROM goat_products "
             "WHERE stockx_product_id=?", (stockx_product_id,)).fetchone()
+        if stockx_product_id.startswith("sku:") and (row is None or not row["found"]):
+            code = stockx_product_id[4:]
+            if not self.kv_get("alias:ambiguous:" + normalize_style_code(code)):
+                exact = self._same_code(code, goat=True)
+                if exact:
+                    return (exact[0],)
         if row is None:
             return None
         if not row["found"]:
