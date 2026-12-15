@@ -21,6 +21,20 @@ def test_retail_oauth_catalog_market_delivery_dedup_and_restock(tmp_path, monkey
     cfg = AppConfig(db_path=str(tmp_path / "e2e.db"), retailers={
         "sns": RetailerConfig(categories=["/collections/sale"], request_delay_seconds=0,
                               max_pages=1, sitemap_slice_per_scan=1)})
+    # Exercise the production reservation and transport hook on the same
+    # temporary volume as the scanner. All HTTP still uses MockTransport.
+    from arb.goat import budget
+    from test_packet_daily_operation import policy
+    monkeypatch.setenv("ARB_DB_PATH", cfg.db_path)
+    monkeypatch.setenv("RAILWAY_SERVICE_ID", "test-service")
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "test-environment")
+    monkeypatch.setenv("ARB_PACKET_AUTHORITY", "test-service:test-environment")
+    monkeypatch.setattr(budget, "LEDGER", cfg.db_file)
+    ledger = Database(cfg.db_file)
+    try:
+        policy(ledger, daily=6000, catalog=1000)
+    finally:
+        ledger.close()
     cfg.profit.shipping_to_stockx_eur = 10
     cfg.stockx.min_request_interval_s = 0
     cfg.goat.enabled = goat_enabled
