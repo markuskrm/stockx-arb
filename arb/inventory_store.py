@@ -32,6 +32,14 @@ CREATE TABLE IF NOT EXISTS inventory_events (
  id INTEGER PRIMARY KEY,retailer TEXT NOT NULL,url TEXT NOT NULL,
  observed_at TEXT NOT NULL,source TEXT NOT NULL,before_json TEXT,after_json TEXT
 );
+CREATE TABLE IF NOT EXISTS inventory_signals (
+ retailer TEXT NOT NULL,url TEXT NOT NULL,reason TEXT NOT NULL,observed_at TEXT NOT NULL,
+ PRIMARY KEY(retailer,url)
+);
+CREATE TABLE IF NOT EXISTS inventory_followups (
+ retailer TEXT NOT NULL,url TEXT NOT NULL,signature TEXT NOT NULL,unchanged INTEGER NOT NULL,
+ checked_at TEXT NOT NULL,PRIMARY KEY(retailer,url)
+);
 """
 
 
@@ -45,6 +53,29 @@ def later(seconds):
 
 def product_key(p):
     return (p.style_code or p.ean or p.url).strip().upper().replace('_', '-')
+
+
+def buy_signal(before, after):
+    """Compare the same listing's buyable sizes, including size-specific prices."""
+    if not after.in_stock:
+        return None
+    if before is None or not same_identity(before, after):
+        return 'new'
+    if not before.in_stock:
+        return 'restock'
+    if after.currency == before.currency and after.price < before.price - .009:
+        return 'price_drop'
+    old = {(s.system.upper(), s.label):s for s in before.sizes}
+    for s in after.sizes:
+        if s.in_stock is not True:
+            continue
+        prior = old.get((s.system.upper(), s.label))
+        if not prior or prior.in_stock is not True:
+            return 'restock'
+        if (s.price is not None and (s.currency or after.currency) == (prior.currency or before.currency)
+                and s.price < (prior.price or before.price) - .009):
+            return 'price_drop'
+    return None
 
 
 def facts(p):
@@ -76,6 +107,17 @@ class InventoryStore:
                 FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))""",
                 (json.dumps(list(retailers)),))
 
+    def wake_unpriced_books(self):
+        """Once, revisit Sportland pages previously skipped solely for EU labels."""
+        with self.db.conn:
+            if self.db.conn.execute(
+                    "INSERT OR IGNORE INTO kv VALUES ('inventory:eu_books:v1','1')").rowcount:
+                self.db.conn.execute("""UPDATE inventory_state SET next_bid_at=''
+                    WHERE retailer='sportland' AND goat_status='size_unverified'
+                    AND stock_error IS NULL AND bid_error IS NULL AND EXISTS (
+                        SELECT 1 FROM goat_products g WHERE g.found=1
+                        AND g.stockx_product_id='sku:'||inventory_state.product_key)""")
+
     def state(self, retailer, url):
         return self.db.conn.execute('SELECT * FROM inventory_state WHERE retailer=? AND url=?',
                                     (retailer, url)).fetchone()
@@ -87,6 +129,16 @@ class InventoryStore:
         return _product_from_row(dict(row)) if row else None
 
     def _event(self, p, source, before):
+        reason = buy_signal(before, p)
+        if reason or not p.in_stock:
+            self.db.conn.execute('DELETE FROM inventory_followups WHERE retailer=? AND url=?',
+                                 (p.retailer, p.url))
+        if reason:
+            self.db.conn.execute('INSERT OR REPLACE INTO inventory_signals VALUES (?,?,?,?)',
+                                 (p.retailer, p.url, reason, now()))
+        elif not p.in_stock:
+            self.db.conn.execute('DELETE FROM inventory_signals WHERE retailer=? AND url=?',
+                                 (p.retailer, p.url))
         self.db.conn.execute('INSERT INTO inventory_events(retailer,url,observed_at,source,before_json,after_json) '
                              'VALUES (?,?,?,?,?,?)', (p.retailer, p.url, now(), source,
                               json.dumps(facts(before)) if before else None, json.dumps(facts(p))))
@@ -194,7 +246,10 @@ class InventoryStore:
     def due_stock(self, retailer, limit, *, fair=False):
         # A failed page's old match/profit flags must never outrank reachable
         # stock work. Its existing retry deadline still controls admission.
-        priority = ("" if fair else """profitable DESC,(goat_status='stock_pending') DESC,
+        priority = ("" if fair else """profitable DESC,
+            EXISTS(SELECT 1 FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
+                AND z.url=inventory_state.url AND z.reason!='new') DESC,
+            (goat_status='stock_pending') DESC,
             EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||product_key AND g.found=1) DESC,
             EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
         return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
@@ -213,13 +268,18 @@ class InventoryStore:
         order = ("coalesce(bid_checked_at,''),next_bid_at,url" if fair else
                  "(product_key IN (SELECT value FROM json_each(?))) DESC,"
                  "profitable DESC,"
+                 "(stock_error IS NULL AND signal IN ('price_drop','restock')) DESC,"
+                 "(stock_error IS NULL AND signal='new') DESC,"
                  "(stock_error IS NULL AND EXISTS(SELECT 1 FROM goat_products g "
                  "WHERE g.stockx_product_id='sku:'||inventory_state.product_key AND g.found=1)) DESC,"
                  "(goat_status='stock_ready') DESC,backfill_pending DESC,"
                  "(revision!=priced_revision) DESC,next_bid_at,url")
         params = ((retailer, now(), limit) if fair else
                   (retailer, now(), json.dumps(list(preferred_keys)), limit))
-        return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_bid_at<=?
+        return self.db.conn.execute("""SELECT inventory_state.*,
+            (SELECT reason FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
+              AND z.url=inventory_state.url) AS signal
+            FROM inventory_state WHERE retailer=? AND next_bid_at<=?
             ORDER BY """ + order + " LIMIT ?", params).fetchall()
 
     def priced(self, item, status, error, refresh_seconds, profitable=False):
@@ -235,6 +295,10 @@ class InventoryStore:
                  current['stock_checked_at'] != item['stock_checked_at']))
             if completed:
                 status, error = 'stock_ready', None
+            if (not error and item['revision'] == current['revision'] and
+                    status not in ('stock_pending','stock_ready','stock_unverified','unavailable','pilot_deferred')):
+                self.db.conn.execute('DELETE FROM inventory_signals WHERE retailer=? AND url=?',
+                                     (item['retailer'], item['url']))
             self.db.conn.execute("""UPDATE inventory_state SET bid_checked_at=?,goat_status=?,bid_error=?,
                 bid_attempts=bid_attempts+1,profitable=CASE WHEN ? IS NULL THEN ? ELSE profitable END,
                 backfill_pending=CASE WHEN ? IS NULL OR bid_attempts>=1 THEN 0 ELSE backfill_pending END,

@@ -88,6 +88,10 @@ CREATE TABLE IF NOT EXISTS market_history (
     lowest_ask   REAL,
     highest_bid  REAL
 );
+CREATE TABLE IF NOT EXISTS packet_finds (
+    product_id TEXT NOT NULL, size TEXT NOT NULL, first_seen TEXT NOT NULL,
+    PRIMARY KEY (product_id, size)
+);
 CREATE TABLE IF NOT EXISTS opportunities (
     key           TEXT PRIMARY KEY,
     first_alerted TEXT,
@@ -186,6 +190,12 @@ class Database:
                 suffix += 1
             self.conn.execute(f"ALTER TABLE goat_products RENAME TO {archive}")
         self.conn.executescript(SCHEMA)
+        if not self.kv_get('packet:finds_initialized'):
+            # Seed from surviving alert records once. A later update to an
+            # opportunity must never erase or recount a previous Alias find.
+            with self.conn:
+                self._packet_finds()
+                self.conn.execute("INSERT OR IGNORE INTO kv VALUES ('packet:finds_initialized','1')")
         retail_payload_added = False
         for statement in _MIGRATIONS:
             try:
@@ -527,6 +537,17 @@ class Database:
             return True, "profit_change"
         return False, "duplicate"
 
+    def _packet_finds(self, key=None):
+        when = 'first_alerted' if key is None else 'last_alerted'
+        where = '' if key is None else 'key=? AND was_in_stock=1 AND'
+        self.conn.execute(f"""INSERT OR IGNORE INTO packet_finds
+            SELECT json_extract(payload_json,'$.goat.product.product_id'),
+                   json_extract(payload_json,'$.goat.quote.size'), min({when})
+            FROM opportunities WHERE {where} json_valid(payload_json)
+              AND json_extract(payload_json,'$.goat.quote.source')='packet_alias_eu_sell_now_v1'
+              AND CAST(json_extract(payload_json,'$.goat.sell_now.profit') AS REAL)>0
+            GROUP BY 1,2""", () if key is None else (key,))
+
     def record_alert(self, key: str, profit: float, in_stock: bool,
                      payload_json: str) -> None:
         self.conn.execute(
@@ -537,6 +558,7 @@ class Database:
                  last_alerted=excluded.last_alerted, last_profit=excluded.last_profit,
                  was_in_stock=excluded.was_in_stock, payload_json=excluded.payload_json""",
             (key, _now(), _now(), profit, int(in_stock), payload_json))
+        self._packet_finds(key)
         self.conn.commit()
 
     def mark_out_of_stock(self, key: str) -> None:

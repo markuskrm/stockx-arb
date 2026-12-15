@@ -800,6 +800,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from .discount_sweep import command as sweep_command
+    sweep = sub.add_parser("sweep", help="one-off discount estimates from shared bid data")
+    sweep.add_argument("--retailer", required=True)
+    sweep.add_argument("--discount-pct", type=float, required=True, help="percent off displayed prices")
+    sweep.add_argument("--refresh", action="store_true", help="fill a bounded batch of missing Packet books")
+    sweep.set_defaults(func=sweep_command)
+
     from .sourcing_worker import command as sourcing_command
     sourcing = sub.add_parser("sourcing", help="reverse sourcing board (local cache by default)")
     sourcing.add_argument("--inputs", help="JSON with watch list, promotions, lots and depth")

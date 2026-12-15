@@ -458,6 +458,10 @@ async function tick(){
         `Scanner used ${fmt(used)}${budget==null?"":" of "+fmt(budget)} cr in 24h`
         +(usage.remaining?.observed_at?" · Balance at "+esc(usage.remaining.observed_at.slice(0,16).replace("T"," "))+" UTC":""),
         budget?100*used/budget:null)}
+ ${usage.efficiency ? card("New Alias pairs / 1,000 cr (24h)",
+        usage.efficiency.pairs_per_1000==null?"—":fmt(usage.efficiency.pairs_per_1000),
+        `${fmt(usage.efficiency.new_pairs)} new profitable sizes · ${fmt(usage.efficiency.products_priced)} products priced · `
+        +(usage.efficiency.sales ? "€"+fmt(usage.efficiency.realized_profit_eur)+" realized on logged Alias sales" : "No Alias sales logged")) : ""}
  ${card("Barcodes resolved",fmt(d.gtin.matched),
         `${fmt(d.gtin.looked_up)} looked up · ${d.gtin.hit_rate}% on StockX · exact size matches`)}
  ${card("Alerts sent",fmt(al.total),`${fmt(al.last_24h)} in last 24h · ${fmt(al.review_queue)} in review queue`)}
@@ -470,7 +474,9 @@ async function tick(){
   h+=`<details><summary>Packet use in the last 24 hours · ${fmt(usage.unusable_credits)} credits on unusable responses</summary>
    <div class="scroll"><table><tr><th>Worker</th><th class="num">Products priced</th><th class="num">Credits</th><th class="num">Unusable</th></tr>
    ${usage.by_worker.map(r=>`<tr><td>${esc(r.worker)}</td><td class="num">${fmt(r.products)}</td><td class="num">${fmt(r.credits)}</td><td class="num">${fmt(r.unusable)}</td></tr>`).join("")}</table></div>
-   <p class="muted">Each worker counts distinct products. Unusable responses are included in credits.
+   <p class="muted">Yield counts each profitable Alias product and size on its first delivered alert across stores.
+   It uses completed scanner credits, including searches and unusable responses. Logged sales are independent of alert dates.
+   Each worker counts distinct products.
    ${usage.unreconciled_drop>0?fmt(usage.unreconciled_drop)+" credits of account decline beyond recorded calls between balance readings. This can include separate scans or reporting delays.":""}
    ${fmt(d.goat.matched)} of ${fmt(d.goat.looked_up)} matched on GOAT${d.goat.usd_to_eur?" · $1 = €"+fmt(d.goat.usd_to_eur):""}</p></details>`;
  }

@@ -12,6 +12,28 @@ from datetime import datetime, timedelta, timezone
 
 PILOT_KEY = 'packet:pilot'
 _JOB = ContextVar('packet_job', default='Other')
+LIVE_BUFFER = 8
+LOW_BALANCE_BATCH = 5
+
+
+def allow_live_rotation(conn, balance, cost, endpoint, reserve):
+    """Spend a paced share of a low balance across live inventory.
+
+    Called inside the same immediate transaction that records the reservation.
+    Keep the final few credits for executable bids and leave room for prices
+    after catalog lookups. A refill restores normal pacing automatically.
+    """
+    if _JOB.get() != 'Live inventory' or reserve <= LIVE_BUFFER:
+        return False
+    since = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    used, searches, pending = conn.execute("""
+        SELECT coalesce(sum(CASE WHEN purpose NOT IN ('confirmation','fx')
+            THEN estimated_credits END),0),
+            coalesce(sum(CASE WHEN endpoint='/v1/alias/search' THEN estimated_credits END),0),
+            coalesce(sum(CASE WHEN completed_at IS NULL THEN estimated_credits END),0)
+        FROM packet_usage WHERE started_at>=?""", (since,)).fetchone()
+    return (balance - pending - cost >= LIVE_BUFFER and used + cost <= LOW_BALANCE_BATCH
+            and (endpoint != '/v1/alias/search' or searches + cost <= 2))
 
 
 def packet_job(name):
@@ -146,9 +168,10 @@ class PacketOperations:
                 background = purpose not in ('confirmation', 'fx')
                 if reserve and background:
                     balance = recent_balance(self.db)
-                    if balance is not None and balance - cost < reserve:
+                    if (balance is not None and balance - cost < reserve
+                            and not allow_live_rotation(conn, balance, cost, endpoint, reserve)):
                         raise OperatingBudgetDeferred(
-                            'Packet balance low; preserving final bid checks', catalog_only=True)
+                            'Packet low-balance rotation full; preserving final bid checks', catalog_only=True)
                 if background and used + cost > daily_limit - reserve:
                     confirmed = conn.execute(
                         "SELECT coalesce(sum(estimated_credits),0) FROM packet_usage "
@@ -243,6 +266,25 @@ def has_job_column(conn):
     return any(r[1] == 'job' for r in conn.execute('PRAGMA table_info(packet_usage)'))
 
 
+def efficiency(conn, since):
+    """First profitable delivered Alias product/sizes and independently logged sales."""
+    credits, products = conn.execute("""
+        SELECT coalesce(sum(estimated_credits),0),
+               count(DISTINCT CASE WHEN endpoint='/v1/alias/prices' AND status=200
+                     AND error_kind IS NULL THEN identity END)
+        FROM packet_usage WHERE started_at>=? AND completed_at IS NOT NULL""", (since,)).fetchone()
+    try:
+        finds = conn.execute("SELECT count(*) FROM packet_finds WHERE first_seen>=?", (since,)).fetchone()[0]
+        sales, profit = conn.execute("""SELECT count(*), round(sum(payout_eur-paid_eur),2)
+            FROM sales WHERE sold_at>=? AND lower(venue) IN ('alias','goat')
+            AND paid_eur IS NOT NULL AND payout_eur IS NOT NULL""", (since,)).fetchone()
+    except sqlite3.OperationalError:  # pre-migration dashboards
+        return None
+    return dict(completed_credits=credits, products_priced=products, new_pairs=finds,
+                pairs_per_1000=round(finds*1000/credits, 2) if credits else None,
+                sales=sales, realized_profit_eur=profit)
+
+
 def credit_breakdown(conn, since):
     """Separate local charges from net balance movement between matching observations."""
     job = "coalesce(job,'Before tracking')" if has_job_column(conn) else "'Before tracking'"
@@ -252,7 +294,8 @@ def credit_breakdown(conn, since):
                count(DISTINCT CASE WHEN endpoint='/v1/alias/prices' THEN identity END) products
         FROM packet_usage WHERE started_at>=? AND estimated_credits>0 AND completed_at IS NOT NULL
         GROUP BY 1 ORDER BY credits DESC""", (since,))]
-    result = {'by_worker': jobs, 'unusable_credits': sum(r['unusable'] for r in jobs)}
+    result = {'by_worker': jobs, 'unusable_credits': sum(r['unusable'] for r in jobs),
+              'efficiency': efficiency(conn, since)}
     # Use completed calls here. A reservation, a top-up or an out-of-order header
     # should never be labelled as a verified external purchase.
     bounds = conn.execute("""

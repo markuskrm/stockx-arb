@@ -6,6 +6,7 @@ from datetime import timedelta
 import json
 import logging
 import re
+from uuid import uuid4
 
 from .goat.market import size_key
 from .goat.operations import packet_job
@@ -61,7 +62,8 @@ def enqueue(cfg, db, opp, *, delivered=False):
         return
     if opp.key not in entry["keys"]:
         entry["keys"].append(opp.key)
-    entry.update(due="", version=utcnow().isoformat())
+    # Two deliveries may land in one clock tick. Always invalidate an in-flight plan.
+    entry.update(due="", version=uuid4().hex)
     db.kv_set(QUEUE, json.dumps(queue))
 
 
@@ -112,6 +114,8 @@ def watch_only(group, result, inputs):
     reserved = {pool(o.retail.retailer) for o in group}
     if inputs.lots or any(pool(p.retailer) not in reserved or p.units_by_size for p in result.products):
         return False
+    if len(result.pickups) > 1:
+        return False  # independent locations can appear on separate storefronts
     for _, stores, _ in result.pickups.values():
         if any(sum(stock.values()) > 1 for stock in stores.values()):
             return False

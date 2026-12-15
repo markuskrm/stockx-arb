@@ -76,7 +76,7 @@ def test_repeated_bad_response_backoff_and_priority_confirmation(setup):
     asyncio.run(run())
 
 
-def test_unmappable_eu_size_does_not_spend_or_cache_a_false_miss(setup):
+def test_unmappable_eu_size_collects_bids_without_alerting_or_caching_a_miss(setup):
     db,cfg,p = setup
     cfg.retailers = {'sportland':RetailerConfig()}
     p.retailer = 'sportland'
@@ -90,8 +90,10 @@ def test_unmappable_eu_size_does_not_spend_or_cache_a_false_miss(setup):
     with patch('arb.inventory.create_scraper',return_value=AsyncMock()):
         asyncio.run(price_inventory(cfg,store,resolver,AsyncMock(),goat,AsyncMock(),['sportland'],once=True))
     resolver.resolve.assert_awaited_once()
-    assert fake.searches == fake.price_calls == 0
-    assert db.get_goat_product("sku:"+p.style_code,7) is None
+    assert fake.searches == fake.price_calls == 1
+    gp = db.get_goat_product("sku:"+p.style_code,7)[0]
+    assert db.get_goat_snapshot(packet_snapshot_key(gp.product_id),1)
+    assert not db.conn.execute("SELECT 1 FROM opportunities").fetchone()
     assert store.state('sportland',p.url)['goat_status'] == 'size_unverified'
     db.conn.execute("UPDATE inventory_state SET next_bid_at=''")
     db.conn.commit()

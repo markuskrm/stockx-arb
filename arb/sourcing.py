@@ -27,12 +27,14 @@ from .sourcing_regional import SHOPS, LOCAL_ONLY, delivery
 log = logging.getLogger(__name__)
 
 
-def _retail(conn, cfg, styles, counts, now):
+def _retail(conn, cfg, styles, counts, now, *, shop=None):
     """A catalog timestamp alone cannot renew yesterday's size evidence."""
     names = {n for n, r in cfg.retailers.items() if r.enabled and getattr(r, "mode", "live") == "live"}
     if cfg.sourcing.regional:
         names.update(SHOPS)
     names.update(cfg.sourcing.discovery_retailers)
+    if shop is not None:
+        names.intersection_update({shop})
     state = conn.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_state'").fetchone()
     join = ("LEFT JOIN inventory_state i USING(retailer,url)" if state else
             "LEFT JOIN (SELECT NULL stock_checked_at,NULL stock_error,NULL stock_hash) i ON 0")
@@ -41,7 +43,7 @@ def _retail(conn, cfg, styles, counts, now):
         WHERE r.retailer IN (SELECT value FROM json_each(?)) AND style_code IS NOT NULL
     """, (json.dumps(list(names)),)):
         code = normalize_style_code(row["style_code"])
-        if code not in styles:
+        if not code or (styles is not None and code not in styles):
             continue
         try:
             p = apply_policy(_product_from_row(dict(row)), cfg)
@@ -56,6 +58,11 @@ def _retail(conn, cfg, styles, counts, now):
                 verified = (json.loads(row["product_json"]).get("price_verified") is True
                             and recent(at, now, cfg.inventory.stock_refresh_minutes))
             conflicts = set()
+            if styles is None:
+                # Inventory-only pass for missing books. Exact chart and GTIN
+                # checks still run when joining bids to these listings.
+                yield p, None, at, verified, conflicts
+                continue
             for size in p.sizes:
                 if size.ean:
                     gtin = re.sub(r"\D", "", size.ean)

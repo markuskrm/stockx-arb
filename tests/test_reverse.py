@@ -359,6 +359,8 @@ def test_kickz_requires_own_variant_multiple_price_and_stock_checks(color,stock,
 
 def test_live_realert_while_fetching_invalidates_old_plan(setup, monkeypatch):
     cfg, db, _ = setup
+    same_tick = reverse.utcnow()
+    monkeypatch.setattr(reverse, "utcnow", lambda: same_tick)
     cfg.sourcing.enabled = cfg.sourcing.discord = True
     opp = sx_origin(cfg, db)
     db.record_alert(opp.key, 20, True, opp.model_dump_json())

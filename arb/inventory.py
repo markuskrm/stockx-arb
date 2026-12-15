@@ -14,6 +14,7 @@ from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
 from .inventory_store import InventoryStore, digest, inventory_summary, now
 from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
+from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
 
@@ -151,11 +152,11 @@ class ObservedGoat(GoatMarket):
         self.observed_status = 'not_checked'
         self.observed_error = None
         self.needs_chart = False
+        self.inventory_signal = False
+        self.chart_missing = False
 
     async def resolve(self, product, codes):
-        if product is None and getattr(self, 'needs_chart', False):
-            self.observed_status = 'size_unverified'
-            return None
+        self.chart_missing = product is None and getattr(self, 'needs_chart', False)
         result = await super().resolve(product, codes)
         self.observed_status = 'matched' if result else 'no_match'
         if self.deferred_reason:
@@ -169,6 +170,11 @@ class ObservedGoat(GoatMarket):
         self.observed_status = ('available' if result else 'no_offer') if result is not None else 'unavailable'
         if self.last_error:
             self.observed_error = self.last_error
+        if result and self.chart_missing:
+            # Collect and retain the whole seller book for sourcing. No guessed
+            # conversion and no second paid confirmation for an unlinked size.
+            self.observed_status = 'size_unverified'
+            return [], False
         return result, live
 
     async def prepare_product(self, product, retail):
@@ -349,6 +355,7 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     goat.observed_status = 'unavailable'
                     goat.observed_error = 'GOAT is temporarily unavailable; StockX continues'
             error, status, profitable = None, 'not_checked', False
+            confirmed_opps = []
             stock_pending = False
             try:
                 # Do not spend market credits on a shop page that cannot establish stock.
@@ -368,11 +375,14 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     continue
                 # GOAT needs an exact stocked size. StockX may still support a sizeless item.
                 product_goat = goat if goat_screen and stock_fresh and goat_sized_stock(product) else None
+                changed = stock_fresh and item['signal'] in ('price_drop','restock')
                 if isinstance(product_goat, ObservedGoat):
                     product_goat.needs_chart = requires_size_chart(product, cfg)
+                    product_goat.inventory_signal = changed
+                market_room = market_calls < cfg.stockx.market_calls_per_scan and not stock_pending
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
-                    provider, scraper, market_calls < cfg.stockx.market_calls_per_scan and not stock_pending,
-                    force_fresh=False, goat=product_goat, dry_run=dry_run)
+                    provider, scraper, market_room, force_fresh=bool(changed and market_room),
+                    goat=product_goat, dry_run=dry_run)
                 market_calls += int(used)
                 status = goat.observed_status if goat is not None else 'disabled'
                 error = goat.observed_error if goat is not None else 'GOAT is not configured'
@@ -392,6 +402,7 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                             for s in opp.retail.sizes)):
                         continue
                     profitable = True
+                    confirmed_opps.append(opp)
                     await _maybe_alert(opp, scraper, cfg, store.db, notifier, stats)
                 if stats.error:
                     error = stats.error
@@ -416,6 +427,8 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     # An already-due cache retains the usual queue interval;
                     # missing/error data never acquires a cold-book deadline.
                     wait = max(wait, market_wait)
+            if not dry_run and (profitable or item['profitable']):
+                wait = followup_seconds(cfg, store.db, item, confirmed_opps, stats.alerts_sent, error, wait)
             store.priced(item, status, error, wait, profitable)
             store.db.kv_set('scanner_heartbeat', now())
             store.db.kv_set('inventory:last_bid_progress', json.dumps({
@@ -456,6 +469,8 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
     provider = CoalescingProvider(provider)
     goat = (ObservedGoat(PacketClient(secrets.packet_api_key, db, market_cfg.goat), db, market_cfg.goat)
             if secrets.packet_configured and market_cfg.goat.enabled else None)
+    if goat and market_cfg.alias.enabled and 'sportland' in names and not dry_run:
+        store.wake_unpriced_books()
 
     def retry_contention(error, worker):
         code = getattr(error, "sqlite_errorcode", None)

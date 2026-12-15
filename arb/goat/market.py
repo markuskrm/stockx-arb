@@ -527,9 +527,13 @@ class GoatMarket:
         def cached():
             if max_age_minutes < 0:
                 return None  # explicit manual recheck; never used by the background scanner
+            changed = max_age_minutes > 0 and getattr(self, 'inventory_signal', False)
             age = max_age_minutes if max_age_minutes > 0 else self.cfg.confirmation_max_age_seconds / 60
+            if changed:
+                # Share just-fetched product reads, including other shops' sizes.
+                age = min(age, 1)
             rows = self.db.get_goat_snapshot(key, age)
-            if max_age_minutes > 0 and rows is None:
+            if max_age_minutes > 0 and not changed and rows is None:
                 no_bid = self.db.get_goat_snapshot(key, self.cfg.refresh_minutes_nobid)
                 if no_bid == []:
                     rows = no_bid

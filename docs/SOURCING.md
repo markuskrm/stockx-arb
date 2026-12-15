@@ -1,5 +1,15 @@
 # Finding more pairs
 
+## One-off discounts and Packet usage
+
+Run `python -m arb sweep --retailer sportland --discount-pct 15` against the scanner database for a hypothetical 15% reduction. The example changes no standing prices and sends no alerts. It uses verified web stock, the displayed price for each size, single-pair delivery and saved StockX and Alias bids. Each result needs live confirmation. Run with `--refresh` only to fill missing or expired Packet books for that retailer, up to `sourcing.market_products` products per invocation. Cached empty books retain their normal expiry. Use the same database as production to share its credits, caches and limits.
+
+The scanner rotates through eligible products and shares one Packet book across sizes and stores. An EU-only listing can collect bids while waiting for an exact size conversion. An unchanged delivered Alias opportunity moves from five to ten minutes after two matching rechecks and to fifteen after four. A stock change wakes the listing. Restocks and price cuts take priority over routine refreshes. Every fifth selection goes to the oldest due assessment. Additional sourcing candidates still need current bid checks.
+
+Below the normal 150-credit reserve, live inventory can use up to five background credits in five minutes, including at most two searches, leaving eight credits for final checks. The rolling daily limits still apply. The dashboard measures first delivered profitable Alias product-size combinations per 1,000 completed scanner credits over 24 hours. Historical counts start from surviving alert records. Realized profit is the sum of logged Alias and GOAT payouts less actual purchase costs for sales in that window.
+
+## Sourcing board
+
 The sourcing board answers one question for each exact size. How much can you afford to pay after fees, shipping, FX and any configured VAT? It starts with cached StockX and Alias demand, including sizes with no visible stock. The target profit is the larger of €10 and the scanner floor in the supplied configuration. Adjust `sourcing.min_profit_eur` for planning. It never lowers the live alert floor.
 
 ## Run and inspect

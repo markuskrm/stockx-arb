@@ -6,6 +6,7 @@ import logging
 import math
 
 from .goat.market import packet_snapshot_key, quote_for_variant, size_key
+from .bid_cadence import live_check_scheduled
 from .matching import style_ids_match
 from .models import utcnow
 from .reverse_plan import additional, pool
@@ -114,7 +115,9 @@ async def refresh(cfg, db, resolver, provider, goat, group, *, watch_only=False)
             rows = db.get_goat_snapshot(packet_snapshot_key(gp.product_id), 5 if watch_only else 2)
             if rows and any(not q.execution_verified or q.product_slug != gp.slug for q in rows):
                 rows = None
-            if rows is None and alias_allowed(cfg, goat, sku):
+            if rows is None and watch_only and live_check_scheduled(db, group):
+                pending = True
+            elif rows is None and alias_allowed(cfg, goat, sku):
                 rows, _ = await goat.quotes(gp, 2)
             elif rows is not None and goat and watch_only:
                 goat.operations.reuse("reverse_watch")
