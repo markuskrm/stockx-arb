@@ -474,6 +474,9 @@ async function tick(){
   h+=`<details><summary>Packet use in the last 24 hours · ${fmt(usage.unusable_credits)} credits on unusable responses</summary>
    <div class="scroll"><table><tr><th>Worker</th><th class="num">Products priced</th><th class="num">Credits</th><th class="num">Unusable</th></tr>
    ${usage.by_worker.map(r=>`<tr><td>${esc(r.worker)}</td><td class="num">${fmt(r.products)}</td><td class="num">${fmt(r.credits)}</td><td class="num">${fmt(r.unusable)}</td></tr>`).join("")}</table></div>
+   ${usage.price_responses?.length ? `<div class="scroll"><table><tr><th>Alias price responses</th><th class="num">Requests</th><th class="num">Distinct products</th></tr>
+   ${usage.price_responses.map(r=>`<tr><td>${esc(r.outcome==='invalid_response'?'Unclassified failure':r.outcome.replaceAll('_',' '))}</td><td class="num">${fmt(r.requests)}</td><td class="num">${fmt(r.products)}</td></tr>`).join("")}</table></div>
+   <p class="muted">A validated response can have no bids. Repeated requests count separately. A product can appear in more than one row.</p>` : ""}
    <p class="muted">Yield counts each profitable Alias product and size on its first delivered alert across stores.
    It uses completed scanner credits, including searches and unusable responses. Logged sales are independent of alert dates.
    Each worker counts distinct products.

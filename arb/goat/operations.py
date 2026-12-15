@@ -291,10 +291,18 @@ def credit_breakdown(conn, since):
     jobs = [dict(r) for r in conn.execute(f"""
         SELECT {job} AS worker, sum(estimated_credits) credits,
                sum(CASE WHEN error_kind IS NOT NULL THEN estimated_credits ELSE 0 END) unusable,
-               count(DISTINCT CASE WHEN endpoint='/v1/alias/prices' THEN identity END) products
+               count(DISTINCT CASE WHEN endpoint='/v1/alias/prices' AND status=200
+                     AND error_kind IS NULL THEN identity END) products
         FROM packet_usage WHERE started_at>=? AND estimated_credits>0 AND completed_at IS NOT NULL
         GROUP BY 1 ORDER BY credits DESC""", (since,))]
-    result = {'by_worker': jobs, 'unusable_credits': sum(r['unusable'] for r in jobs),
+    prices = [dict(r) for r in conn.execute("""
+        SELECT coalesce(error_kind, 'validated') AS outcome, count(*) AS requests,
+               count(DISTINCT identity) AS products
+        FROM packet_usage WHERE started_at>=? AND completed_at IS NOT NULL
+          AND endpoint='/v1/alias/prices' AND status=200 AND estimated_credits>0
+        GROUP BY 1 ORDER BY requests DESC""", (since,))]
+    result = {'by_worker': jobs, 'price_responses': prices,
+              'unusable_credits': sum(r['unusable'] for r in jobs),
               'efficiency': efficiency(conn, since)}
     # Use completed calls here. A reservation, a top-up or an out-of-order header
     # should never be labelled as a verified external purchase.
@@ -318,7 +326,7 @@ def usage_summary(conn):
         now = datetime.now(timezone.utc)
         since = (now-timedelta(hours=24)).isoformat()
         groups = [dict(r) for r in conn.execute('SELECT endpoint,purpose,count(*) requests, '
-            'sum(estimated_credits) credits,sum(status=200) successful FROM packet_usage '
+            'sum(estimated_credits) credits,sum(status=200 AND error_kind IS NULL) successful FROM packet_usage '
             'WHERE started_at>=? GROUP BY endpoint,purpose', (since,))]
         daily = [dict(r) for r in conn.execute('SELECT substr(started_at,1,10) day, '
             'sum(estimated_credits) credits,count(*) requests FROM packet_usage '

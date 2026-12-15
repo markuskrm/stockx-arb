@@ -67,6 +67,10 @@ class PacketBudgetExhausted(RuntimeError):
 class PacketResponseError(PacketError):
     """HTTP success with unusable data: market state remains UNKNOWN."""
 
+    def __init__(self, status, message, path, *, reason="invalid_response"):
+        super().__init__(status, message, path)
+        self.reason = reason
+
 
 class PacketDiscoveryDeferred(PacketBudgetExhausted):
     """Discovery allocation spent; confirmation credits remain usable."""
@@ -105,28 +109,41 @@ def validate_alias_prices(body: Any, slug: str) -> dict:
     raw = _unwrap(body)
     rows = raw.get("availability")
     if not isinstance(rows, list) or not rows:
-        raise PacketResponseError(200, "missing availability; offers UNKNOWN", path)
+        reason = ("empty_body" if body == {} or body == {"response": {}} else
+                  "empty_availability" if rows == [] else "missing_availability")
+        raise PacketResponseError(200, "missing availability; offers UNKNOWN", path, reason=reason)
     seen = set()
+    sized = []
     for row in rows:
         variant = row.get("variant") if isinstance(row, dict) else None
         if not isinstance(variant, dict):
-            raise PacketResponseError(200, "missing variant; offers UNKNOWN", path)
+            raise PacketResponseError(200, "missing variant; offers UNKNOWN", path, reason="missing_variant")
         if (variant.get("id") != slug
                 or variant.get("product_condition") != "PRODUCT_CONDITION_NEW"
                 or variant.get("packaging_condition") != "PACKAGING_CONDITION_GOOD_CONDITION"
                 or str(variant.get("region_id")) != ALIAS_EU_ID):
-            raise PacketResponseError(200, "identity/condition/region mismatch; offers UNKNOWN", path)
+            raise PacketResponseError(200, "identity/condition/region mismatch; offers UNKNOWN", path,
+                                      reason="scope_mismatch")
+        # Packet can prepend a scoped row without either a size or a bid.
+        # It represents no actionable size. Never use it to establish a market
+        # on its own, and never discard a bid with an ambiguous size.
+        if "size" not in variant and row.get("highest_offer_cents") is None:
+            continue
         size = variant.get("size")
         if (isinstance(size, bool) or not isinstance(size, (int, float))
                 or not math.isfinite(size) or size <= 0 or size in seen):
-            raise PacketResponseError(200, "invalid/duplicate US size; offers UNKNOWN", path)
+            raise PacketResponseError(200, "invalid/duplicate US size; offers UNKNOWN", path,
+                                      reason="invalid_size")
         seen.add(size)
         cents = row.get("highest_offer_cents")
         if cents is not None and (isinstance(cents, bool)
                 or not isinstance(cents, (int, str))
                 or not re.fullmatch(r"\d{1,12}", str(cents))):
-            raise PacketResponseError(200, "invalid bid amount; offers UNKNOWN", path)
-    return raw
+            raise PacketResponseError(200, "invalid bid amount; offers UNKNOWN", path, reason="invalid_bid")
+        sized.append(row)
+    if not sized:
+        raise PacketResponseError(200, "no sized rows; offers UNKNOWN", path, reason="no_sized_rows")
+    return {**raw, "availability": sized}
 
 
 def _error_message(resp: httpx.Response) -> str:
@@ -303,7 +320,12 @@ class PacketClient:
                 retry_at = datetime.fromisoformat(state['retry_at'])
                 if (_CONFIRMATION.get() or stock_changed) and state.get('confirmation_retry_at'):
                     retry_at = datetime.fromisoformat(state['confirmation_retry_at'])
-                if retry_at > datetime.now(timezone.utc):
+                # The old validator rejected entire books containing a bidless
+                # placeholder. Re-evaluate those legacy market failures once,
+                # through the ordinary budget. Never reset empty-body retries.
+                legacy_market = (state.get('reason') == 'invalid_market'
+                                 and 'validation_error' not in state)
+                if not legacy_market and retry_at > datetime.now(timezone.utc):
                     self.operations.reuse('unknown_cooldown')
                     raise PacketResponseError(200, "product response remains UNKNOWN; "
                         f"retry after {retry_at.isoformat()}", path)
@@ -322,10 +344,10 @@ class PacketClient:
         try:
             raw = validate_alias_prices(response.body, slug)
         except PacketResponseError as error:
-            self._invalid_response()
-            missing = error.message.startswith('missing availability;')
+            self._invalid_response(error.reason)
+            missing = error.reason in {'empty_body', 'empty_availability', 'missing_availability'}
             self._defer_unknown_price(slug, 'missing_availability' if missing else 'invalid_market',
-                                      360 if missing else 15)
+                                      360 if missing else 15, validation_error=error.reason)
             raise
         try:
             date = parsedate_to_datetime(response.date)
@@ -334,7 +356,7 @@ class PacketClient:
                     or not -timedelta(seconds=60) <= response.received_at - date <= timedelta(minutes=5)):
                 raise ValueError("stale response")
         except (ValueError, TypeError, OverflowError):
-            self._invalid_response()
+            self._invalid_response('stale_http_metadata')
             self._defer_unknown_price(slug, 'stale_http_metadata', 15)
             raise PacketResponseError(200, "missing/stale HTTP date; offers UNKNOWN", path) from None
         if deferred:
@@ -347,12 +369,14 @@ class PacketClient:
     def _unknown_price_key(slug):
         return 'packet:unknown:alias-eu-new-good-v1:' + slug
 
-    def _defer_unknown_price(self, slug, reason, minutes):
+    def _defer_unknown_price(self, slug, reason, minutes, *, validation_error=None):
         observed = datetime.now(timezone.utc)
         key = self._unknown_price_key(slug)
         state = {
             'observed_at': observed.isoformat(), 'reason': reason,
             'retry_at': (observed + timedelta(minutes=minutes)).isoformat()}
+        if validation_error:
+            state['validation_error'] = validation_error
         # A paid 200 can contain a permanently unusable region, variant or
         # condition. Back off only this slug after consecutive validation errors.
         # A missing availability field is also unknown. Only extend repeated
@@ -379,13 +403,13 @@ class PacketClient:
             state['retry_at'] = (observed + timedelta(minutes=minutes * 2**(count-1))).isoformat()
         self.db.kv_set(key, json.dumps(state))
 
-    def _invalid_response(self):
+    def _invalid_response(self, reason='invalid_response'):
         request_id = getattr(self, '_last_usage_id', None)
         if request_id is not None:
             with self.db.conn:
-                self.db.conn.execute('UPDATE packet_usage SET error_kind=? WHERE id=?', ('invalid_response', request_id))
+                self.db.conn.execute('UPDATE packet_usage SET error_kind=? WHERE id=?', (reason, request_id))
         self.db.kv_set('packet:last_error', json.dumps({'at': datetime.now(timezone.utc).isoformat(),
-            'reason': 'invalid_response; bids unknown'}))
+            'reason': reason + '; bids unknown'}))
 
     async def fx_rate(self, base: str, quote: str) -> Any:
         """Yahoo Finance exchange rate, as Packet relays it."""

@@ -154,13 +154,13 @@ def parse_alias_sell_now(raw: AliasPrices, usd_to_eur: float,
     """
     if not isinstance(raw, AliasPrices):
         return parse_alias_prices(raw, usd_to_eur, fx_spread_pct)
-    validate_alias_prices(raw, raw.slug)
+    validated = validate_alias_prices(raw, raw.slug)
     if not (math.isfinite(usd_to_eur) and .2 < usd_to_eur < 5
             and math.isfinite(fx_spread_pct) and 0 <= fx_spread_pct < 1):
         return []
     keep = usd_to_eur * (1 - fx_spread_pct)
     quotes = []
-    for row in raw['availability']:
+    for row in validated['availability']:
         usd = _cents(row.get('highest_offer_cents'))
         if usd is None:
             continue

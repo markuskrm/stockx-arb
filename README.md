@@ -117,9 +117,11 @@ The checked-in deployment configuration enables both; the model default remains
 an explicit opt-in. Every request uses `region=ALIAS_REGION_EU`,
 `product_condition=ALIAS_PRODUCT_CONDITION_NEW` and
 `packaging_condition=ALIAS_PACKAGING_CONDITION_GOOD_CONDITION`.
-Every row must match the requested slug, region ID 2, exact US size and condition.
-Missing, duplicate, mismatched, malformed, HTTP-error and stale responses are
-UNKNOWN, never a vanished bid or a fallback to a recommendation/last sale.
+Every row must match the requested slug, region ID 2 and condition. Packet can
+include a placeholder with neither a size field nor a bid. The scanner ignores
+that row only when the book also contains valid, uniquely sized rows. A bid
+without a size, a duplicate size, an empty object, a scope mismatch or a stale
+response leaves the market unknown and preserves the previous snapshot.
 
 Only the new `packet_alias_eu_sell_now_v1` provenance can qualify an alert.
 Global, legacy and earlier EU diagnostic snapshots cannot acquire eligibility
