@@ -5,6 +5,7 @@ price path for the rest. No searches, notifications, or execution signals.
 """
 import asyncio
 from collections import Counter
+from contextlib import AsyncExitStack, closing
 import csv
 from datetime import datetime, timedelta
 import io
@@ -12,6 +13,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import threading
 import zlib
 
@@ -155,7 +157,7 @@ def cooldown(value):
     return state
 
 
-def inspect_cache(conn, cfg, ids, since, external, job):
+def inspect_cache(conn, cfg, ids, since, external, job, memo):
     now = utcnow()
     books = {}
     charges = {r[0]: r[1:] for r in conn.execute("""
@@ -165,7 +167,14 @@ def inspect_cache(conn, cfg, ids, since, external, job):
     for pid, p in products(conn, set(ids)).items():
         state = conn.execute("SELECT v FROM kv WHERE k=?", (PacketClient._unknown_price_key(p.slug),)).fetchone()
         retry = cooldown(state[0] if state else None)
-        books[pid] = dict(identity=identity(p), book=book(conn, cfg, p, now),
+        # Revalidate only when the scanner replaces this snapshot. Reading
+        # the full raw availability JSON for every idle tick is expensive.
+        fetched = conn.execute("SELECT fetched_at FROM goat_snapshots WHERE goat_product_id=?",
+                               (packet_snapshot_key(pid),)).fetchone()
+        version = (p.slug, fetched[0] if fetched else None)
+        if pid not in memo or memo[pid][0] != version:
+            memo[pid] = version, book(conn, cfg, p, now) if fetched else None
+        books[pid] = dict(identity=identity(p), book=memo[pid][1],
                           retry=retry.get("retry_at"), reason=retry.get("reason"),
                           usage=charges.get(p.slug, (0, 0, None)))
     return dict(at=now.isoformat(), books=books, budget=room(conn, external, now),
@@ -287,37 +296,32 @@ def checkpoint(directory, state):
     os.replace(tmp, path)
 
 
-def sync(db, cfg, directory, listings, previous):
+def sync(conn, cfg, directory, listings, previous, memo):
     external = 2115 if utcnow() < RELEASE else 0
-    with db.conn:
-        db.conn.execute("BEGIN")
-        info = inspect_cache(db.conn, cfg, listings, SINCE, external, JOB)
+    with conn:
+        conn.execute("BEGIN")
+        info = inspect_cache(conn, cfg, listings, SINCE, external, JOB, memo)
     state, batch = reconcile(listings, info, previous)
     checkpoint(directory, state)
     return state, batch
 
 
-async def cycle(cfg, directory, stop, listings, db, market):
-    owner = market.operations.acquire(JOB, seconds=600)
-    if not owner:
-        return False
-    try:
-        old = read_state(directory)
-        if old and set(old["rows"]) != set(listings):
-            raise ValueError("Inconsistent checkpoint")
-        if old and old["summary"]["pending"] == 0:
-            return True
-        state, batch = sync(db, cfg, directory, listings, old.get("rows", {}))
-        if batch and utcnow() >= RELEASE and not stop.is_set():
-            attempts = await packet_job(JOB)(fill)(
-                db, cfg, market, batch, datetime.fromisoformat(SINCE), 0, JOB, stop)
-            if attempts:
-                state, _ = sync(db, cfg, directory, listings, state["rows"])
-        summary = state["summary"]
-        print("Alias repricing " + json.dumps(summary, separators=(",", ":")), flush=True)
-        return summary["pending"] == 0
-    finally:
-        market.operations.release(JOB, owner)
+async def cycle(cfg, directory, stop, listings, conn, get_market, memo):
+    old = read_state(directory)
+    if old and set(old["rows"]) != set(listings):
+        raise ValueError("Inconsistent checkpoint")
+    if old and old["summary"]["pending"] == 0:
+        return True
+    state, batch = sync(conn, cfg, directory, listings, old.get("rows", {}), memo)
+    if batch and utcnow() >= RELEASE and not stop.is_set():
+        market = get_market()
+        attempts = await packet_job(JOB)(fill)(
+            market.db, cfg, market, batch, datetime.fromisoformat(SINCE), 0, JOB, stop)
+        if attempts:
+            state, _ = sync(conn, cfg, directory, listings, state["rows"], memo)
+    summary = state["summary"]
+    print("Alias repricing " + json.dumps(summary, separators=(",", ":")), flush=True)
+    return summary["pending"] == 0
 
 
 async def run(cfg, directory, stop):
@@ -327,32 +331,47 @@ async def run(cfg, directory, stop):
         raise RuntimeError("Shared Alias pricing unavailable")
     if read_state(directory).get("summary", {}).get("pending") == 0:
         return
-    secrets = Secrets()
-    if not secrets.packet_configured:
-        raise RuntimeError("Missing pricing client")
-    db = Database(cfg.db_file)
-    try:
-        market = PriceMarket(PacketClient(secrets.packet_api_key, db, cfg.goat), db, cfg.goat)
-        try:
-            while not stop.is_set():
-                if await cycle(cfg, directory, stop, listings, db, market):
-                    return
-                if market.disabled_reason or await asyncio.to_thread(stop.wait, INTERVAL):
-                    return
-        finally:
-            await market.close()
-    finally:
-        db.close()
+    async with AsyncExitStack() as stack:
+        # The waiting path is entirely read-only on the scanner database.
+        uri = cfg.db_file.resolve().as_uri() + "?mode=ro"
+        conn = stack.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=30)))
+        conn.execute("PRAGMA query_only=ON")
+        market = None
+        memo = {}
+
+        def get_market():
+            nonlocal market
+            if market is None:
+                secrets = Secrets()
+                if not secrets.packet_configured:
+                    raise RuntimeError("Missing pricing client")
+                db = stack.enter_context(closing(Database(cfg.db_file)))
+                db.conn.execute("PRAGMA busy_timeout=30000")
+                market = PriceMarket(PacketClient(secrets.packet_api_key, db, cfg.goat), db, cfg.goat)
+                stack.push_async_callback(market.close)
+            return market
+
+        while not stop.is_set():
+            if await cycle(cfg, directory, stop, listings, conn, get_market, memo):
+                return
+            if await asyncio.to_thread(stop.wait, INTERVAL):
+                return
 
 
 def start(cfg, directory, stop):
     def worker():
+        # One holder per Railway volume, automatically released on shutdown.
+        # Price operations still acquire the scanner's normal per-product leases.
+        import fcntl
         while not stop.is_set():
             try:
-                asyncio.run(run(cfg, directory, stop))
+                with (directory / (STATE + ".lock")).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    asyncio.run(run(cfg, directory, stop))
                 return
             except Exception as exc:
-                print("Alias repricing deferred: " + type(exc).__name__, flush=True)
+                reason = getattr(exc, "sqlite_errorname", type(exc).__name__)
+                print("Alias repricing deferred: " + reason, flush=True)
                 stop.wait(INTERVAL)
 
     threading.Thread(target=worker, name="alias-repricing", daemon=True).start()

@@ -67,7 +67,7 @@ def test_restart_only_charges_one_refresh(shared, monkeypatch, tmp_path, outcome
         market = job.PriceMarket(client, db, cfg.goat)
         try:
             for _ in range(2):
-                assert await job.cycle(cfg, tmp_path, threading.Event(), records, db, market)
+                assert await job.cycle(cfg, tmp_path, threading.Event(), records, db.conn, lambda: market, {})
         finally:
             await market.close()
 
@@ -105,3 +105,50 @@ def test_native_reuse_ttl_and_identity():
     info["budget"]["available"] = 0
     second, batch = job.reconcile(records, info, state["rows"])
     assert second["rows"]["0"]["status"] == "bid" and not batch
+
+
+def test_wait_is_read_only_and_resumes_without_a_market(shared, monkeypatch, tmp_path):
+    cfg, db, gp = shared
+    now = utcnow()
+    monkeypatch.setattr(job, "SINCE", (now - timedelta(minutes=5)).isoformat())
+    monkeypatch.setattr(job, "RELEASE", now + timedelta(hours=1))
+    records = {gp.product_id: (gp.sku, job.checksum(gp.slug + "|youth"), True)}
+    db.conn.execute("PRAGMA query_only=ON")
+    memo = {}
+    for _ in range(2):
+        done = asyncio.run(job.cycle(cfg, tmp_path, threading.Event(), records, db.conn,
+                                    lambda: pytest.fail("No paid client while waiting"), memo))
+        assert not done
+        summary = job.read_state(tmp_path)["summary"]
+        assert summary["pending"] == 1
+        assert summary["job_credits"] == 0 and summary["budget"]["available"] == 0
+
+
+def test_railway_loop_can_reopen_volume_while_scanner_is_writing(shared, monkeypatch, tmp_path):
+    cfg, db, gp = shared
+    path = tmp_path / "state.db"
+    monkeypatch.setenv("ARB_DB_PATH", str(path))
+    cfg.goat.enabled = True
+    cfg.alias.enabled = True
+    cfg.execution_country = "EE"
+    monkeypatch.setattr(job, "SINCE", (utcnow() - timedelta(minutes=5)).isoformat())
+    monkeypatch.setattr(job, "RELEASE", utcnow() + timedelta(hours=1))
+    records = {gp.product_id: (gp.sku, job.checksum(gp.slug + "|youth"), True)}
+    monkeypatch.setattr(job, "cohort", lambda env: records)
+    writer = Database(path)
+    try:
+        db.conn.backup(writer.conn)
+        writer.conn.execute("PRAGMA journal_mode=WAL")
+        writer.conn.execute("BEGIN IMMEDIATE")
+
+        class Tick:
+            def is_set(self):
+                return False
+
+            def wait(self, interval):
+                return True
+
+        asyncio.run(job.run(cfg, tmp_path, Tick()))
+        assert job.read_state(tmp_path)["summary"]["counts"] == {"ready": 1}
+    finally:
+        writer.close()
