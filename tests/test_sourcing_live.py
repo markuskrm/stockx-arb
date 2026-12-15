@@ -16,7 +16,7 @@ from arb.sourcing_alerts import deliver
 from arb.sourcing_depth import parse_book, fetch_book
 from arb.sourcing_feeds import WATCH, catalog_links, parse_listing
 from arb.sourcing_plan import Inputs, Quote
-from arb.sourcing_regional import parse_group, delivery
+from arb.sourcing_regional import parse_group, delivery, sportpoint_shoe
 from test_sourcing import setup, lot, by_size
 
 
@@ -88,6 +88,13 @@ def test_sold_lot_or_unrelated_market_link_ignored():
                          '<a href="https://other.invalid/products/nike-shoes/123456"></a>'
                          '<a href="https://merkandi.com/products/nike-shoes/123456?next=1"></a>') == [
         "https://merkandi.com/products/nike-shoes/123456"]
+
+
+def test_sportpoint_prioritizes_footwear_over_energy_gels_and_kit():
+    assert all(map(sportpoint_shoe, ["asics-gel-kayano-14-3", "adidas-jumpstar-5",
+                                    "nike-kobe-vi-protro", "new-balance-fresh-foam-x-860-v15-w-1"]))
+    assert not any(map(sportpoint_shoe, ["maurten-gel-100", "asics-thermal-running-gloves",
+                                        "adidas-adizero-logo-running-tank-w","jordan-jumpman-wristbands"]))
 
 
 def test_sportpoint_requires_exact_system_and_group_and_accounts_for_shipping():

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from threading import Thread
 
@@ -102,6 +103,24 @@ class GhostWorker:
         else:
             log.warning("Ghost inventory Sheets %s failed (%s)", stage, type(error).__name__)
 
+    async def scan_with_retry(self):
+        # A deployment may briefly contend with startup writes. Do not lose
+        # the entire pickup interval, or retry a permanent schema failure.
+        for delay in (10, 30, None):
+            try:
+                await self.scan()
+                return
+            except sqlite3.OperationalError as error:
+                code = getattr(error, "sqlite_errorcode", 0) or 0
+                busy = ((code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or str(error).lower() in ("database is locked", "database table is locked"))
+                if not busy or delay is None:
+                    raise
+                log.warning("Pickup database busy, retrying in %ds", delay)
+                await asyncio.sleep(delay)
+                if self.stopping.is_set() or not (self.enabled.exists() and self.scanner_marker.exists()):
+                    return
+
     def serve(self):
         next_check = 0.0
         while not self.stopping.wait(1):
@@ -113,9 +132,9 @@ class GhostWorker:
                 continue
             next_check = now + INTERVAL
             try:
-                asyncio.run(self.scan())
+                asyncio.run(self.scan_with_retry())
             except Exception as error:
-                log.error("Ghost inventory refresh failed (%s)", type(error).__name__)
+                log.error("Ghost inventory refresh failed (%s)", getattr(error, "sqlite_errorname", type(error).__name__))
 
     def start(self):
         Thread(target=self.serve, name="ghost-inventory", daemon=True).start()

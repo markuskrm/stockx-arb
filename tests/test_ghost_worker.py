@@ -55,3 +55,22 @@ def test_outbox_records_success_and_retries_failed_delivery(tmp_path, monkeypatc
     assert [event['delivered'] for event in load(instance.state, {})['changes']] == [True, False]
     assert asyncio.run(instance.deliver({'changes': events})) == 0
     assert len(delivered) == 3
+
+
+def test_pickup_retries_only_temporary_contention(tmp_path, monkeypatch):
+    import sqlite3
+    import pytest
+    from unittest.mock import AsyncMock
+    instance = worker(tmp_path)
+    instance.enabled.touch()
+    instance.scanner_marker.touch()
+    pause = AsyncMock()
+    monkeypatch.setattr(ghost_worker.asyncio, "sleep", pause)
+    instance.scan = AsyncMock(side_effect=[sqlite3.OperationalError("database is locked"), None])
+    asyncio.run(instance.scan_with_retry())
+    assert instance.scan.await_count == 2
+    pause.assert_awaited_once_with(10)
+    instance.scan = AsyncMock(side_effect=sqlite3.OperationalError("no such table"))
+    with pytest.raises(sqlite3.OperationalError):
+        asyncio.run(instance.scan_with_retry())
+    assert instance.scan.await_count == 1

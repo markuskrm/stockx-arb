@@ -21,6 +21,19 @@ LOCAL_ONLY = {"outlet_lv", "outlet_lt", "beyond_fi"}
 FOOTWEAR = re.compile(r"sneaker|shoes|avalyn|batel|air.max|jordan|dunk|adizero|pegasus|samba|predator|vaporfly|mercurial|novablast|gel-|jumpstar|clog|slide|campus|kobe|gt.cut|book-1|running", re.I)
 
 
+def sportpoint_shoe(slug):
+    """Reject nutrition and apparel before spending a page read on the size chart."""
+    if not re.match(r"(?:nike|adidas|asics|jordan|new-balance|hoka|puma|saucony|brooks|on|salomon)-", slug):
+        return False
+    if re.search(r"\b(?:gloves?|wristbands?|headbands?|laces|tights?|socks?|shorts?|cap|pants|shirt|"
+                 r"guards|tank|singlet|hoodie|beanie|jacket|dri-fit|ball|jersey|backpack|tee)\b", slug):
+        return False
+    return bool(re.search(r"\b(?:gel|novablast|superblast|metaspeed|jumpstar|adizero|fresh-foam|"
+                          r"fuelcell|kobe|pegasus|air-max|air-jordan|jordan-\d+|gt-cut|book-\d+|"
+                          r"dunk|samba|clifton|bondi|speedgoat|slide|vaporfly|alphafly|endorphin|"
+                          r"zoom|lebron|sabrina|kd-\d+|ae-\d+|harden|curry|mb-\d+|ja-\d+)\b", slug))
+
+
 def delivery(shop, price):
     if shop == "sportpoint_lt":
         return 0 if price >= 99 else 5
@@ -153,7 +166,7 @@ async def pages(scraper, resolver, cfg, db):
         maps = [html.unescape(m) for m in re.findall(
             r"<loc>(https://www\.sportpoint\.lt/products\.xml\?locale=LT[^<]*)</loc>", index)]
         slugs = await scraper.cached_sitemap_slugs(maps, re.escape(base) + r"([a-z0-9-]+)$", max_sitemaps=4)
-        links = [base + s for s in slugs if FOOTWEAR.search(s)]
+        links = [base + s for s in slugs if sportpoint_shoe(s)]
     elif scraper.name == "beyond_fi":
         base = "https://en.beyondstore.fi"
         page = await scraper.fetcher.get(base + "/category/8/sneakers") or ""
