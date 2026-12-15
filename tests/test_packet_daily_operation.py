@@ -72,6 +72,24 @@ def test_background_catchup_preserves_confirmations_within_existing_cap():
         db.close()
 
 
+def test_low_provider_balance_preserves_confirmations_then_rechecks():
+    db = Database(':memory:')
+    try:
+        ops = PacketOperations(db)
+        policy(db, daily=6000, catalog=1000)
+        request = ops.begin('/v1/alias/prices', 'refresh', 'prior', 1)
+        ops.finish(request, 200, remaining=150)
+        with pytest.raises(OperatingBudgetDeferred) as exc:
+            ops.begin('/v1/alias/search', 'discovery', 'new', 1)
+        assert exc.value.catalog_only
+        ops.begin('/v1/alias/prices', 'confirmation', 'known', 1)
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        db.kv_set('packet:remaining', json.dumps({'credits': 149, 'observed_at': old.isoformat()}))
+        ops.begin('/v1/alias/prices', 'refresh', 'next', 1)
+    finally:
+        db.close()
+
+
 def test_both_budgets_renew_as_requests_leave_rolling_window():
     db = Database(':memory:')
     try:

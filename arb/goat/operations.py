@@ -30,6 +30,19 @@ def utcnow():
     return datetime.now(timezone.utc).isoformat()
 
 
+def recent_balance(db):
+    """Allow a normal request to detect a top-up after an hour without updates."""
+    try:
+        report = json.loads(db.kv_get('packet:remaining') or '{}')
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(report['observed_at'])
+        balance = float(report['credits'])
+        if timedelta(0) <= age < timedelta(hours=1) and math.isfinite(balance) and balance >= 0:
+            return balance
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 class PilotDeferred(RuntimeError):
     pass
 
@@ -105,7 +118,13 @@ class PacketOperations:
                 # Keep room for final bid checks during catch-up. Confirmations
                 # already made in this window count towards the reserve.
                 reserve = min(150, int(daily_limit * 0.025))
-                if purpose not in ('confirmation', 'fx') and used + cost > daily_limit - reserve:
+                background = purpose not in ('confirmation', 'fx')
+                if reserve and background:
+                    balance = recent_balance(self.db)
+                    if balance is not None and balance - cost < reserve:
+                        raise OperatingBudgetDeferred(
+                            'Packet balance low; preserving final bid checks', catalog_only=True)
+                if background and used + cost > daily_limit - reserve:
                     confirmed = conn.execute(
                         "SELECT coalesce(sum(estimated_credits),0) FROM packet_usage "
                         "WHERE started_at>=? AND id>? AND purpose='confirmation'",
