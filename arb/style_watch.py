@@ -22,7 +22,7 @@ from .retailers import create_scraper
 from .reverse_search import FreshFetcher, trusted
 from .scanner import (_evaluate_product, _match_retail_size, _maybe_alert,
                       _product_from_row, ScanStats)
-from .sourcing_market import recent
+from .sourcing_market import eu_label, recent
 
 log = logging.getLogger(__name__)
 STATE = "inventory:style_watch:v1"
@@ -121,7 +121,7 @@ class SharedBook(GoatMarket):
 
 def numeric_size(s):
     if s.system == "EU":
-        return re.fullmatch(r"[1-5]\d(?:\.5| [12]/3)?", s.label)
+        return eu_label(s.label) is not None
     if s.system == "US":
         return re.fullmatch(r"\d{1,2}(?:\.5)?[WY]?", s.label)
     return False
@@ -251,9 +251,13 @@ async def cycle(cfg, db, resolver, provider, goat, notifier):
         for sku, (primary, pointers) in sorted(entries.items(), key=lambda item: (
                 bool(item[1][0]), owns_book(item[1][0], cfg, utcnow()), item[0])):
             previous = report.get(sku, {})
-            if recent(previous.get("at"), utcnow(), cfg.inventory.bid_refresh_minutes):
+            # Revisit only the previously skipped range-size listings once.
+            retry_range = (not previous.get("range_sizes")
+                           and previous.get("sources", {}).get("weekend") == "unverified"
+                           and "weekend" in pointers and pointers["weekend"].brand == "Crocs")
+            if not retry_range and recent(previous.get("at"), utcnow(), cfg.inventory.bid_refresh_minutes):
                 continue
-            row = {"primary": sorted({r["retailer"] for r in primary}), "sources": {}}
+            row = {"primary": sorted({r["retailer"] for r in primary}), "sources": {}, "range_sizes": True}
             row["primary_stock_checked_at"] = max((r["stock_checked_at"] for r in primary
                 if r["stock_checked_at"] and not r["stock_error"]), default=None)
             row["primary_bid_checked_at"] = max((r["bid_checked_at"] for r in primary

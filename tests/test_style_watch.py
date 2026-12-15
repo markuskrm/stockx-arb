@@ -127,6 +127,22 @@ def test_sns_womens_size_from_actual_offer():
     assert len(found.sizes) == 1 and found.sizes[0].us_size == "7.5W" and found.price == 69
 
 
+@pytest.mark.parametrize("retail,expected", [
+    ("41-42", 1), ("41–42", 1), ("41/42", 1), ("41", 0), ("42", 0),
+    ("41-43", 0), ("42-41", 0), ("41.5", 0),
+])
+def test_paired_eu_size_requires_both_endpoints(retail, expected):
+    from arb.matching import _sizes_equal
+    from arb.scanner import _match_retail_size
+    v = StockXVariant(product_id="crocs", variant_id="8", size="8", conversions={"eu":"EU 41-42"})
+    size = RetailSize(label=retail)
+    assert _match_retail_size(size, [v])[1] == expected
+    assert _sizes_equal("EU 41-42", retail) == bool(expected)
+    if expected:
+        assert watch.numeric_size(size)
+        assert watch.eu_label(retail) == "41-42"
+
+
 def test_reuse_primary_then_share_one_new_book_for_both_shops(setup):
     db, cfg, p = plan(setup)
     packet = LiveAliasPacket()

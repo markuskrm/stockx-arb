@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from .ghost_pilot_market import anchored_ask, positive_cents
 from .goat.client import validate_alias_prices
 from .goat.market import packet_snapshot_key, quote_for_retail_size, quote_for_variant, size_key
-from .matching import normalize_style_code, style_ids_match
+from .matching import eu_range, normalize_style_code, style_ids_match
 from .product_codes import stockx_codes
 from .models import GoatProduct, GoatSizeQuote, MarketData, RetailSize, StockXProduct, StockXVariant
 from .scanner import _liquidity_ok, _match_retail_size
@@ -32,7 +32,7 @@ def eu_label(label):
     for glyph, text in (("⅓", " 1/3"), ("⅔", " 2/3"), ("½", ".5")):
         label = label.replace(glyph, text)
     label = " ".join(label.split()).replace(" 1/2", ".5").removesuffix(".0")
-    return label if re.fullmatch(r"[1-5]\d(?:\.5| [12]/3)?", label) else None
+    return label if re.fullmatch(r"[1-5]\d(?:\.5| [12]/3)?", label) else eu_range(label)
 
 
 def chart_eu(v):

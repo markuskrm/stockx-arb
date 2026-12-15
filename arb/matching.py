@@ -227,6 +227,14 @@ def _letter(size: str) -> Optional[str]:
     return _LETTER_SIZES.get(key)
 
 
+def eu_range(label: str) -> Optional[str]:
+    """Crocs uses paired EU sizes. Both endpoints identify the variant."""
+    m = re.fullmatch(r"(?:EU\s*)?([1-5]\d)\s*[-–/]\s*([1-5]\d)", label.strip(), re.I)
+    if m and int(m[2]) == int(m[1]) + 1:
+        return m[1] + "-" + m[2]
+    return None
+
+
 def _sizes_equal(a: str, b: str) -> bool:
     """Do these two size labels denote the same size?
 
@@ -241,6 +249,9 @@ def _sizes_equal(a: str, b: str) -> bool:
     la, lb = _letter(a), _letter(b)
     if la is not None or lb is not None:
         return la is not None and la == lb   # one apparel, one not: no match
+    if re.search(r"\d{2}\s*[-–/]\s*\d{2}", a) or re.search(r"\d{2}\s*[-–/]\s*\d{2}", b):
+        pair = eu_range(a)
+        return pair is not None and pair == eu_range(b)
     na, nb = _num(a), _num(b)
     if na is not None and nb is not None:
         return na == nb
