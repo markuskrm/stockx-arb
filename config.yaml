@@ -201,6 +201,20 @@ notifications:
   method: discord                 # discord | telegram | console
                                   # --dry-run always overrides to console
 
+sourcing:
+  enabled: true
+  regional: true
+  discord: true
+  depth_checks: 2             # only when multiple units have a profitable top bid
+  min_profit_eur: 10          # planning floor only
+  refresh_minutes: 5
+  market_age_minutes: 360     # older quotes cannot seed targets
+  pickup_products: 12         # product pages per pass, grouped by store
+  market_products: 4          # extra SKU checks per pass within existing budgets
+  stockx_bulk_eur: 11         # possible shared label only, never credited to purchase alerts
+  discovery_retailers: [rademar, overkill]  # research only, outside pickup alerts
+  inputs: sourcing.local.json
+
 inventory:
   enabled: true
   stock_batch: 12

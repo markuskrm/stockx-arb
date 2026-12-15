@@ -1,5 +1,7 @@
 .git
 .env
+sourcing.local.json
+*.sourcing.json*
 *.db
 *.db-*
 *.log

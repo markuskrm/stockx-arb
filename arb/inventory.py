@@ -512,7 +512,14 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         price_names = pricing_retailers(market_cfg, names)
         workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
                    for name in price_names}
-        await asyncio.gather(*(catalogs(n) for n in names), *(stocks(n) for n in names),
+        extra = []
+        if (cfg.sourcing.enabled and not dry_run and not retailer_filter
+                and cfg.execution_country == "EE" and not cfg.operator_profile_id):
+            from .sourcing_worker import run_sourcing
+            from .goat.market import GoatMarket
+            market = GoatMarket(goat.client, db, market_cfg.goat) if goat else None
+            extra.append(run_sourcing(market_cfg, db, resolver, provider, market, notifier))
+        await asyncio.gather(*extra, *(catalogs(n) for n in names), *(stocks(n) for n in names),
                              *(prices(n, workers[n]) for n in price_names), health())
     finally:
         await client.close()

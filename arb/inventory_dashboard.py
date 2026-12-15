@@ -20,7 +20,7 @@ code{font:13px Consolas,monospace}.available{color:#187649}.unknown{color:#9a5d1
 .pager{display:flex;justify-content:space-between;gap:15px;margin:18px 0}.code-link{border:0;padding:3px 8px;margin:3px;background:#e3eeee;color:var(--accent)}
 #error{color:#a32929;white-space:pre-wrap}#shared{margin:12px 0}#updated{font-size:13px}
 @media(max-width:700px){main{padding:16px}header{display:block}.shop{min-width:140px}input{min-width:0;width:100%}.controls label:first-child{width:100%}}
-</style><main><header><div><a href="/">← Monitor</a><h1>Pickup stock list</h1>
+</style><main><header><div><a href="/">← Monitor</a> · <a href="/sourcing">Sourcing board</a><h1>Pickup stock list</h1>
 <div class="muted">Sportland · Ballzy · Teamsport · Reede</div></div><div id="updated">Loading observations…</div></header>
 <p class="muted">New products, stock changes and bids are checked separately. Check times show the age of each observation.</p>
 <div id="summary" class="summary"></div>

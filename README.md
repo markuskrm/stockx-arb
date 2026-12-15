@@ -22,6 +22,19 @@ seconds.
 **The bot only finds and notifies. It never buys, lists, or transacts.**
 Execution is manual, by you.
 
+## Reverse sourcing
+
+Open **Sourcing board** at `/sourcing` on the dashboard for the maximum landed
+cost by SKU and size, competing StockX and Alias bids, branch checks, imported
+lots, promotion scenarios and sales totals. The supplied configuration uses a
+€10 planning floor. The regular scanner keeps its own alert threshold.
+
+Run `python -m arb sourcing --csv targets.csv` to analyse the cache offline.
+The full inventory loop publishes the board, scans Baltic and Finnish shops,
+checks public supplier and seller leads, and sends qualifying product alerts
+to Discord. The previous one-time Sportland discount is excluded.
+[Setup, evidence and research](docs/SOURCING.md) · [Example inputs](docs/sourcing.example.json)
+
 ## Status
 
 All phases live (2026-07-27). Alerting is **sell-now gated**: profit is judged

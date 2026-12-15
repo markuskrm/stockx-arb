@@ -94,6 +94,9 @@ async def _cmd_scan(args) -> int:
         db = Database(cfg.db_file.with_name("state-fixture.db"))
     else:
         db = Database(cfg.db_file)
+    # Offline fixture opportunities must never reach a real webhook.
+    if args.provider == "fixture":
+        args.dry_run = True
     notifier = _build_notifier(cfg, secrets, args.dry_run)
 
     goat = None
@@ -796,6 +799,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", default=None, help="path to config.yaml")
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    from .sourcing_worker import command as sourcing_command
+    sourcing = sub.add_parser("sourcing", help="reverse sourcing board (local cache by default)")
+    sourcing.add_argument("--inputs", help="JSON with watch list, promotions, lots and depth")
+    sourcing.add_argument("--pickup", action="store_true", help="check the next batch of physical branches")
+    sourcing.add_argument("--refresh", action="store_true", help="refresh a bounded batch of market targets")
+    sourcing.add_argument("--discover", type=int, choices=range(1, 101), metavar="N",
+                          help="sample up to N products per additional shop")
+    sourcing.add_argument("--limit", type=int, default=20, help="console rows")
+    sourcing.add_argument("--csv", help="write all targets to CSV")
+    dest = sourcing.add_mutually_exclusive_group()
+    dest.add_argument("--output", help="write JSON to this file")
+    dest.add_argument("--publish", action="store_true", help="update the local dashboard snapshot")
+    sourcing.set_defaults(func=sourcing_command)
 
     p_scan = sub.add_parser("scan", help="scan retailers for opportunities")
     p_scan.add_argument("--once", action="store_true",

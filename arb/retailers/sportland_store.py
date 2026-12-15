@@ -37,7 +37,7 @@ def _price(product):
     return max(prices, default=None)
 
 
-def parse_pickup(payload, slug, sku):
+def parse_pickup(payload, slug, sku, *, include_shelf_signals=False):
     """Map exact size to pickup branch names and the displayed EUR price."""
     if not isinstance(payload, dict) or payload.get("errors"):
         raise ValueError("Sportland pickup query failed")
@@ -54,6 +54,8 @@ def parse_pickup(payload, slug, sku):
             raise ValueError("Sportland footwear option missing or ambiguous")
         by_option = {str(option["value_index"]): str(option["label"]).strip()
                      for option in sizes[0]["values"]}
+        if len(by_option) != len(sizes[0]["values"]):
+            raise ValueError("Duplicate Sportland size option")
         storefront_price = _price(product)
         amounts, branches = {}, {}
         seen = set()
@@ -79,11 +81,15 @@ def parse_pickup(payload, slug, sku):
                     continue
                 if not source.get("city"):
                     continue
+                if isinstance(source["available_qty"], bool):
+                    raise ValueError("Invalid Sportland quantity")
                 quantity = float(source["available_qty"])
                 enabled = str(source["status"])
                 if not math.isfinite(quantity) or enabled not in ("0", "1"):
                     raise ValueError("Invalid Sportland source status or quantity")
-                if status == "IN_STOCK" and enabled == "1" and quantity > 0:
+                # Only the research board may inspect a positive source behind
+                # a web sellout. This never signifies a reservable pickup.
+                if (status == "IN_STOCK" or include_shelf_signals) and enabled == "1" and quantity > 0:
                     available[name] = max(available.get(name, 0), int(quantity))
             branches[size] = {name: count for name, count in sorted(available.items()) if count >= 1}
     except (KeyError, TypeError, AttributeError) as exc:
@@ -91,7 +97,7 @@ def parse_pickup(payload, slug, sku):
     return branches, amounts
 
 
-async def pickup_batch(fetcher, products):
+async def pickup_batch(fetcher, products, *, include_shelf_signals=False):
     """One storefront request, verified independently for each requested SKU."""
     if not products or any(not _KEY.fullmatch(slug) for slug in products):
         raise ValueError("Invalid Sportland product URL key")
@@ -125,7 +131,8 @@ async def pickup_batch(fetcher, products):
             continue
         one = {"data": {"products": {"items": [by_slug[slug]]}}}
         try:
-            results[slug] = observed_at.isoformat(), *parse_pickup(one, slug, sku)
+            results[slug] = observed_at.isoformat(), *parse_pickup(
+                one, slug, sku, include_shelf_signals=include_shelf_signals)
         except ValueError:
             continue
     return results

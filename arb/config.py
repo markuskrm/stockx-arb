@@ -240,6 +240,23 @@ class InventoryConfig(BaseModel):
     idle_seconds: int = Field(default=5, ge=1)
 
 
+class SourcingConfig(BaseModel):
+    """Separate planning queue. None of its assumptions change live alert economics."""
+    enabled: bool = False
+    min_profit_eur: float = Field(default=10, gt=0, allow_inf_nan=False)
+    refresh_minutes: int = Field(default=5, ge=1)
+    market_age_minutes: int = Field(default=360, ge=1, le=1440)
+    pickup_products: int = Field(default=12, ge=0, le=50)
+    market_products: int = Field(default=4, ge=0, le=25)
+    discovery_retailers: list[Literal["rademar", "overkill"]] = Field(default_factory=list)
+    regional: bool = False
+    depth_checks: int = Field(default=0, ge=0, le=6)
+    discord: bool = False
+    max_units: int = Field(default=10, ge=1, le=100)
+    stockx_bulk_eur: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    inputs: str = "sourcing.local.json"
+
+
 class AppConfig(BaseModel):
     db_path: str = "state.db"
     execution_country: Literal['EE', 'LV', 'LT', 'FI'] = 'EE'
@@ -255,6 +272,7 @@ class AppConfig(BaseModel):
     notifications: NotificationsConfig = NotificationsConfig()
     retention: RetentionConfig = RetentionConfig()
     inventory: InventoryConfig = InventoryConfig()
+    sourcing: SourcingConfig = SourcingConfig()
     retailers: dict[str, RetailerConfig] = Field(default_factory=dict)
 
     @property
@@ -271,4 +289,9 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     else:
         raw = {}
+    # Railway keeps account settings on the volume. Older volume configs
+    # inherit just the new sourcing section, never the bundled seller policy.
+    if path is None and os.environ.get("ARB_CONFIG_PATH") and "sourcing" not in raw:
+        defaults = yaml.safe_load((PROJECT_ROOT / "config.yaml").read_text(encoding="utf-8"))
+        raw["sourcing"] = defaults["sourcing"]
     return AppConfig(**raw)

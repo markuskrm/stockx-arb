@@ -62,6 +62,9 @@ class Product(BaseModel):
                                         # per-size stock (e.g. Sportland): alert
                                         # at product level, clearly labeled
     stock_note: Optional[str] = None    # freeform availability note for alerts
+    # Largest single-location count per size when the retailer reports it.
+    # Never inferred from in_stock or aggregated over potentially shared stock.
+    units_by_size: dict[str, int] = Field(default_factory=dict)
     buy_note: Optional[str] = None      # e.g. "via LT reshipper" — shown on alerts
     extra_cost_eur: float = 0.0         # reshipping/forwarding cost per unit
     discount_pct: float = 0.0           # your standing discount at this shop

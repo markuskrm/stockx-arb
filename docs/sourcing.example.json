@@ -1,0 +1,52 @@
+{
+  "watch": ["EXAMPLE-001"],
+  "discontinued": [],
+  "promotions": [
+    {
+      "name": "Example members only",
+      "retailer": "sportland",
+      "kind": "loyalty",
+      "scope": "full",
+      "fraction": 0.05,
+      "channel": "web",
+      "starts": "2025-01-01T00:00:00+02:00",
+      "ends": "2025-01-02T00:00:00+02:00",
+      "skus": ["EXAMPLE-001"],
+      "exclude": [],
+      "stack_with_policy": false
+    }
+  ],
+  "lots": [
+    {
+      "lot": "example-clearance-1",
+      "source": "wholesale",
+      "sku": "EXAMPLE-001",
+      "system": "EU",
+      "size": "42",
+      "landed_eur": 66.50,
+      "quantity": 3,
+      "minimum": 2,
+      "condition": "new_good_box",
+      "observed_at": "2025-01-01T10:00:00+02:00",
+      "expires_at": "2025-01-01T12:00:00+02:00"
+    }
+  ],
+  "depth": [
+    {
+      "key": "StockX:example-variant",
+      "currency": "EUR",
+      "region": "EE",
+      "observed_at": "2025-01-01T10:00:00+02:00",
+      "bids": [{"price": 112, "quantity": 1}, {"price": 110, "quantity": 2}],
+      "sales_72h": 4,
+      "asks_ahead": 2
+    },
+    {
+      "key": "Alias:example-product:8.5",
+      "currency": "USD",
+      "region": "EE",
+      "observed_at": "2025-01-01T10:00:00+02:00",
+      "bids": [{"price": 125, "quantity": 1}]
+    }
+  ]
+}

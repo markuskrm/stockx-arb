@@ -106,12 +106,19 @@ def test_opportunities_only_show_confirmed_pickup_but_keep_delist_events(monkeyp
     monkeypatch.setattr(ghost_inventory, "utcnow", lambda: now)
     state, report = asyncio.run(check({}))
     assert [row[20] for row in report["rows"]] == [pair["key"]]
+    assert [e["cells"][4] for e in report["pending"]] == ["LIST StockX"]
+    assert "Sale is not guaranteed" in report["pending"][0]["cells"][5]
+    state, report = asyncio.run(check(state))
+    assert len(report["pending"]) == 1
     assert set(state["tracked"]) == {pair["key"], unavailable["key"], unknown["key"], unprofitable["key"]}
     now += timedelta(minutes=1)
     stock["confirmed"] = SOLD_OUT
     state, report = asyncio.run(check(state))
     assert report["rows"] == []
     assert report["pending"][0]["cells"][4] == "STOCK LOST"
+    stock["confirmed"] = AVAILABLE
+    state, report = asyncio.run(check(state))
+    assert [e["cells"][4] for e in report["pending"]][-2:] == ["STOCK RETURNED", "LIST StockX"]
 
 
 def test_profitable_alias_opportunity_blanks_the_losing_stockx_quote():

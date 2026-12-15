@@ -13,6 +13,11 @@ class StoreRegion:
 
 
 STORES = {
+    'outlet_ee': StoreRegion('EE', 'outlet.sportland.ee', 'Sportland Outlet Estonia', 'outlet-ee', 'delivery'),
+    'outlet_lv': StoreRegion('LV', 'outlet.sportland.lv', 'Sportland Outlet Latvia', 'outlet-lv', 'unverified'),
+    'outlet_lt': StoreRegion('LT', 'outlet.sportland.lt', 'Sportland Outlet Lithuania', 'outlet-lt', 'unverified'),
+    'sportpoint_lt': StoreRegion('LT', 'www.sportpoint.lt', 'Sportpoint Lithuania', 'sportpoint-lt', 'delivery', 'https://www.sportpoint.lt/en/delivery'),
+    'beyond_fi': StoreRegion('FI', 'en.beyondstore.fi', 'Beyond Finland', 'beyond-fi', 'unverified'),
     'sportland': StoreRegion('EE', 'sportland.ee', 'Sportland Estonia', 'sportland-ee', 'pickup_service'),
     'ballzy': StoreRegion('EE', 'ballzy.eu', 'Ballzy Estonia', 'ballzy-online', 'delivery'),
     'teamsport': StoreRegion('EE', 'www.teamsport.ee', 'Teamsport Estonia', 'teamsport-ee', 'pickup_service'),

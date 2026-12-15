@@ -202,19 +202,10 @@ class Maintenance:
         return self.directory / (job_id + ".zip")
 
     async def _notification(self):
-        from .cli import _build_notifier
         from .config import Secrets
-        cfg = self.runtime.cfg
-        if cfg.notifications.method == "console":
-            raise ValueError("A real notification destination is required")
-        notifier = _build_notifier(cfg, Secrets(), False)
-        try:
-            sent = await asyncio.wait_for(notifier.send(
-                "TEST: Railway stockx-arb kontroll. See on kolimise testteavitus, mitte ostusoovitus."), 90)
-            return {"provider_accepted": bool(sent), "method": cfg.notifications.method,
-                    "checked_at": stamp(), "alert_history_modified": False}
-        finally:
-            await notifier.close()
+        return {"method": self.runtime.cfg.notifications.method,
+                "configured": Secrets().discord_configured, "sent": False,
+                "checked_at": stamp(), "alert_history_modified": False}
 
     async def _providers(self):
         from .config import Secrets

@@ -20,15 +20,12 @@ from __future__ import annotations
 
 import html as html_mod
 import json
-import logging
 import math
 import re
 from typing import Optional
 
 from ..models import Product, RetailSize
 from .base import RetailerScraper
-
-log = logging.getLogger(__name__)
 
 BASE = "https://www.overkillshop.com"
 _SLUG_RE = r"https://www\.overkillshop\.com/products/([a-z0-9\-]{3,120})$"
@@ -59,12 +56,37 @@ class OverkillScraper(RetailerScraper):
     name = "overkill"
 
     async def scan(self) -> list[Product]:
+        return [p async for p in self.iter_catalog()]
+
+    async def _sale_handles(self):
         fresh: list[str] = []
         for category in self.cfg.categories:
             html = await self.fetcher.get(f"{BASE}{category}")
             if html:
                 fresh.extend(_LINK_RE.findall(html))
-        fresh = list(dict.fromkeys(fresh))
+        return list(dict.fromkeys(fresh))
+
+    async def sale_targets(self, wanted, limit):
+        """One sale page and a bounded sample. A handle is a hint, never a SKU match."""
+        from ..matching import normalize_style_code
+        fresh = await self._sale_handles()
+        def priority(handle):
+            parts = handle.split("-")
+            return any(normalize_style_code("".join(parts[i:i+n])) in wanted
+                       for i in range(len(parts)) for n in (1, 2))
+        preferred = [h for h in fresh if priority(h)]
+        handles = self.rotation_slice(preferred, max(1, limit - 1), ":demand")
+        others = [h for h in fresh if h not in handles and self.slug_wanted(h)]
+        handles += self.rotation_slice(others, limit - len(handles), ":sale")
+        for handle in handles:
+            p = await self._fetch_product(handle)
+            if p is not None:
+                yield p
+            if self.fetcher.failures:
+                break
+
+    async def iter_catalog(self):
+        fresh = await self._sale_handles()
 
         index = await self.fetcher.get(f"{BASE}/sitemap.xml") or ""
         # they paginate into 40+ files AND repeat every one under /de/ — take
@@ -78,17 +100,14 @@ class OverkillScraper(RetailerScraper):
         backlog = [s for s in backlog if self.slug_wanted(s)]
         rotation = self.rotation_slice(backlog, self.cfg.sitemap_slice_per_scan)
 
-        products, seen = [], set()
+        seen = set()
         for handle in fresh + rotation:
             if handle in seen:
                 continue
             seen.add(handle)
             p = await self._fetch_product(handle)
             if p is not None:
-                products.append(p)
-        log.info("overkill: %d fresh + %d rotation handles -> %d products",
-                 len(fresh), len(rotation), len(products))
-        return products
+                yield p
 
     async def enrich(self, product: Product) -> Optional[Product]:
         return await self._fetch_product(product.url.rsplit("/", 1)[-1])
@@ -98,7 +117,7 @@ class OverkillScraper(RetailerScraper):
         if not html:
             return None
         node = self._jsonld_product(html)
-        if node is None:
+        if node is None or (node.get("url") and node["url"].rstrip("/") != f"{BASE}/products/{handle}"):
             return None
 
         style = None
@@ -128,8 +147,8 @@ class OverkillScraper(RetailerScraper):
                 label=label,
                 system="EU",     # German store: EU sizing on the sku suffix
                 ean=str(offer.get("gtin13") or offer.get("gtin12") or "") or None,
-                in_stock="instock" in str(offer.get("availability", "")).lower(),
-                price=price, currency=str(offer.get("priceCurrency") or "EUR"),
+                in_stock=str(offer.get("availability", "")).lower().split("/")[-1] == "instock",
+                price=price, currency=str(offer.get("priceCurrency") or "UNKNOWN"),
             ))
         if not sizes:
             return None

@@ -244,6 +244,35 @@ def evolve(candidate, old, facts, listed, pricing, now):
     return row, state, events
 
 
+def pickup_alerts(row, old, item, events, now):
+    """Keep transient missing observations from re-announcing an unchanged ask."""
+    action, pair, sku, size, branches, price = row[:6]
+    last = old.get("last_list_action", old.get("action"))
+    listing = action.startswith("LIST ")
+    if item["stock"] == "unknown" or (action == "WAIT" and not any(
+            item["candidate"].get(k) for k in ("stockx_ask", "alias_ask"))):
+        item["last_list_action"] = last
+    else:
+        item["last_list_action"] = action if listing else None
+    for event in events:
+        if event["cells"][4] in ("STOCK RETURNED", "RETAIL PRICE"):
+            event["notify"] = True
+            event["cells"][5] += f" {row[21]} {branches} {row[17]}"
+    if listing and action != last:
+        detail = [f"{row[21]} {branches} · €{price:.2f} online. Verify pickup and price.",
+                  "Possible ask only. Sale is not guaranteed."]
+        for venue, currency, ask, profit in (("StockX", "€", row[7], row[8]),
+                                               ("Alias", "$", row[10], row[11])):
+            if ask and row[22] in (venue, "BOTH"):
+                detail.append(f"{venue} {currency}{ask:g} → estimated €{profit:+.2f}")
+        detail.append(row[17])
+        at = now.isoformat()
+        key = row[20]
+        events.append(dict(id=hashlib.sha256(f"{key}|{action}|{at}".encode()).hexdigest()[:18],
+                           cells=[at, pair, sku, size, action, "\n".join(detail)],
+                           notify=True, delivered=False, opportunity=key))
+
+
 async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=None):
     tracked = previous.get("tracked", {})
     listed = index_listings(controls)
@@ -321,6 +350,7 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
                     retail = None
                 row, item, events = evolve(pair, tracked.get(key, {}), (stock_at, branches, retail),
                                            listed.get(key, {}), market["pricing"], now)
+                pickup_alerts(row, tracked.get(key, {}), item, events, now)
                 item["attempted_at"] = (now.isoformat() if slug in observations
                                         else tracked.get(key, {}).get("attempted_at", ""))
                 # Keep watch and delist states in the ledger. The sheet is
@@ -335,6 +365,15 @@ async def refresh(market, previous, controls, *, retail_db=None, pickup_budget=N
         *(-metric for metric in state[row[20]]["sale_rank"]),
         -max(row[8] or 0, row[11] or 0), row[2], row[3],
     ))
+    for event in changes:
+        key = event.get("opportunity")
+        if key and event["notify"] and not event["delivered"] and (
+                state.get(key, {}).get("action") != event["cells"][4]
+                or not fresh(event["cells"][0], now, STOCK_TTL)):
+            event["notify"] = False
+            if key in state and not any(e.get("opportunity") == key and e["notify"]
+                                        and not e["delivered"] for e in changes):
+                state[key]["last_list_action"] = None
     return {"tracked": state, "changes": changes}, {
         "at": now.isoformat(), "rows": rows,
         "coverage": coverage,

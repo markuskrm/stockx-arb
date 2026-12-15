@@ -318,7 +318,7 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         goat_ttl = cfg.goat.refresh_minutes_warm
     goat_product, goat_quotes, goat_live = await _goat_offers(
         goat, sx_product, variants, fresh, candidates, goat_ttl, cfg, retail_product=product)
-    goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes), cfg, for_refresh=True)
+    goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes, goat_product), cfg, for_refresh=True)
 
     # remember how close this got (on either venue), so the next re-check is
     # scheduled sensibly
@@ -343,7 +343,7 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
     if goat_best >= floor and not goat_live:
         goat_product, goat_quotes, goat_live = await _goat_offers(
             goat, sx_product, variants, fresh, candidates, 0, cfg)
-        goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes), cfg)
+        goat_best = _goat_best(landed, _stocked_goat_quotes(product, variants, goat_quotes, goat_product), cfg)
     if max(best, goat_best) != combined:
         combined = max(best, goat_best)
         db.put_watch(sx_product.product_id,
@@ -447,6 +447,7 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
                             us_size=v.size, in_stock=None)
                  for v in variants if v.size]
 
+    direct_sizes = []
     matched_sizes = []
     refresh_goat = False
     by_id = {v.variant_id: v for v in variants}
@@ -478,6 +479,14 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
 
         if variant is None:
             variant, size_conf = _match_retail_size(size, variants)
+        if variant is None and goat_product and not goat_product.size_map:
+            q = _unmapped_alias_size(product, size, variants, goat_product, goat_quotes)
+            priced = product.for_size(size)
+            if q and valid_price(priced, cfg, sx_product.retail_price):
+                direct_sizes.append((size, priced))
+                estimate = _goat_refresh_estimate(q, priced.landed_cost, cfg)
+                if estimate and estimate.profit >= floor:
+                    refresh_goat = True
         if variant is None or size_conf < 1.0:
             if variant is not None and 0 < size_conf < 1.0:
                 db.add_review(product.retailer, product.url, product.style_code,
@@ -511,6 +520,11 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
         goat_product, goat_quotes, goat_live = await _goat_offers(
             goat, sx_product, variants, fresh, candidates, 0, cfg)
     opportunities = []
+    if goat_live and goat_product and not goat_product.size_map:
+        for size, priced in direct_sizes:
+            q = _unmapped_alias_size(product, size, variants, goat_product, goat_quotes)
+            if q and (opp := _alias_opportunity(priced, size, goat_product, q, cfg)):
+                opportunities.append(opp)
     for size, variant, market, priced, method in matched_sizes:
         opp = _build_opportunity(priced, size.label,
                                  size.us_size or variant.size or "?",
@@ -568,6 +582,10 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
     cost = _screening_cost(product, cfg, None)
     eligible_quotes = {q.size: q for size in product.sizes if size.in_stock is True
                        if (q := quote_for_retail_size(size, quotes, gp)) is not None}
+    if not eligible_quotes and not product.price_verified and scraper is not None:
+        # A category tile can have EU labels only. A promising bid justifies a
+        # product-page lookup, never an inferred conversion or an alert.
+        eligible_quotes = {q.size: q for q in quotes}
     best = _goat_best(cost, eligible_quotes, cfg, for_refresh=True)
     if best <= 0 or best < cfg.filters.min_profit_eur:
         if quotes and not eligible_quotes:
@@ -584,6 +602,10 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
             setattr(confirmed, field, getattr(product, field))
         product = confirmed
     if not product.price_verified or not product.in_stock or not valid_price(product, cfg):
+        return []
+    if not any(s.in_stock is True and quote_for_retail_size(s, quotes, gp) for s in product.sizes):
+        db.add_review(product.retailer, product.url, product.style_code,
+                      'goat_size_not_confirmed', {'goat_product_id': gp.product_id})
         return []
     if not live:
         quotes, live = await goat.quotes(gp, 0)
@@ -617,6 +639,19 @@ async def _evaluate_goat_only_impl(product, codes, cfg, db, scraper, goat, dry_r
         db.add_review(product.retailer, product.url, product.style_code,
                       'goat_size_not_confirmed', {'goat_product_id': gp.product_id})
     return opportunities
+
+
+def _alias_opportunity(priced, size, gp, q, cfg):
+    result = goat_breakdown(q, priced.landed_cost, cfg.alias, cfg.vat)
+    if result is None or result.profit <= 0 or result.profit < cfg.filters.min_profit_eur:
+        return None
+    quote = GoatQuote(product=gp, quote=q, sell_now=result)
+    if quote.sell_now is None:
+        return None
+    return Opportunity(retail=priced, size_label=size.label,
+        size_system=size.system.upper(), us_size=q.size, goat=quote,
+        match_confidence=1.0, size_match_method='retailer US size / exact GOAT SKU',
+        score=result.profit)
 
 
 async def _stockx_or_alias_only(provider, sx_product, variants, goat, cfg):
@@ -664,7 +699,16 @@ def _goat_ttl_minutes(best: float, prior_best: Optional[float], markets,
     return k.refresh_minutes_cold
 
 
-def _stocked_goat_quotes(product, variants, quotes):
+def _unmapped_alias_size(product, size, variants, gp, quotes):
+    if (gp is None or not product.style_code or not style_ids_match(product.style_code, gp.sku, gp.name)
+            or size.in_stock is not True or size.ean or product.size_stock_unverified):
+        return None
+    if size.system.upper() == "EU" and _match_variant(None, size.label, variants)[0]:
+        return None  # The retailer's US label contradicts a published EU conversion.
+    return quote_for_retail_size(size, (q for k, q in quotes.items() if k.startswith("alias-only:")), gp)
+
+
+def _stocked_goat_quotes(product, variants, quotes, gp=None):
     """An expensive bid on an unavailable size must not force live refreshes."""
     ids = set()
     for size in product.sizes:
@@ -673,6 +717,8 @@ def _stocked_goat_quotes(product, variants, quotes):
         variant, confidence = _match_retail_size(size, variants)
         if variant is not None and confidence == 1:
             ids.add(variant.variant_id)
+        elif variant is None and (q := _unmapped_alias_size(product, size, variants, gp, quotes)):
+            ids.add("alias-only:" + q.size)
     return {key: quote for key, quote in quotes.items() if key in ids}
 
 
@@ -773,6 +819,10 @@ async def _goat_offers(goat: Optional["GoatMarket"], sx_product, variants,
         q = quote_for_variant(v, quotes, gp.gender, gp.size_map)
         if q is not None and q.highest_offer:
             by_variant[v.variant_id] = q
+    linked = {q.size for q in by_variant.values()}
+    for q in quotes:
+        if q.highest_offer and q.size not in linked:
+            by_variant["alias-only:" + q.size] = q
     return gp, by_variant, live
 
 

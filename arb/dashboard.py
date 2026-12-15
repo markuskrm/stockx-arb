@@ -461,7 +461,7 @@ async function tick(){
         (s.require_live_bid?"sell-now only (live bid)":"best of bid/ask")+
         ` · fees ${(s.transaction_fee_pct*100).toFixed(1)}%+${(s.processing_fee_pct*100).toFixed(0)}% · ship €${s.shipping_eur}`)}
  </div>`;
- h+=`<h2><a href="/inventory">Open pickup stock list →</a></h2>`;
+ h+=`<h2><a href="/sourcing">Find pairs to source →</a> &nbsp; <a href="/inventory">Open pickup stock list →</a></h2>`;
  h+=`<h2>Retailers</h2><div class="scroll"><table><tr><th>Retailer</th><th>Status</th>
  <th class="num">Last scan</th><th class="num">Products</th><th class="num">Candidates</th>
  <th class="num">Opportunities</th><th class="num">Alerts</th></tr>`;
@@ -620,6 +620,16 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
             if self.path == '/favicon.ico':
                 self.send_response(204)
                 self.end_headers()
+            elif self.path == '/sourcing':
+                from .sourcing_dashboard import PAGE as SOURCING_PAGE
+                self._send(SOURCING_PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+            elif self.path == '/api/sourcing':
+                from .sourcing_worker import board_path
+                try:
+                    body = board_path(cfg).read_bytes()
+                except FileNotFoundError:
+                    body = b'{}'
+                self._send(body, 'application/json')
             elif urlsplit(self.path).path == '/api/inventory':
                 try:
                     body = json.dumps(collect_inventory(cfg, parse_qs(urlsplit(self.path).query))).encode()

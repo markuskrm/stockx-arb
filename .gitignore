@@ -1,4 +1,6 @@
 .env
+sourcing.local.json
+*.sourcing.json*
 *.db
 *.db-journal
 *.db-wal
