@@ -240,6 +240,8 @@ def main():
     if not os.environ.get('DASHBOARD_USERNAME') or not os.environ.get('DASHBOARD_PASSWORD'):
         raise SystemExit('Railway requires dashboard credentials')
     runtime = Runtime(load_config(), data_dir())
+    from .goat.budget import bind_service_balance
+    bind_service_balance(runtime.cfg.db_file)
     from .packet_credentials import source_status
     print("Packet credential " + json.dumps(source_status(runtime.directory)), flush=True)
     from .dashboard import create_server

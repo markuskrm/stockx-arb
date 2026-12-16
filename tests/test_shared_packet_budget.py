@@ -197,3 +197,51 @@ def test_other_credential_or_destination_never_reaches_transport(ledger, base, s
 
     asyncio.run(run())
     assert budget.window(ledger.conn, 6000, 1000, now())["credits_used"] == 0
+
+
+def test_key_rotation_preserves_charges_and_true_holds(ledger, monkeypatch):
+    budget.bind_service_balance(budget.LEDGER)
+    ops = PacketOperations(ledger)
+    ops.finish(ops.begin(PRICE, "refresh", "first", 1), 200, remaining=19655.8)
+    ops.finish(ops.begin(PRICE, "refresh", "second", 1), 200, remaining=19651.8)
+    before = budget.window(ledger.conn, 6000, 1000, now())
+    assert before["balance_hold"] == 3
+    previous = budget._guard(ledger.conn)["scope"]
+    budget.bind_service_balance(budget.LEDGER)
+    assert budget._guard(ledger.conn)["scope"] == previous
+    monkeypatch.setenv("PACKET_API_KEY", "rotated-fake")
+    budget.bind_service_balance(budget.LEDGER)
+    assert budget._guard(ledger.conn)["scope"] != previous
+    assert not ledger.kv_get("packet:remaining")
+    ops.finish(ops.begin(SEARCH, "discovery", "third", 1), 200, remaining=6000)
+    for remaining in (6000, 6000, 5996):
+        ops.finish(ops.begin(PRICE, "refresh", "legit", 1), 200, remaining=remaining)
+    budget.bind_service_balance(budget.LEDGER)
+    summary = budget.window(ledger.conn, 6000, 1000, now())
+    assert summary["balance_hold"] == 3
+    assert summary["tracked_credits"] == 6 and summary["credits_used"] == 9
+    assert "rotated-fake" not in ledger.kv_get(budget.BALANCE_GUARD)
+    seed(ledger, 5991)
+    with pytest.raises(OperatingBudgetDeferred):
+        ops.begin(PRICE, "confirmation", "hard cap", 1)
+
+
+@pytest.mark.parametrize("old_remaining, target", [(19651.8, 0), (19650.8, 13650.8)])
+def test_rotation_hold_repair_requires_exact_evidence(ledger, monkeypatch, old_remaining, target):
+    monkeypatch.setattr(budget, "SWEEP_START", datetime(2099, 1, 1, tzinfo=timezone.utc))
+    when = datetime.fromisoformat("2026-12-16T09:20:59.934075+00:00")
+    expires = (when + timedelta(hours=24)).isoformat()
+    old = "2026-12-15T22:27:11.408912+00:00"
+    state = {"holds": [[expires, 13650800], [expires, 2000]], "expected": 6000000}
+    ledger.kv_set(budget.BALANCE_GUARD, json.dumps(state))
+    with ledger.conn:
+        ledger.conn.executemany("""INSERT INTO packet_usage
+            (started_at,completed_at,status,endpoint,purpose,estimated_credits,remaining_credits)
+            VALUES (?,?,200,?,'discovery',1,?)""",
+            [(old, old, PRICE, old_remaining), (when.isoformat(), when.isoformat(), SEARCH, 6000)])
+    for _ in range(2):
+        budget.bind_service_balance(budget.LEDGER)
+        view = budget.window(ledger.conn, 6000, 1000, when + timedelta(hours=1))
+        assert view["balance_hold"] == target + 2
+        assert view["tracked_credits"] == 2 and view["catalog_credits_used"] == 1
+        assert bool(ledger.kv_get("packet:rotation-repair:20261216")) == (target == 0)

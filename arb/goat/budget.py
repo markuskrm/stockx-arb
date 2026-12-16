@@ -1,10 +1,15 @@
 """One Packet allowance for every job using the production Railway volume."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hmac
 import json
 import os
+import secrets
+import sqlite3
+import tempfile
 from pathlib import Path
 
 CAP = 6000
@@ -43,6 +48,91 @@ def _units(amount):
     if not value.is_finite() or value < 0 or value * 1000 != (value * 1000).to_integral_value():
         raise ValueError("Invalid Packet credit quantity")
     return int(value * 1000)
+
+
+def _key_scope(directory, key):
+    """Recognize a rotation on the private Railway volume.
+
+    The random scope ID is independent of the key. Its authentication tag
+    stays outside state.db, application recovery archives and diagnostic logs.
+    """
+    path = directory / ".packet-balance-scope"
+    if path.exists():
+        nonce, tag = path.read_bytes().split(b":", 1)
+        if len(nonce) != 32 or len(tag) != 32:
+            raise ValueError("Invalid Packet scope marker")
+        if hmac.compare_digest(tag, hmac.digest(key.encode(), nonce, "sha256")):
+            return nonce.decode("ascii")
+    nonce = secrets.token_hex(16).encode("ascii")
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as marker:
+        marker.write(nonce + b":" + hmac.digest(key.encode(), nonce, "sha256"))
+        marker.flush()
+        os.fsync(marker.fileno())
+    os.replace(marker.name, path)
+    return nonce.decode("ascii")
+
+
+def _repair_initial_rotation(conn, state):
+    """Reconcile the one known crossover from the account to a capped key.
+
+    Require the original request, both provider readings and the exact hold
+    before changing anything. Never modify a packet_usage row.
+    """
+    stamp = "2026-12-16T09:20:59.934075+00:00"
+    until = (datetime.fromisoformat(stamp) + timedelta(hours=24)).isoformat()
+    amount = _units(13650.8)
+    hold = [until, amount]
+    if state["holds"].count(hold) != 1 or state.get("expected") != _units(6000):
+        return 0
+    row = conn.execute("""SELECT id FROM packet_usage WHERE completed_at=?
+        AND endpoint='/v1/alias/search' AND status=200 AND estimated_credits=1
+        AND remaining_credits=6000""", (stamp,)).fetchone()
+    if not row:
+        return 0
+    prior = conn.execute("""SELECT remaining_credits,completed_at FROM packet_usage
+        WHERE id<? AND remaining_credits IS NOT NULL ORDER BY id DESC LIMIT 1""", (row[0],)).fetchone()
+    if (not prior or prior[0] != 19651.8 or not prior[1]
+            or not prior[1].startswith("2026-12-15T22:27:11.")):
+        return 0
+    state["holds"].remove(hold)
+    state["expected"] = _units(6000 - 1)  # first header still showed the full key limit
+    state["last_reading"] = _units(6000)
+    state.pop("higher", None)
+    conn.execute("INSERT INTO kv(k,v) VALUES (?,?)",
+                 ("packet:rotation-repair:20261216", json.dumps({
+                     "request_id": row[0], "completed_at": stamp, "retired_hold": amount / 1000,
+                     "reason": "first reading of capped replacement key"})))
+    return amount / 1000
+
+
+def bind_service_balance(db_path):
+    """Before startup, bind provider readings to their credential, never the allowance."""
+    from ..packet_credentials import service_key
+    key = service_key()
+    if not key or not db_path.is_file() or not configured():
+        return
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=15)) as conn:
+        if not is_authority(conn):
+            return
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = _guard(conn)
+            scope = _key_scope(db_path.parent, key)
+            if state.get("scope") == scope:
+                return
+            repaired = 0
+            if "scope" not in state:
+                repaired = _repair_initial_rotation(conn, state)
+            else:
+                # The rolling charges and every active hold span key changes.
+                # Only the remaining-balance comparison starts a new series.
+                state = {"holds": state["holds"]}
+                conn.execute("DELETE FROM kv WHERE k='packet:remaining'")
+            state["scope"] = scope
+            conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)",
+                         (BALANCE_GUARD, json.dumps(state)))
+        print("Packet balance scope initialized, prior crossover hold removed "
+              + str(repaired), flush=True)
 
 
 def request_cost(endpoint, cost):
@@ -103,7 +193,7 @@ def settle_balance(conn, now, charged, remaining):
     state = _guard(conn)
     holds = [[until, amount] for until, amount in state["holds"] if datetime.fromisoformat(until) > now]
     expected = state.get("expected")
-    if expected is None:
+    if expected is None and "scope" not in state:
         row = conn.execute("SELECT v FROM kv WHERE k='packet:remaining'").fetchone()
         if row and row[0]:
             prior = json.loads(row[0])
@@ -119,23 +209,26 @@ def settle_balance(conn, now, charged, remaining):
             ((now - timedelta(hours=24)).isoformat(),)).fetchone()[0])
         if expected is None:
             expected = actual
+            if actual == _units(CAP) and "scope" in state:
+                expected = max(0, actual - _units(charged))
         gap = expected - actual - outstanding
         if gap > 0:
             holds.append([(now + timedelta(hours=24)).isoformat(), gap])
             expected -= gap
         # A late response can carry an older, higher balance. Require a second
         # non-overlapping reading before moving the reconciliation baseline up.
+        # Flat headers are common on capped keys while Packet catches up.
+        # They are not refills and must not erase the deductions already made.
+        higher = state.pop("higher", None)
         if actual > expected and not outstanding:
-            if "higher" in state:
-                expected = max(expected, min(actual, state["higher"] - _units(charged)))
-            higher = actual
-        else:
-            higher = None
+            if higher is not None:
+                expected = max(expected, min(actual, higher - _units(charged)))
+            elif actual > state.get("last_reading", actual):
+                state["higher"] = actual
+        state["last_reading"] = actual
     else:
-        higher = None
-    updated = {"expected": expected, "holds": holds}
-    if higher is not None:
-        updated["higher"] = higher
+        state.pop("higher", None)
+    updated = {**state, "expected": expected, "holds": holds}
     conn.execute("INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)", (BALANCE_GUARD, json.dumps(updated)))
 
 
