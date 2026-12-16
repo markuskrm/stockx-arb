@@ -14,6 +14,8 @@ from pathlib import Path
 
 CAP = 6000
 SEARCH_CAP = 1000
+ALIAS_PASS_JOB = "Alias repricing a37231e8c344"
+PASS_PER_MINUTE = 12
 LEDGER = Path("/data/state.db")
 BALANCE_GUARD = "packet:balance-guard:v1"
 # The pre-migration clearance sweep used a separate ledger. Its final reservation
@@ -170,6 +172,30 @@ def window(conn, daily, catalog, now):
                 sweep_hold=sweep, sweep_hold_until=SWEEP_RELEASE.isoformat() if sweep else None,
                 balance_hold=drift / 1000, confirmed_credits=confirmed / 1000,
                 catalog_credits_used=searches / 1000, catalog_credits_per_24h=search_cap / 1000)
+
+
+def pass_capacity(conn, now, account, remaining):
+    """Keep live capacity inside both the rolling allowance and Packet balance.
+
+    Protect a quarter of the daily allowance or half an hour at the last
+    five minutes' non-pass pace, whichever is greater. Confirmation credits
+    stay separate. Count physical attempts for pacing, even refunded ones.
+    """
+    minute = (now - timedelta(seconds=60)).isoformat()
+    recent, attempts, in_flight = conn.execute("""
+        SELECT coalesce(sum(CASE WHEN job IS NOT ? THEN estimated_credits END),0),
+               count(CASE WHEN job=? AND started_at>? THEN 1 END),
+               count(CASE WHEN job IS NOT ? AND completed_at IS NULL AND started_at>? THEN 1 END)
+          FROM packet_usage WHERE started_at>?""", (
+        ALIAS_PASS_JOB, ALIAS_PASS_JOB, minute, ALIAS_PASS_JOB, minute,
+        (now - timedelta(minutes=5)).isoformat())).fetchone()
+    daily = account["credits_per_24h"]
+    confirmations = min(150, int(daily * .025))
+    live = min(daily, max(daily * .25, round(recent * 6, 3)))
+    upstream = max(0, (remaining or 0) - account["pending_credits"])
+    free = max(0, int(min(upstream, account["credits_available"]) - confirmations - live))
+    return dict(live_reserve=live, live_5m=round(recent, 3), live_pending=in_flight,
+                pass_limit=min(free, max(0, PASS_PER_MINUTE - attempts)))
 
 
 def reserve(conn, endpoint, cost, daily, catalog, now):

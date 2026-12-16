@@ -167,8 +167,15 @@ class PacketOperations:
                 cutoff, after_id, daily_limit, catalog_limit = operating_limits(pilot)
                 if live:
                     cost = shared.request_cost(endpoint, cost)
-                    account = shared.reserve(conn, endpoint, cost, daily_limit, catalog_limit,
-                                             datetime.now(timezone.utc))
+                    now = datetime.now(timezone.utc)
+                    account = shared.reserve(conn, endpoint, cost, daily_limit, catalog_limit, now)
+                    if _JOB.get() == shared.ALIAS_PASS_JOB:
+                        # Recheck under the reservation's writer lock, also on retries.
+                        quota = shared.pass_capacity(conn, now, account, recent_balance(self.db))
+                        if (endpoint != "/v1/alias/prices" or purpose != "refresh"
+                                or quota["live_pending"] or cost > quota["pass_limit"]):
+                            raise OperatingBudgetDeferred(
+                                "Alias pass yielding to live checks", catalog_only=True)
                     used = account["credits_used"]
                     daily_limit = account["credits_per_24h"]
                 else:

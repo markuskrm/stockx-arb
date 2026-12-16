@@ -245,3 +245,51 @@ def test_rotation_hold_repair_requires_exact_evidence(ledger, monkeypatch, old_r
         assert view["balance_hold"] == target + 2
         assert view["tracked_credits"] == 2 and view["catalog_credits_used"] == 1
         assert bool(ledger.kv_get("packet:rotation-repair:20261216")) == (target == 0)
+
+
+def test_pass_rechecks_allowance_after_planning_and_yields_to_pending_live(ledger):
+    ops = PacketOperations(ledger)
+    ledger.kv_set("packet:remaining", json.dumps(dict(credits=10000, observed_at=now().isoformat())))
+
+    @packet_job(budget.ALIAS_PASS_JOB)
+    async def price():
+        return ops.begin(PRICE, "refresh", "backfill", 1)
+
+    active = ops.begin(PRICE, "confirmation", "scanner", 1)
+    with pytest.raises(OperatingBudgetDeferred) as caught:
+        asyncio.run(price())
+    assert caught.value.catalog_only
+    ops.finish(active, 200, remaining=9999)
+    with ledger.conn:
+        old = (now()-timedelta(hours=1)).isoformat()
+        ledger.conn.execute("""INSERT INTO packet_usage
+            (started_at,completed_at,endpoint,purpose,estimated_credits,job)
+            VALUES (?,?,?,'refresh',4348,'Live inventory')""", (old, old, PRICE))
+    ops.finish(asyncio.run(price()), 200, remaining=9998)
+    with pytest.raises(OperatingBudgetDeferred):
+        asyncio.run(price())
+    assert ops.begin(PRICE, "refresh", "live", 1)
+    assert ops.begin(PRICE, "confirmation", "urgent", 1)
+    assert ledger.kv_get("packet:provider_pause_until") is None
+
+
+def test_pass_minute_ceiling_survives_restart_and_leaves_scanner_untouched(ledger):
+    ledger.kv_set("packet:remaining", json.dumps(dict(credits=10000, observed_at=now().isoformat())))
+    ops = PacketOperations(ledger)
+
+    @packet_job(budget.ALIAS_PASS_JOB)
+    async def submit(worker):
+        return worker.begin(PRICE, "refresh", "backfill", 1)
+
+    for _ in range(budget.PASS_PER_MINUTE):
+        ops.finish(asyncio.run(submit(ops)), 200)
+    peer = Database(budget.LEDGER)
+    try:
+        with pytest.raises(OperatingBudgetDeferred):
+            asyncio.run(submit(PacketOperations(peer)))
+        assert PacketOperations(peer).begin(PRICE, "refresh", "live", 1)
+        later = now() + timedelta(seconds=61)
+        account = budget.window(ledger.conn, 6000, 1000, later)
+        assert budget.pass_capacity(ledger.conn, later, account, 9900)["pass_limit"] == 12
+    finally:
+        peer.close()

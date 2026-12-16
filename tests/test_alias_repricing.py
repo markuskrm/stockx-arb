@@ -1,7 +1,7 @@
 """Use mock provider responses and an isolated ledger during the Railway build."""
 import asyncio
 import copy
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import threading
 
@@ -95,7 +95,7 @@ def test_native_reuse_ttl_and_identity():
     books["2"]["identity"][2] = "men"
     books["3"]["retry"] = (now + timedelta(minutes=20)).isoformat()
     info = dict(at=now.isoformat(), books=books, empty_minutes=1440,
-                budget={"available": 40}, charged=0)
+                budget={"available": 40, "pass_limit": 4}, charged=0)
     state, batch = job.reconcile(records, info, {})
     assert state["summary"]["checked"] == state["summary"]["with_bids"] == 1
     assert state["summary"]["review"] == 1
@@ -154,3 +154,63 @@ def test_railway_loop_can_reopen_volume_while_scanner_is_writing(shared, monkeyp
         assert job.read_state(tmp_path)["summary"]["counts"] == {"ready": 1}
     finally:
         writer.close()
+
+
+def test_idle_slots_never_queue_or_stamp_a_scanner_turn(tmp_path):
+    fcntl = pytest.importorskip("fcntl")
+    import time
+    from arb.stockx.client import CrossProcessThrottle
+
+    path = tmp_path / ".packet_ratelimit"
+    path.write_text("0")
+    idle = job.IdleTurns(CrossProcessThrottle(str(path), 1.05))
+    with path.open("a+b") as live:
+        fcntl.flock(live, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not idle.idle()
+        with pytest.raises(job.LiveTurn):
+            asyncio.run(idle.wait_turn())
+        assert path.read_text() == "0"
+    assert idle.idle()
+    assert path.read_text() == "0"
+    asyncio.run(idle.wait_turn())
+    stamp = path.read_text()
+    assert abs(float(stamp) - time.time()) < 2
+    with pytest.raises(job.LiveTurn):
+        asyncio.run(idle.wait_turn())
+    assert path.read_text() == stamp
+
+
+def test_new_pass_selects_only_spare_turns_and_never_takes_the_live_reserve(shared, monkeypatch):
+    cfg, db, gp = shared
+    at = utcnow()
+    monkeypatch.setattr(job, "RELEASE", at - timedelta(days=1))
+    records = {str(n): ("ABC1", job.checksum("shoe|women"), True) for n in range(24)}
+    books = {pid: dict(identity=["ABC1", "shoe", "women"], book=None) for pid in records}
+    quota = job.room(db.conn, at)
+    assert quota["pass_limit"] == 12 and quota["live_reserve"] == 1500
+    info = dict(at=max(at, datetime.fromisoformat(job.SINCE)).isoformat(),
+                books=books, empty_minutes=1440, budget=quota, charged=0)
+    state, batch = job.reconcile(records, info, {})
+    assert len(batch) == 12
+    with db.conn:
+        db.conn.execute("""INSERT INTO packet_usage
+            (started_at,completed_at,endpoint,purpose,estimated_credits,job)
+            VALUES (?,?,'/v1/alias/prices','refresh',300,'Live inventory')""",
+            (at.isoformat(), at.isoformat()))
+    assert job.room(db.conn, at)["live_reserve"] == 1800
+    db.kv_set("packet:remaining", json.dumps(dict(credits=1952, observed_at=at.isoformat())))
+    assert job.room(db.conn, at)["pass_limit"] == 2
+    db.kv_set("packet:remaining", json.dumps(dict(credits=1950, observed_at=at.isoformat())))
+    assert job.room(db.conn, at)["pass_limit"] == 0
+
+
+def test_lease_collision_preserves_product_for_live_scanner(shared):
+    from arb.goat.market import packet_snapshot_key
+    from arb.goat.operations import PacketOperations
+    cfg, db, gp = shared
+    ops = PacketOperations(db)
+    owner = ops.acquire(packet_snapshot_key(gp.product_id))
+    assert owner
+    assert not job.eligible(db.conn, cfg, gp, utcnow()-timedelta(days=1), utcnow(), job.JOB)
+    ops.release(packet_snapshot_key(gp.product_id), owner)
+    assert job.eligible(db.conn, cfg, gp, utcnow()-timedelta(days=1), utcnow(), job.JOB)

@@ -15,11 +15,13 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import zlib
 
 from arb.config import Secrets
 from arb.db import Database
-from arb.goat.budget import SWEEP_RELEASE as RELEASE, window
+from arb.goat.budget import (ALIAS_PASS_JOB as JOB, PASS_PER_MINUTE as BATCH,
+                             SWEEP_RELEASE as RELEASE, pass_capacity, window)
 from arb.goat.client import PacketClient, validate_alias_prices
 from arb.goat.market import GoatMarket, packet_snapshot_key, size_key
 from arb.goat.operations import operating_limits, packet_job
@@ -28,11 +30,54 @@ from arb.models import GoatProduct, GoatSizeQuote, utcnow
 from arb.profit import alias_payout
 
 
-JOB = "Alias repricing a37231e8c344"
 STATE = "alias-repricing-a37231e8c344.json"
 SINCE = "2026-12-15T21:40:19+00:00"
-BATCH = 4
-INTERVAL = 300
+INTERVAL = 60
+WORK_SECONDS = 48
+
+
+class LiveTurn(Exception):
+    """The live client has priority. No request was reserved."""
+
+
+class IdleTurns:
+    """Railway-only, nonblocking user of the scanner's Packet pacing file.
+
+    A normal client holds its exclusive lock while waiting for the next turn.
+    The background job never queues behind it or books a future turn.
+    """
+    def __init__(self, throttle):
+        self.path = throttle.path
+        self.interval = throttle.interval_s
+
+    def idle(self, *, take=False):
+        import fcntl
+        with open(self.path, "a+b") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            f.seek(0)
+            raw = f.read(64)
+            try:
+                last = float(raw or b"0")
+            except ValueError:
+                return False
+            now = time.time()
+            # Allow the live scanner a head start even when the file is free.
+            if not math.isfinite(last) or now - last < self.interval + .15:
+                return False
+            if take:
+                f.seek(0)
+                f.truncate()
+                f.write(f"{now:.6f}".encode())
+                f.flush()
+            return True
+
+    async def wait_turn(self):
+        # Called for every physical attempt including transport retries.
+        if not self.idle(take=True):
+            raise LiveTurn()
 
 
 def checksum(value):
@@ -84,7 +129,10 @@ def room(conn, now):
     pause = value("packet:provider_pause_until")
     cap = min(account["credits_available"], remaining - pending) - reserve
     paused = bool(pause and datetime.fromisoformat(pause) > now)
-    return dict(used=account["credits_used"], daily=daily, tracked=account["tracked_credits"],
+    quota = pass_capacity(conn, now, account, remaining)
+    if paused or now < RELEASE:
+        quota["pass_limit"] = 0
+    return dict(**quota, used=account["credits_used"], daily=daily, tracked=account["tracked_credits"],
                 external=account["sweep_hold"], balance_hold=account["balance_hold"],
                 reserve=reserve, remaining=remaining if current else None, paused=paused,
                 available=0 if paused or now < RELEASE else max(0, math.floor(cap)))
@@ -182,6 +230,9 @@ def inspect_cache(conn, cfg, ids, since, job, memo):
 
 
 def eligible(conn, cfg, gp, since, now, job):
+    if conn.execute("SELECT 1 FROM packet_leases WHERE identity=? AND expires_at>?",
+                    (packet_snapshot_key(gp.product_id), time.time())).fetchone():
+        return False
     cached = book(conn, cfg, gp, now)
     if cached:
         stamp = datetime.fromisoformat(cached["at"])
@@ -200,25 +251,42 @@ def eligible(conn, cfg, gp, since, now, job):
 
 
 async def fill(db, cfg, goat, wanted, since, job, stop=None):
-    """Each paid operation uses regular refresh pacing. No confirmation override."""
+    """Use spare turns, rechecking live activity and budget before each read."""
+    deadline = time.monotonic() + WORK_SECONDS
     found = products(db.conn, set(wanted))
+    throttle = goat.client._throttle
     attempts = 0
     for pid, expected in wanted.items():
-        if stop is not None and stop.is_set():
-            break
         gp = found.get(pid)
         if not gp or identity(gp) != expected or not goat.operations.allowed([gp.sku]):
             continue
-        if not goat.active or not eligible(db.conn, cfg, gp, since, utcnow(), job):
-            continue
-        if not room(db.conn, utcnow())["available"]:
-            break
-        # The main worker owns FX refresh. Do not incur an extra request.
-        if not goat._cached_fx()[1]:
-            break
-        attempts += 1
-        await goat.quotes(gp, 1)
-        if not goat.active or (goat.last_error and not db.kv_get(PacketClient._unknown_price_key(gp.slug))):
+        while True:
+            if time.monotonic() >= deadline or (stop is not None and stop.is_set()):
+                return attempts
+            if not goat.active or not goat._cached_fx()[1]:
+                return attempts
+            # Poll outside the DB transaction and before acquiring a product lease.
+            if isinstance(throttle, IdleTurns) and not throttle.idle():
+                await asyncio.sleep(.35)
+                continue
+            quota = room(db.conn, utcnow())
+            if not quota["pass_limit"]:
+                return attempts
+            if quota["live_pending"]:
+                await asyncio.sleep(.5)
+                continue
+            if not eligible(db.conn, cfg, gp, since, utcnow(), job):
+                break
+            try:
+                await goat.quotes(gp, 1)
+            except LiveTurn:
+                # The scanner got the slot between the probe and the send.
+                # quotes() has released the product lease in its finally block.
+                await asyncio.sleep(.35)
+                continue
+            attempts += 1
+            if not goat.active or (goat.last_error and not db.kv_get(PacketClient._unknown_price_key(gp.slug))):
+                return attempts
             break
     return attempts
 
@@ -274,8 +342,10 @@ def reconcile(listings, info, previous):
                    with_bids=counts["bid"], no_bids=counts["no_bid"], pending=pending,
                    review=len(rows) - checked - pending, counts=dict(counts),
                    job_credits=info["charged"], budget=budget,
+                   refresh_seconds=INTERVAL, max_pass_requests_per_minute=BATCH,
                    paid_not_before=RELEASE.isoformat() if now < RELEASE else None)
-    batch = {pid: key for _, pid, key in sorted(due)[:min(BATCH, budget["available"])]}
+    limit = min(BATCH, budget["available"], budget["pass_limit"])
+    batch = {pid: key for _, pid, key in sorted(due)[:limit]}
     return {"summary": summary, "rows": rows}, batch
 
 
@@ -312,12 +382,16 @@ async def cycle(cfg, directory, stop, listings, conn, get_market, memo):
     state, batch = sync(conn, cfg, directory, listings, old.get("rows", {}), memo)
     if batch and utcnow() >= RELEASE and not stop.is_set():
         market = get_market()
+        before = time.monotonic()
         attempts = await packet_job(JOB)(fill)(
             market.db, cfg, market, batch, datetime.fromisoformat(SINCE), JOB, stop)
-        if attempts:
+        if attempts or time.monotonic() - before > 10:
             state, _ = sync(conn, cfg, directory, listings, state["rows"], memo)
     summary = state["summary"]
-    print("Alias repricing " + json.dumps(summary, separators=(",", ":")), flush=True)
+    prior = old.get("summary", {})
+    activity = dict(summary, cycle_credits=summary["job_credits"] - prior.get("job_credits", 0),
+                    cycle_checked=summary["checked"] - prior.get("checked", 0))
+    print("Alias repricing " + json.dumps(activity, separators=(",", ":")), flush=True)
     return summary["pending"] == 0
 
 
@@ -344,14 +418,18 @@ async def run(cfg, directory, stop):
                     raise RuntimeError("Missing pricing client")
                 db = stack.enter_context(closing(Database(cfg.db_file)))
                 db.conn.execute("PRAGMA busy_timeout=30000")
-                market = PriceMarket(PacketClient(secrets.packet_api_key, db, cfg.goat), db, cfg.goat)
+                client = PacketClient(secrets.packet_api_key, db, cfg.goat)
+                client._throttle = IdleTurns(client._throttle)
+                market = PriceMarket(client, db, cfg.goat)
                 stack.push_async_callback(market.close)
             return market
 
         while not stop.is_set():
+            started = time.monotonic()
             if await cycle(cfg, directory, stop, listings, conn, get_market, memo):
                 return
-            if await asyncio.to_thread(stop.wait, INTERVAL):
+            delay = max(5, INTERVAL - (time.monotonic() - started))
+            if await asyncio.to_thread(stop.wait, delay):
                 return
 
 
