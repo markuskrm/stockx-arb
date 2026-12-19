@@ -12,7 +12,8 @@ import urllib.robotparser
 from urllib.parse import urlsplit
 
 from .retailers.base import USER_AGENT
-from .sportland_browser import HOST, URL, valid_row
+from .sportland_browser import HOST, URL, valid_row, confirmed_sku
+from .sportland_catalog import PAGES, SITEMAP
 from .stockx.client import _retry_after_seconds
 
 log = logging.getLogger('pickup')
@@ -64,7 +65,14 @@ READ_PANEL = r"""() => {
         if(text(single(row,'.Table-Size_isBold')).replace(/,$/,'')!==size)throw Error('Pending branch');
         shops.push(text(single(row,'.Table-LocationName')));
     }
-    return {sku,size,price,grid,unavailable,shops};
+    const regular = sel => {
+        const was=document.querySelector(sel+' del');
+        return was ? Number(text(was).replace(/\s|€/g,'').replace(',','.')) : null;
+    };
+    const old=regular('.StoreAvailabilityOverlay-Price');
+    const name=text(panel.querySelector('.ProductDetails-Name')) || text(product.querySelector('h1'));
+    return {sku,size,price,grid,unavailable,shops,name,
+            regular:old>price && old===regular('.ProductActions-Price') ? old : null};
 }"""
 
 
@@ -96,9 +104,9 @@ async def capture(page, target, at):
     await primary.get_by_text('Vaata saadavust', exact=True).click(timeout=10000)
     first = await panel(page)
     grid = first['grid']
-    if first['sku'] != target['sku'] or not 1 <= len(grid) <= 40:
+    if not confirmed_sku(first['sku'],target) or not 1 <= len(grid) <= 40:
         raise ValueError('Listing changed')
-    prices, branches = {}, {}
+    prices, branches, regular = {}, {}, first.get('regular')
     for size in grid:
         choice = first if size == first['size'] else await panel(page, size)
         if (choice['sku'] != first['sku'] or choice['grid'] != grid
@@ -106,7 +114,10 @@ async def capture(page, target, at):
                 or page.url.split('?')[0] != target['url']):
             raise ValueError('Pickup grid changed')
         prices[size], branches[size] = choice['price'], choice['shops']
-    row = dict(target, at=at, prices=prices, grid=grid, unavailable=first['unavailable'],
+        if choice.get('regular') != regular:
+            regular = None
+    row = dict(target, sku=first['sku'], name=first.get('name'),regular=regular,
+               at=at, prices=prices, grid=grid, unavailable=first['unavailable'],
                branches=branches)
     if not valid_row(row, target):
         raise ValueError('Incomplete pickup data')
@@ -122,6 +133,35 @@ def allowed(rules, url):
 
 async def pace(delay):
     await asyncio.sleep(delay + random.uniform(.2, 1.8))
+
+
+def parse_map(xml):
+    return [dict(url=url) for url in dict.fromkeys(re.findall(
+        r'<loc>\s*(https://sportland\.ee/product/[a-z0-9_-]{3,160})\s*</loc>',xml))][:50000]
+
+
+async def discover(page,url):
+    """Only public links and prices. A category tile can never trigger an alert."""
+    resp=await page.goto(url,wait_until='domcontentloaded',timeout=20000)
+    if not resp or resp.status!=200 or page.url!=url:
+        return []
+    if url==SITEMAP:
+        return parse_map((await resp.body()).decode('utf-8','replace'))
+    await page.locator('a[href*="/product/"]').first.wait_for(state='attached',timeout=9000)
+    return await page.evaluate(r"""() => {
+        const urls = new Map();
+        for (const a of document.querySelectorAll('a[href*="/product/"]')) {
+            const u=new URL(a.href);
+            if(u.origin!==location.origin||!/^\/product\/[a-z0-9_-]{3,160}$/.test(u.pathname))continue;
+            const url=u.origin+u.pathname;
+            const card=a.closest('li,article,.ProductCard')||a;
+            const label=card.querySelector('[aria-label^="Product price:"]')?.getAttribute('aria-label');
+            const amount=label?.match(/^Product price:\s*(\d+(?:[.,]\d{1,2})?)\s*€$/);
+            const price=amount?Number(amount[1].replace(',','.')):null;
+            if(!urls.has(url)||price)urls.set(url,{url,price,footwear:/jalats|jalanõu|tossud|saapad/i.test(card.innerText)});
+        }
+        return Array.from(urls.values()).slice(0,250);
+    }""")
 
 
 async def check_page(page, job):
@@ -162,6 +202,18 @@ async def check_page(page, job):
         return dict(result, pause=3600)
     rules.parse(body.splitlines())
     delay = max(job['delay'], rules.crawl_delay(USER_AGENT) or 0, 15)
+    listing = job.get('page')
+    if listing in PAGES and not allowed(rules,listing):
+        result['hints'] = []
+    elif listing in PAGES and time.time()+delay+35<job['expires']:
+        await pace(delay)
+        if not result.get('pause'):
+            permitted = {listing}
+            try:
+                result['hints'] = await discover(page,listing)
+            except Exception:
+                result['hints'] = []
+            log.info('Catalog %s: %d public links',urlsplit(listing).path,len(result['hints']))
     for target in job['items']:
         url = target['url']
         if not URL.fullmatch(url) or not allowed(rules,url):
@@ -189,7 +241,7 @@ async def check_page(page, job):
             row = await asyncio.wait_for(capture(page,target,at),
                                          timeout=min(42,max(1,job['expires']-time.time()-16)))
             result['rows'].append(row)
-            log.info('%s confirmed %d pickup sizes', target['sku'], len(row['grid']))
+            log.info('%s confirmed %d pickup sizes', row['sku'], len(row['grid']))
         except Exception as exc:
             if result.get('pause'):
                 break

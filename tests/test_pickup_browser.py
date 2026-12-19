@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from arb import fixtures, pickup_worker as worker, sportland_browser as bridge
+from arb import sportland_catalog as catalog
 from arb.config import AppConfig, RetailerConfig
 from arb.db import Database
 from arb.inventory import price_inventory
@@ -123,6 +124,53 @@ def test_missing_browser_listing_does_not_clear_stock_or_recheck(shop):
     assert db.conn.execute('SELECT 1 FROM inventory_rechecks').fetchone()
 
 
+def test_catalog_discovers_without_assuming_price_or_stock(shop):
+    db,cfg,store,p = shop
+    catalog.prepare(db)
+    url = catalog.PRODUCT+'new_shoe_hq2010_005'
+    hints = worker.parse_map(f'<loc>{url}</loc><loc>{url}</loc><loc>{url}?q=a</loc>'
+                             '<loc>https://other.invalid/product/test</loc>')
+    assert hints == [dict(url=url)]
+    catalog.queue(db,hints+[dict(url=p.url,price=60)],sweep=True)
+    assert store.product('sportland',url) is None
+    assert store.product('sportland',p.url).price==79
+    assert dict(db.conn.execute('SELECT url,reason FROM sportland_sweep')) == {
+        url:'unseen',p.url:'lower_listed_price'}
+    job = bridge.lease(db,cfg)
+    assert dict(url=url,sku=None) in job['items']
+    row = dict(observation(p),url=url,name=p.name,regular=140)
+    with pytest.raises(ValueError):
+        bridge.submit(db,dict(id=job['id'],rows=[dict(row,sku='HQ2010_009')]))
+    bridge.submit(db,dict(id=job['id'],rows=[row],hints=hints))
+    notifier=AsyncMock()
+    notifier.send.return_value=True
+    consume(shop,notifier)
+    new = store.product('sportland',url)
+    assert new.retailer_sku==p.retailer_sku and new.style_code==p.style_code
+    assert new.on_sale and new.list_price==140 and new.price==79
+    assert store.state('sportland',url)['stock_checked_at']
+    notifier.send.assert_awaited_once()
+
+
+def test_sweep_priorities_and_cooldown(shop):
+    db,cfg,store,p = shop
+    catalog.prepare(db)
+    for i in range(6):
+        other=p.model_copy(update=dict(url=catalog.PRODUCT+f'shoe_{i}_hq2010_005'))
+        store.catalog(other)
+        store.catalog(other.model_copy(update=dict(price=60.0)))
+    catalog.queue(db,[dict(url=catalog.PRODUCT+f'shoe_new_{i}') for i in range(6)],sweep=True)
+    job=bridge.lease(db,cfg)
+    reasons=dict(db.conn.execute('SELECT url,reason FROM sportland_sweep'))
+    assert len(job['items'])==4 and job['items'][0]['url']==p.url
+    assert {'unseen','price_drop'} <= {reasons[r['url']] for r in job['items']}
+    bridge.submit(db,dict(id=job['id'],rows=[],hints=[dict(url=p.url,price=20)],
+                          status=403,pause=3600))
+    assert not db.kv_get(catalog.CURSOR)
+    assert db.conn.execute('SELECT count(checked) FROM sportland_sweep').fetchone()[0]==0
+    assert store.product('sportland',p.url).price==79
+
+
 def test_browser_access_policy():
     rp=urllib.robotparser.RobotFileParser()
     rp.parse(['User-agent: *','Disallow: /search','Disallow: /checkout'])
@@ -138,6 +186,7 @@ def test_browser_fixture_and_scanner(shop, monkeypatch):
     db,cfg,store,p = shop
     job = bridge.lease(db,cfg)
     target=job['items'][0]
+    job['page']=catalog.PAGES[1]
     markup = """
     <meta charset="utf-8">
     <article aria-label="Põhilised toote detailid">
@@ -179,6 +228,10 @@ def test_browser_fixture_and_scanner(shop, monkeypatch):
                             return await route.fulfill(status=403,content_type='text/plain',
                                 headers={'Retry-After':'7000'},body='Forbidden')
                         return await route.fulfill(content_type='text/plain',body='User-agent: *\nDisallow: /search')
+                    if route.request.url == job['page']:
+                        return await route.fulfill(content_type='text/html; charset=utf-8',body="""
+                            <article><a href="/product/shoe_new_000">Jalatsid</a>
+                            <span aria-label="Product price: 64,99€"></span></article>""")
                     assert route.request.url == target['url']
                     await route.fulfill(content_type='text/html; charset=utf-8',body=markup)
                 await page.context.route('**/*',reply)
@@ -187,12 +240,14 @@ def test_browser_fixture_and_scanner(shop, monkeypatch):
                 refused=False
                 other=await page.context.new_page()
                 result=await worker.check_page(other,job)
-                assert requested==[worker.ROBOTS,worker.ROBOTS,p.url]
+                assert requested==[worker.ROBOTS,worker.ROBOTS,job['page'],p.url]
+                assert result['hints']==[dict(url=catalog.PRODUCT+'shoe_new_000',price=64.99,footwear=True)]
                 assert len(result['rows'])==1
                 return result['rows'][0]
             finally:
                 await browser.close()
     row = asyncio.run(scenario())
+    assert row['regular']==140
     assert row['prices']=={'42':79,'43 1/3':79} and row['unavailable']==['45']
     assert row['branches']=={'42':['Sportland Viru'],'43 1/3':['Outlet Kurna']}
     assert bridge.submit(db,dict(id=job['id'],rows=[row]))['accepted']==1

@@ -20,7 +20,11 @@ from datetime import datetime, timezone
 from .db import Database
 from .inventory_store import now, later
 from .inventory_schedule import background_stock_wait
-from .models import RetailSize
+from .models import Product, RetailSize
+from .matching import normalize_style_code, style_code_candidates_from_sku
+from .product_codes import sport_color
+from . import sportland_catalog as catalog
+from .sportland_catalog import URL
 from .retail import valid_price
 
 HOST = 'sportland.ee'
@@ -32,7 +36,6 @@ LAST = 'sportland:browser:last'
 MAX_AGE = 240
 WINDOW = 180
 PER_BATCH = 4
-URL = re.compile(r'https://sportland\.ee/product/[a-z0-9_-]{3,160}')
 SIZE = re.compile(r'[1-5]\d(?:\.5| [12]/3)?')
 
 
@@ -106,8 +109,9 @@ def lease(db, cfg):
         if any(fresh(r['at']) for r in inbox):
             return {'wait': 30}
         db.kv_set(INBOX, '[]')
-    items = targets(db)
-    if not items:
+    items = catalog.blend(db, targets(db))
+    page = catalog.due_page(db)
+    if not items and not page:
         return {'wait': 180}
     with db.conn:
         db.conn.execute('BEGIN IMMEDIATE')
@@ -117,7 +121,7 @@ def lease(db, cfg):
                 or json.loads(db.kv_get(INBOX) or '[]')):
             return {'wait': 30}
         job = dict(id=secrets.token_hex(12), start=time.time(), expires=time.time()+WINDOW,
-                   delay=delay, items=items)
+                   delay=delay, items=items, page=page)
         _set(db, OWNER, stamp+420)
         _set(db, JOB, job)
     return job
@@ -129,6 +133,14 @@ def valid_branches(names):
         for n in names) and len(set(names)) == len(names))
 
 
+def confirmed_sku(sku, expected):
+    if not isinstance(sku,str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{2,64}',sku):
+        return False
+    if expected.get('sku'):
+        return sku == expected['sku']
+    return expected['url'].lower().replace('-','_').endswith('_'+sku.lower().replace('-','_'))
+
+
 def valid_row(row, expected):
     if not isinstance(row, dict) or not fresh(row.get('at')):
         return False
@@ -136,7 +148,7 @@ def valid_row(row, expected):
     branches = row.get('branches')
     grid = row.get('grid')
     unavailable = row.get('unavailable')
-    if not (row.get('sku') == expected['sku'] and row.get('url') == expected['url']
+    if not (confirmed_sku(row.get('sku'),expected) and row.get('url') == expected['url']
             and URL.fullmatch(row['url']) and isinstance(prices, dict)
             and isinstance(branches, dict) and isinstance(grid, list)
             and isinstance(unavailable, list) and 1 <= len(grid) <= 40
@@ -144,6 +156,9 @@ def valid_row(row, expected):
                                               for s in grid+unavailable)
             and len(set(grid+unavailable)) == len(grid)+len(unavailable)
             and set(grid) == set(prices) == set(branches)):
+        return False
+    regular = row.get('regular')
+    if regular is not None and (type(regular) not in (int,float) or not 0 < regular <= 10000):
         return False
     return all(type(v) in (float, int) and 0 < v <= 10000 and round(v, 2) == v
                for v in prices.values()) and all(valid_branches(v) for v in branches.values())
@@ -186,12 +201,17 @@ def submit(db, data):
                 db.conn.execute("""UPDATE inventory_state SET next_stock_at=max(next_stock_at,?),
                      stock_error='Pickup page unavailable. Stock unknown.'
                      WHERE retailer='sportland' AND url=?""", (later(6*3600), url))
+            if db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='sportland_sweep'").fetchone():
+                db.conn.executemany("UPDATE sportland_sweep SET checked=? WHERE url=?",
+                    [(now(),u) for u in missing | {r['url'] for r in rows}])
             _set(db, INBOX, rows)
         else:
             rows = []
         summary = dict(at=now(), accepted=len(rows), planned=len(expected), pause=pause,
                        missing=len(data.get('missing', [])))
         _set(db, LAST, summary)
+    if not pause and job.get('page') and 'hints' in data:
+        catalog.save_page(db, job['page'], data['hints'])
     return summary
 
 
@@ -202,13 +222,24 @@ def receive(store, cfg):
     while rows:
         row = rows.pop(0)
         p = store.product(SHOP, row['url'])
+        if not p and valid_row(row,dict(url=row['url'],sku=None)):
+            name, sku = row.get('name'), row['sku']
+            candidates = style_code_candidates_from_sku(sku)
+            if (candidates and isinstance(name,str) and 2 <= len(name) <= 165 and
+                    not re.search(r'[@<>\r\n]',name)):
+                p = Product(retailer=SHOP, name=name, url=row['url'], retailer_sku=sku,
+                            style_code=sport_color(name,sku) or candidates[0],
+                            price=min(row['prices'].values()), currency='EUR')
         if (not p or p.retailer != SHOP or p.country_code != 'EE' or not p.style_code
                 or not valid_row(row, dict(url=p.url, sku=p.retailer_sku))):
             db.kv_set(INBOX, json.dumps(rows))
             continue
+        if not p.retailer_sku and normalize_style_code(row['sku']) != normalize_style_code(p.style_code):
+            db.kv_set(INBOX, json.dumps(rows))
+            continue
         state = store.state(SHOP, p.url)
         checked = datetime.fromtimestamp(row['at'], timezone.utc)
-        if not state or (state['stock_checked_at'] and
+        if state and (state['stock_checked_at'] and
                 datetime.fromisoformat(state['stock_checked_at']) > checked):
             db.kv_set(INBOX, json.dumps(rows))
             continue
@@ -217,9 +248,12 @@ def receive(store, cfg):
         p.sizes = [RetailSize(label=s, system='EU', in_stock=True,
                    price=row['prices'][s], currency='EUR') for s in row['grid']]
         p.sizes.extend(RetailSize(label=s, system='EU', in_stock=False) for s in row['unavailable'])
+        p.retailer_sku = row['sku']
         p.price, p.currency = min(row['prices'].values()), 'EUR'
         p.in_stock = p.price_verified = p.pickup_available = True
-        p.on_sale, p.list_price = False, None
+        regular = row.get('regular')
+        p.on_sale = bool(regular and regular > max(row['prices'].values())+.009)
+        p.list_price = regular if p.on_sale else None
         p.size_stock_unverified, p.units_by_size, p.stock_note = False, {}, None
         p.scraped_at = checked
         if not valid_price(p, cfg):
@@ -229,7 +263,7 @@ def receive(store, cfg):
         store.detail(p, wait, source='browser_pickup')
         db.kv_set(INBOX, json.dumps(rows))
         for key, value in [('scan_status:sportland', 'partial'),
-                           ('scan_error:sportland', 'Browser pickup checks active. Full catalog paused.'),
+                           ('scan_error:sportland', 'Browser pickup and catalog checks in progress.'),
                            ('inventory:stock_progress:sportland', json.dumps(dict(
                                at=now(), sku=p.style_code, source='browser_pickup', confirmed=1)))]:
             db.kv_set(key, value)
@@ -271,6 +305,7 @@ def isolated_session(job):
 
 def hosted_cycle(cfg):
     with closing(Database.open_worker(cfg.db_file)) as db:
+        catalog.prepare(db)
         job = lease(db, cfg)
     if 'wait' in job:
         remaining = job['wait']

@@ -6,7 +6,9 @@ The image includes Playwright and Firefox. An offline rendering check runs durin
 
 The browser identifies the scanner, reads the public robots policy and stops on a refusal. A shared deadline covers the scanner and browser. A reservation prevents concurrent catalog and HTTP product checks during browser work. If the browser worker stops, the reservation expires and the regular HTTP workers regain their turns subject to that deadline.
 
-Each batch covers up to four known shoe listings, with at least 15 seconds between page checks and a 90-second pause after a successful batch. Priority goes to pending confirmations, past alerts and matching marketplace products. The browser does not discover new catalog listings. It uses no proxies or stored user profile, never signs in or solves challenges, and does not interact with the basket.
+Each batch covers up to four listings, with at least 15 seconds between page checks and a 90-second pause after a successful batch. The browser rotates through the published Estonian sitemap, new arrivals, promotions and footwear pages. New URLs and apparent price reductions are queue hints. Only an exact product and size confirmation can trigger an alert. The worker uses no proxies or stored user profile, never signs in or solves challenges, and does not interact with the basket.
+
+Run `python -m arb.sportland_catalog` on the scanner to queue a catch-up pass over saved shoes, recent price reductions and untracked links from the last recorded sitemap. Routine rechecks continue alongside that pass. The sportland_sweep table records URLs and attempts, including inconclusive checks.
 
 Each selected size in **Vaata saadavust** must match the grid and the current EUR price in both places. The picker must show explicit availability at a named store. Missing observations do not prove a sellout. The scanner verifies the assigned URL and SKU, rejects observations after four minutes, and runs its existing StockX and GOAT checks. Browser observations alone cannot authorize an alert. Store names in the alert prioritize branches on the pickup list.
 
