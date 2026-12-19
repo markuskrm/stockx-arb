@@ -201,10 +201,13 @@ def submit(db, data):
                 db.conn.execute("""UPDATE inventory_state SET next_stock_at=max(next_stock_at,?),
                      stock_error='Pickup page unavailable. Stock unknown.'
                      WHERE retailer='sportland' AND url=?""", (later(6*3600), url))
-            if db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='sportland_sweep'").fetchone():
+            if catalog.ready(db):
                 db.conn.executemany("UPDATE sportland_sweep SET checked=? WHERE url=?",
                     [(now(),u) for u in missing | {r['url'] for r in rows}])
             _set(db, INBOX, rows)
+            # Leave a quiet gap after rendering, then let normal catalog, stock
+            # and price workers resume between browser sessions.
+            _set(db, OWNER, stamp+max(job['delay'],15))
         else:
             rows = []
         summary = dict(at=now(), accepted=len(rows), planned=len(expected), pause=pause,
@@ -306,6 +309,11 @@ def isolated_session(job):
 def hosted_cycle(cfg):
     with closing(Database.open_worker(cfg.db_file)) as db:
         catalog.prepare(db)
+        # A healthy bulk scan covers many more products per request. Let an
+        # active scan finish instead of taking its next HTTP slot mid-batch.
+        host = json.loads(db.kv_get('retailer:host:'+HOST) or '{}')
+        if host.get('last',0) > time.time()-60 and host.get('until',0) <= time.time():
+            return 60
         job = lease(db, cfg)
     if 'wait' in job:
         remaining = job['wait']

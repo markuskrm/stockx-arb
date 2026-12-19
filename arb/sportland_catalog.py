@@ -41,20 +41,23 @@ def queue(db, hints=(), *, sweep=False):
     candidates = {}
     if sweep:
         recent = time.strftime('%Y-%m-%d',time.gmtime(time.time()-7*86400))
-        drops = {row[0] for row in db.conn.execute("""
-            SELECT DISTINCT url FROM inventory_events WHERE observed_at>=? AND retailer='sportland'
+        drops = dict(db.conn.execute("""
+            SELECT url,max(observed_at) FROM inventory_events WHERE observed_at>=? AND retailer='sportland'
             AND json_extract(after_json,'$.price') < json_extract(before_json,'$.price')
-        """,(recent,))}
+            GROUP BY url
+        """,(recent,)))
+        newest = time.strftime('%Y-%m-%d',time.gmtime(time.time()-3*86400))
         for url, r in known.items():
             if not URL.fullmatch(url):
                 continue
             shoe = bool(r['sized'] or FOOTWEAR.search(url+' '+(r['name'] or '')))
             if url in drops:
-                candidates[url] = (85,'price_drop',None)
+                rank = 85 + (10 if shoe else 0) + (5 if drops[url]>=newest else 0)
+                candidates[url] = (rank,'price_drop',None)
+            elif (r['first_seen'] or '') >= recent:
+                candidates[url] = (75 if shoe else 30,'recent',None)
             elif not shoe:
                 continue
-            elif (r['first_seen'] or '') >= recent:
-                candidates[url] = (75,'recent',None)
             elif r['list_price'] and r['price']<=r['list_price']*.6:
                 candidates[url] = (60,'clearance',None)
             else:
@@ -102,9 +105,26 @@ def save_page(db, url, hints):
     db.kv_set('sportland:catalog:last',json.dumps(dict(at=now(),page=url,links=len(hints))))
 
 
+def ready(db):
+    return bool(db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='sportland_sweep'").fetchone())
+
+
+def stock_batch(db, regular):
+    """Reserve part of an existing detail batch for the sweep without extra calls."""
+    slots = len(regular)//4
+    if not slots:
+        return regular
+    leads = db.conn.execute("""SELECT i.* FROM sportland_sweep q
+        JOIN inventory_state i ON i.retailer='sportland' AND i.url=q.url
+        WHERE q.checked IS NULL AND i.next_stock_at<=?
+        ORDER BY q.priority DESC,q.queued DESC,q.url LIMIT ?""",(now(),slots)).fetchall()
+    ordered = regular[:-slots]+leads+regular[-slots:]
+    return list({r['url']:r for r in ordered}.values())[:len(regular)]
+
+
 def blend(db, regular):
     """Keep live rechecks moving while draining the one-off discovery queue."""
-    if not db.conn.execute("SELECT 1 FROM sqlite_master WHERE name='sportland_sweep'").fetchone():
+    if not ready(db):
         return regular
     pending = db.conn.execute("""WITH ranked AS (
         SELECT q.url,json_extract(r.product_json,'$.retailer_sku') sku, q.priority,

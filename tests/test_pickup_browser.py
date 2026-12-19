@@ -11,7 +11,7 @@ from arb import fixtures, pickup_worker as worker, sportland_browser as bridge
 from arb import sportland_catalog as catalog
 from arb.config import AppConfig, RetailerConfig
 from arb.db import Database
-from arb.inventory import price_inventory
+from arb.inventory import price_inventory, refresh_stock
 from arb.inventory_store import InventoryStore, now
 from arb.retailers.base import PoliteFetcher
 from arb.stockx.catalog import CatalogResolver
@@ -171,6 +171,26 @@ def test_sweep_priorities_and_cooldown(shop):
     assert store.product('sportland',p.url).price==79
 
 
+def test_sweep_uses_normal_batch_capacity_and_marks_only_confirmed(shop):
+    db,cfg,store,p=shop
+    catalog.prepare(db)
+    for i in range(8):
+        store.catalog(p.model_copy(update=dict(url=catalog.PRODUCT+f'other_shoe_{i}')))
+    lead=catalog.PRODUCT+'other_shoe_7'
+    catalog.queue(db,[dict(url=lead,price=50)])
+    normal=store.due_stock('sportland',4)
+    assert lead not in [r['url'] for r in normal]
+    sent=[]
+    class Bulk:
+        async def enrich_many(self, products):
+            sent.extend(r.url for r in products)
+            return [(r,r.model_copy(update=dict(price_verified=True))) for r in products]
+    assert asyncio.run(refresh_stock('sportland',cfg,store,Bulk(),limit=4))==4
+    assert sent[:3]==[r['url'] for r in normal[:3]]
+    assert sent[-1]==lead
+    assert db.conn.execute('SELECT checked FROM sportland_sweep WHERE url=?',(lead,)).fetchone()[0]
+
+
 def test_browser_access_policy():
     rp=urllib.robotparser.RobotFileParser()
     rp.parse(['User-agent: *','Disallow: /search','Disallow: /checkout'])
@@ -298,16 +318,20 @@ def test_hosted_worker_waits_reserves_then_prices(tmp_path, monkeypatch):
             retailer_sku='HQ2010_005',url='https://sportland.ee/product/jordan_hq2010_005'))
         store.catalog(p)
         store.retry_confirmation(p.retailer,p.url,now())
-        db.retailer_host_cooldown(bridge.HOST,time.time()+200)
         calls=[]
         def fake(job):
             calls.append(job['id'])
             return dict(id=job['id'],rows=[observation(p)])
         monkeypatch.setattr(bridge,'isolated_session',fake)
+        db.kv_set('retailer:host:'+bridge.HOST,json.dumps(dict(last=time.time())))
+        assert bridge.hosted_cycle(cfg)==60 and not calls
+        db.kv_set('retailer:host:'+bridge.HOST,'{}')
+        db.retailer_host_cooldown(bridge.HOST,time.time()+200)
         assert 190 < bridge.hosted_cycle(cfg) < 210 and not calls
         assert bridge.active(db)
         db.kv_set('retailer:host:'+bridge.HOST,'{}')
         assert bridge.hosted_cycle(cfg)==90 and len(calls)==1
+        assert time.time()<float(db.kv_get(bridge.OWNER))<time.time()+30
         notifier=AsyncMock()
         consume((db,cfg,store,p),notifier)
         notifier.send.assert_awaited_once()

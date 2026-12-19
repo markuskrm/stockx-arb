@@ -21,7 +21,7 @@ from .inventory_schedule import background_stock_wait, cached_market_wait, sync_
 from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
-from . import sportland_browser
+from . import sportland_browser, sportland_catalog
 
 log = logging.getLogger(__name__)
 from .regions import STORES
@@ -282,6 +282,9 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
     advertised = getattr(scraper, 'detail_batch_size', 1)
     batch_size = max(cfg.inventory.stock_batch, advertised if isinstance(advertised, int) else 1)
     items = store.due_stock(name, limit or min(100, batch_size), fair=fair)
+    sweep = name == 'sportland' and sportland_catalog.ready(store.db)
+    if sweep and not fair:
+        items = sportland_catalog.stock_batch(store.db, items)
     started = time.monotonic()
     checked, attempted = 0, 0
     finished = set()
@@ -324,6 +327,11 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
                         if wait is None:
                             wait = background_stock_wait(apply_policy(confirmed.model_copy(deep=True), cfg), cfg, store.db)
                     store.detail(confirmed, wait)
+                    if sweep:
+                        with store.db.conn:
+                            store.db.conn.execute(
+                                'UPDATE sportland_sweep SET checked=? WHERE url=? AND checked IS NULL',
+                                (now(), confirmed.url))
                     checked += 1
                 except Exception as error:
                     store.stock_failed(name, old.url, error, cfg.inventory.retry_minutes * 60)
