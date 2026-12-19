@@ -8,7 +8,8 @@ COPY requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 COPY requirements-browser.txt ./
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/arb-browsers
-RUN pip install --no-cache-dir -r requirements-browser.txt && \
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && \
+    pip install --no-cache-dir -r requirements-browser.txt && \
     python -m playwright install --with-deps firefox && \
     useradd --system --user-group --no-create-home --shell /usr/sbin/nologin arb-browser
 COPY arb ./arb
