@@ -365,7 +365,7 @@ def _sportland_gap_report(cfg):
         return
     report = {}
     def emit(**info):
-        print('SPORTLAND_GAP_REPORT ' + json.dumps(info,default=str), flush=True)
+        print('SPORTLAND_PEAK_REPORT ' + json.dumps(info,default=str), flush=True)
     try:
         with closing(sqlite3.connect(cfg.db_file.resolve().as_uri()+'?mode=ro', uri=True, timeout=3)) as c:
             c.row_factory = sqlite3.Row
@@ -389,6 +389,35 @@ def _sportland_gap_report(cfg):
                 (stamp-datetime.fromisoformat(start)).total_seconds()/60)})
             counts = Counter()
             styles = targets(c, view, stamp, counts)
+            from .sourcing_market import _catalog, _stockx, Style, Target, chart_eu
+            from .sourcing_plan import Quote
+            history = {r[0]:(r[1],r[2],r[3]) for r in c.execute("""
+                SELECT variant_id,max(highest_bid),fetched_at,count(*) FROM market_history
+                WHERE fetched_at>=? AND highest_bid>0 GROUP BY variant_id""",(start,))}
+            emit(peak_variants=len(history),records=sum(v[2] for v in history.values()))
+            # Historical StockX peaks do not prove liquidity or an executable trade.
+            ids = {r[0] for r in c.execute("SELECT DISTINCT product_id FROM market_snapshots WHERE fetched_at>=?",(start,))}
+            for code,sx,gp in _catalog(c,view,counts):
+                if not sx or sx.product_id not in ids:
+                    continue
+                variants, books = _stockx(c,sx,stamp,view.sourcing.market_age_minutes,counts)
+                style = styles.setdefault(code,Style(variants,gp,[]))
+                for v in variants:
+                    if v.variant_id not in books or v.variant_id not in history:
+                        continue
+                    bid, observed, _ = history[v.variant_id]
+                    if not math.isfinite(bid) or bid<=0:
+                        continue
+                    q = Quote('StockX:'+v.variant_id,datetime.fromisoformat(observed),bid,sx.url)
+                    t = next((t for t in style.targets if t.variant==v),None)
+                    if t:
+                        t.quotes=[old for old in t.quotes if old.venue!='StockX']+[q]
+                    else:
+                        style.targets.append(Target(sx.style_id,sx.title,sx.gender,sx.retail_price,v,chart_eu(v),None,[q]))
+            actions = {(r[0],r[1]):list(r[2:]) for r in c.execute("""
+                SELECT json_extract(payload_json,'$.retail.url'),json_extract(payload_json,'$.size_label'),
+                max(last_alerted),last_profit,was_in_stock FROM opportunities WHERE key LIKE 'sportland|%'
+                AND json_valid(payload_json) GROUP BY 1,2""")}
             metrics, best = Counter(), {}
             for p,style,at,_,conflicts in _retail(c,view,styles,counts,stamp,shop='sportland'):
                 metrics['styles_with_market_data'] += 1
@@ -419,17 +448,19 @@ def _sportland_gap_report(cfg):
                         if q.venue=='Alias' and not t.msrp and q.price*q.fx>cost*view.goat.max_offer_vs_reference:
                             continue
                         metrics[q.venue+'_quoted_sizes'] += 1
-                        profit=round(q.pnl(view,cost).profit,2)
+                        shipped=round(q.pnl(view,cost).profit,2)
+                        profit=round(q.pnl(view,exact.price).profit,2)
                         key=code_for(p),size.label
                         if key not in best or profit>best[key]['margin']:
                             best[key]=dict(sku=key[0],eu=key[1],saved=exact.price,cost=cost,market=q.venue,
-                                bid=q.price,currency=q.currency,margin=profit,observed=q.at.isoformat(),
+                                bid=q.price,currency=q.currency,margin=profit,shipped=shipped,previous=actions.get((p.url,size.label)),observed=q.at.isoformat(),
                                 last_stock=at,slug=p.url.split('/')[-1])
             rows=sorted(best.values(),key=lambda x:-x['margin'])
             emit(status='historical_only',counts=dict(metrics),pairs=len(rows),
-                 positive=sum(r['margin']>0 for r in rows),threshold=view.filters.min_profit_eur,
+                 pickup_positive=sum(r['margin']>0 for r in rows),web_positive=sum(r['shipped']>0 for r in rows),
+                 re_alert_delta=view.alerts.re_alert_profit_delta_eur,
                  cached_styles=len(styles),filtered=dict(counts))
-            for row in rows[:12]:
+            for row in rows[:6]:
                 emit(**row)
             emit(complete=True)
     except Exception as e:
