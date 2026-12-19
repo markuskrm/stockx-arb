@@ -241,6 +241,11 @@ class PoliteFetcher:
         harder."""
         if host in self._given_up:
             return None
+        if host == 'sportland.ee' and self.db is not None:
+            from ..sportland_browser import active
+            if active(self.db):
+                self._note_failure(host, "browser worker owns this turn")
+                return None
         if self._cooldown(host) > time.time():
             self._note_failure(host, "shared host cooldown")
             return None

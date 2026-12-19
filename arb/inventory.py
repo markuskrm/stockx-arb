@@ -21,6 +21,7 @@ from .inventory_schedule import background_stock_wait, cached_market_wait, sync_
 from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
+from . import sportland_browser
 
 log = logging.getLogger(__name__)
 from .regions import STORES
@@ -401,18 +402,23 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             # One listing per store per round keeps a large catalog from starving others.
             # Four priority turns, then one oldest-assessment turn independent
             # of sample membership, profitability and ongoing stock churn.
-            if name == 'sportland' and host_wait(store, name):
-                # The product page is mandatory before a purchase alert.
-                # Keep the retailer's bid turns available for verified stock.
-                continue
-            item = queue.take(name, pilot_keys, selections % 5 == 4,
-                              goat is not None and goat.active)
+            browser = None
+            if name == 'sportland':
+                if host_wait(store, name):
+                    continue
+                if not dry_run:
+                    browser = sportland_browser.receive(store, cfg)
+                if not browser and sportland_browser.active(store.db):
+                    continue
+            item = (store.listing(name, browser[0].url) if browser else
+                    queue.take(name, pilot_keys, selections % 5 == 4,
+                               goat is not None and goat.active))
             if item is None:
                 continue
             did_work = True
             selections += 1
             try:
-                product = apply_policy(store.product(name, item['url']), cfg)
+                product = apply_policy(browser[0] if browser else store.product(name, item['url']), cfg)
             except (ValueError, TypeError) as error:
                 store.priced(item, 'invalid_inventory', error, cfg.inventory.retry_minutes * 60)
                 continue
@@ -459,6 +465,11 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     product_goat.needs_chart = requires_size_chart(product, cfg)
                     product_goat.inventory_signal = changed
                 market_room = market_calls < cfg.stockx.market_calls_per_scan and not stock_pending
+                if browser:
+                    # Preserve unknown historical rows in inventory, never pass
+                    # them to the market matcher as current browser evidence.
+                    product = product.model_copy(update={'sizes': [
+                        s for s in product.sizes if s.in_stock is True]})
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
                     provider, scraper, market_room, force_fresh=bool(changed and market_room),
                     goat=product_goat, dry_run=dry_run)
@@ -476,6 +487,17 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 if status in ('unavailable', 'matched') and not error:
                     error = 'GOAT bid response could not be checked'
                 for opp in opportunities:
+                    if browser:
+                        evidence = browser[1]
+                        shops = evidence['branches'].get(opp.size_label)
+                        if (not shops or opp.size_system.upper() != 'EU' or
+                                opp.retail.price != evidence['prices'][opp.size_label] or
+                                not sportland_browser.fresh(evidence['at'])):
+                            continue
+                        from .ghost_stores import SPORTLAND
+                        local = [s for s in shops if s in SPORTLAND.values()
+                                 or 'Sportland ' + s in SPORTLAND.values()]
+                        opp.retail.stock_note = 'Kättesaamine: ' + ', '.join((local or shops)[:5])
                     if (not opp.sizeless and not any(s.label == opp.size_label
                             and s.system.upper() == opp.size_system.upper() and s.in_stock is True
                             for s in opp.retail.sizes)):
@@ -509,6 +531,21 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             if not dry_run and (profitable or item['profitable']):
                 wait = followup_seconds(cfg, store.db, item, confirmed_opps, stats.alerts_sent, error, wait)
             store.priced(item, status, error, wait, profitable)
+            if browser:
+                if profitable or stats.error:
+                    # Obtain a fresh page for a hot followup or failed delivery.
+                    with store.db.conn:
+                        store.db.conn.execute("""UPDATE inventory_state SET
+                            next_stock_at=min(next_stock_at,next_bid_at)
+                            WHERE retailer=? AND url=? AND revision=?""",
+                            (name, product.url, item['revision']))
+                    if stats.error:
+                        store.retry_confirmation(name, product.url, now())
+                store.db.kv_set('sportland:browser:priced', json.dumps(dict(
+                    at=now(), sku=product.style_code, sizes=len(product.sizes),
+                    profitable=profitable, delivered=stats.alerts_sent, status=status)))
+                log.info('Sportland browser %s: %d sizes, %s, %d alerts delivered',
+                         product.style_code, len(product.sizes), status, stats.alerts_sent)
             store.db.kv_set('scanner_heartbeat', now())
             store.db.kv_set('inventory:last_bid_progress', json.dumps({
                 'at': now(), 'retailer': name, 'sku': product.style_code, 'goat_status': status,
@@ -580,6 +617,9 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                     record_pause(store, name)
                     await asyncio.sleep(min(60, wait))
                     continue
+                if name == 'sportland' and sportland_browser.active(db):
+                    await asyncio.sleep(15)
+                    continue
                 recovery = sportland_recovery_wait(store, name)
                 if recovery:
                     await asyncio.sleep(recovery)
@@ -601,6 +641,9 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                     wait = host_wait(store, name)
                     if wait:
                         await asyncio.sleep(min(60, wait))
+                        continue
+                    if name == 'sportland' and sportland_browser.active(db):
+                        await asyncio.sleep(15)
                         continue
                     recovering = sportland_recovery_wait(store, name)
                     scraper = await pool.get(name)

@@ -126,6 +126,9 @@ class SportlandScraper(RetailerScraper):
         # individual listings. Single-product lookups use their own retries.
         # Never shorten the existing host refusal deadline.
         host = 'sportland.ee'
+        from ..sportland_browser import active
+        if active(self.db):
+            return None
         if self.fetcher._cooldown(host) <= time.time():
             self.fetcher._note_failure(host, 'GraphQL batch unavailable')
             self.fetcher._given_up.add(host)

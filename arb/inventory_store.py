@@ -241,14 +241,15 @@ class InventoryStore:
         self.db.sync_alert_stock(merged)
         return changed
 
-    def detail(self, p, refresh_seconds):
+    def detail(self, p, refresh_seconds, *, source='product_page'):
         old, state = self.product(p.retailer, p.url), self.state(p.retailer, p.url)
         if old is not None and not same_identity(old, p):
             raise ValueError('Inventory detail changed product identity')
         if old:
             present = {(s.system.upper(), s.label) for s in p.sizes}
             p.sizes.extend(s.model_copy(update={
-                'in_stock': None if p.size_stock_unverified else False, 'price': None})
+                'in_stock': None if p.size_stock_unverified or source == 'browser_pickup' else False,
+                'price': None})
                 for s in old.sizes if (s.system.upper(), s.label) not in present)
         if state is None:
             self.catalog(p)
@@ -266,9 +267,9 @@ class InventoryStore:
                 goat_status=CASE WHEN goat_status IN ('stock_pending','stock_unverified') THEN 'stock_ready' ELSE goat_status END
                 WHERE retailer=? AND url=?""", (now(), digest(p), later(refresh_seconds),
                     int(changed), product_key(p), changed, retry, p.retailer, p.url))
-            self._sizes(p, 'product_page', not p.size_stock_unverified)
+            self._sizes(p, source, not p.size_stock_unverified and source != 'browser_pickup')
             if changed:
-                self._event(p, 'product_page', old)
+                self._event(p, source, old)
         self.db.sync_alert_stock(p)
         return changed
 
@@ -368,12 +369,17 @@ class InventoryStore:
 
     def due_listing(self, retailer, url, wait_for_stock):
         """Only queue identities are reusable. Read current facts and signal together."""
-        row = self.db.conn.execute("""SELECT i.*,z.reason AS signal FROM inventory_state i
-            LEFT JOIN inventory_signals z USING(retailer,url)
-            WHERE i.retailer=? AND i.url=? AND i.next_bid_at<=?""", (retailer, url, now())).fetchone()
+        row = self.listing(retailer, url)
+        if row and row['next_bid_at'] > now():
+            return None
         if row and wait_for_stock and row['goat_status'] == 'stock_pending' and row['next_bid_at']:
             return None
         return row
+
+    def listing(self, retailer, url):
+        return self.db.conn.execute("""SELECT i.*,z.reason AS signal FROM inventory_state i
+            LEFT JOIN inventory_signals z USING(retailer,url)
+            WHERE i.retailer=? AND i.url=?""", (retailer, url)).fetchone()
 
     def priced(self, item, status, error, refresh_seconds, profitable=False):
         """A concurrent stock revision remains dirty for an immediate recheck."""

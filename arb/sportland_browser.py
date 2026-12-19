@@ -1,0 +1,253 @@
+"""Short-lived pickup observations exchanged over authenticated Railway SSH.
+
+The PC has no webhook or market credentials. Only the live inventory process
+can apply an observation, price it or notify. No public import endpoint.
+"""
+import base64
+import json
+import math
+import re
+import secrets
+import sys
+import time
+import zlib
+from contextlib import closing
+from datetime import datetime, timezone
+
+from .config import load_config
+from .db import Database
+from .inventory_store import now, later
+from .inventory_schedule import background_stock_wait
+from .models import RetailSize
+from .retail import valid_price
+
+HOST = 'sportland.ee'
+SHOP = 'sportland'
+OWNER = 'sportland:browser:owner'
+JOB = 'sportland:browser:job'
+INBOX = 'sportland:browser:inbox'
+LAST = 'sportland:browser:last'
+MAX_AGE = 240
+WINDOW = 180
+PER_BATCH = 4
+URL = re.compile(r'https://sportland\.ee/product/[a-z0-9_-]{3,160}')
+SIZE = re.compile(r'[1-5]\d(?:\.5| [12]/3)?')
+
+
+def active(db):
+    return db is not None and float(db.kv_get(OWNER) or 0) > time.time()
+
+
+def fresh(at):
+    return type(at) in (float, int) and 0 <= time.time() - at < MAX_AGE
+
+
+def _set(db, key, value):
+    # Caller holds the transaction. Database.kv_set would commit midway.
+    db.conn.execute('INSERT OR REPLACE INTO kv(k,v) VALUES (?,?)', (key, json.dumps(value)))
+
+
+def targets(db):
+    """Favor missed confirmations, previous alerts and shoes with market matches.
+    Give one turn to cold inventory even if the priority pool is busy.
+    """
+    rows = db.conn.execute("""
+        WITH previous AS (
+          SELECT json_extract(payload_json,'$.retail.url') url, max(last_alerted) sent
+          FROM opportunities WHERE key LIKE 'sportland|%' AND json_valid(payload_json)
+          GROUP BY 1)
+        SELECT i.url, json_extract(r.product_json,'$.retailer_sku') sku,
+               q.requested_at, p.sent, i.stock_checked_at, i.profitable,
+               EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||i.product_key
+                      AND g.found=1) OR EXISTS(SELECT 1 FROM stockx_products s
+                      WHERE s.cache_key=i.product_key AND s.found=1 AND s.confidence=1) matched,
+               r.on_sale, r.price, r.list_price
+        FROM inventory_state i JOIN retail_products r USING(retailer,url)
+        LEFT JOIN inventory_rechecks q USING(retailer,url) LEFT JOIN previous p ON p.url=i.url
+        WHERE i.retailer='sportland' AND i.next_stock_at<=? AND r.style_code IS NOT NULL
+          AND json_valid(r.product_json) AND (r.in_stock OR q.url IS NOT NULL OR p.sent IS NOT NULL)
+          AND (q.url IS NOT NULL OR p.sent IS NOT NULL OR i.profitable OR
+            r.name LIKE '%shoe%' OR r.name LIKE '%sneaker%' OR r.name LIKE '%boot%'
+            OR r.name LIKE '%slides%' OR r.name LIKE '%trainer%' OR r.name LIKE '%sandal%'
+            OR EXISTS (SELECT 1 FROM inventory_sizes z WHERE z.retailer=i.retailer
+                        AND z.url=i.url AND z.system='EU' AND z.label GLOB '[2-5][0-9]*'))
+        ORDER BY (q.requested_at IS NOT NULL) DESC, i.profitable DESC,
+                 (p.sent IS NOT NULL) DESC, p.sent DESC, matched DESC, r.on_sale DESC,
+                 coalesce(i.stock_checked_at,''), i.url""", (now(),)).fetchall()
+    valid = [r for r in rows if r['sku'] and URL.fullmatch(r['url'])]
+    if len(valid) > PER_BATCH and not valid[PER_BATCH-1]['requested_at']:
+        cold = min(valid[PER_BATCH-1:], key=lambda r: (r['stock_checked_at'] or '', r['url']))
+        valid = valid[:PER_BATCH-1] + [cold]
+    return [dict(url=r['url'], sku=r['sku']) for r in valid[:PER_BATCH]]
+
+
+def lease(db, cfg):
+    rc = cfg.retailers.get(SHOP)
+    if (not rc or not rc.enabled or rc.mode != 'live' or cfg.execution_country != 'EE'
+            or not cfg.inventory.enabled):
+        return {'wait': 600}
+    stamp = time.time()
+    host = json.loads(db.kv_get('retailer:host:'+HOST) or '{}')
+    delay = max(6, rc.request_delay_seconds, host.get('delay', 0))
+    due = max(host.get('until', 0), host.get('last', 0) + delay)
+    if due > stamp:
+        # Reserve the next allowed turn shortly before the deadline. The
+        # browser and HTTP scraper must not both probe after a refusal.
+        if due - stamp < 600:
+            db.kv_set(OWNER, str(due + 180))
+        return {'wait': math.ceil(due-stamp) + 2, 'until': due}
+    job = json.loads(db.kv_get(JOB) or '{}')
+    if job.get('expires', 0) > stamp:
+        return {'wait': math.ceil(job['expires']-stamp)+1}
+    inbox = json.loads(db.kv_get(INBOX) or '[]')
+    if inbox:
+        if any(fresh(r['at']) for r in inbox):
+            return {'wait': 30}
+        db.kv_set(INBOX, '[]')
+    items = targets(db)
+    if not items:
+        return {'wait': 180}
+    with db.conn:
+        db.conn.execute('BEGIN IMMEDIATE')
+        # Re-read after selection, before handing out a unique batch.
+        other = json.loads(db.kv_get(JOB) or '{}')
+        if (other.get('expires', 0) > stamp or db.retailer_host_cooldown(HOST) > stamp
+                or json.loads(db.kv_get(INBOX) or '[]')):
+            return {'wait': 30}
+        job = dict(id=secrets.token_hex(12), start=time.time(), expires=time.time()+WINDOW,
+                   delay=delay, items=items)
+        _set(db, OWNER, stamp+420)
+        _set(db, JOB, job)
+    return job
+
+
+def valid_branches(names):
+    return (isinstance(names, list) and 1 <= len(names) <= 80 and all(
+        isinstance(n, str) and re.fullmatch(r"(Sportland|Outlet|Kuressaare) [\w .’'()-]{1,70}", n)
+        for n in names) and len(set(names)) == len(names))
+
+
+def valid_row(row, expected):
+    if not isinstance(row, dict) or not fresh(row.get('at')):
+        return False
+    prices = row.get('prices')
+    branches = row.get('branches')
+    grid = row.get('grid')
+    unavailable = row.get('unavailable')
+    if not (row.get('sku') == expected['sku'] and row.get('url') == expected['url']
+            and URL.fullmatch(row['url']) and isinstance(prices, dict)
+            and isinstance(branches, dict) and isinstance(grid, list)
+            and isinstance(unavailable, list) and 1 <= len(grid) <= 40
+            and len(unavailable) <= 40 and all(isinstance(s, str) and SIZE.fullmatch(s)
+                                              for s in grid+unavailable)
+            and len(set(grid+unavailable)) == len(grid)+len(unavailable)
+            and set(grid) == set(prices) == set(branches)):
+        return False
+    return all(type(v) in (float, int) and 0 < v <= 10000 and round(v, 2) == v
+               for v in prices.values()) and all(valid_branches(v) for v in branches.values())
+
+
+def submit(db, data):
+    stamp = time.time()
+    with db.conn:
+        db.conn.execute('BEGIN IMMEDIATE')
+        job = json.loads(db.kv_get(JOB) or '{}')
+        if not job or data.get('id') != job['id'] or stamp >= job['expires']:
+            return {'expired': True}
+        expected = {r['url']: r for r in job['items']}
+        rows = data.get('rows', [])
+        if len(rows) > len(expected) or len({r['url'] for r in rows}) != len(rows):
+            raise ValueError('Invalid browser batch')
+        for row in rows:
+            target = expected.get(row['url'])
+            if not target or not valid_row(row, target) or row['at'] < job['start'] - 3:
+                raise ValueError('Unverified browser result')
+        _set(db, JOB, {})
+        pause = data.get('pause', 0)
+        if pause:
+            if not isinstance(pause, int) or pause < 0:
+                raise ValueError('Invalid pause')
+            key = 'retailer:host:'+HOST
+            host = json.loads(db.kv_get(key) or '{}')
+            status = data.get('status')
+            floor = 3600 if status in (401, 403, 429) else 120
+            host['until'] = max(host.get('until', 0), stamp + max(pause, floor))
+            _set(db, key, host)
+            if status in (401, 403, 429):
+                _set(db, 'sportland:last_refusal', dict(status=status, resource='browser',
+                     checked_at=stamp, retry_at=host['until']))
+            rows = []
+        if not pause and db.retailer_host_cooldown(HOST) <= stamp:
+            missing = (set(data.get('missing', [])) & expected.keys()) - {r['url'] for r in rows}
+            for url in missing:
+                # A missing listing is unknown. Defer it without retiring stock or its recheck.
+                db.conn.execute("""UPDATE inventory_state SET next_stock_at=max(next_stock_at,?),
+                     stock_error='Pickup page unavailable. Stock unknown.'
+                     WHERE retailer='sportland' AND url=?""", (later(6*3600), url))
+            _set(db, INBOX, rows)
+        else:
+            rows = []
+        summary = dict(at=now(), accepted=len(rows), planned=len(expected), pause=pause,
+                       missing=len(data.get('missing', [])))
+        _set(db, LAST, summary)
+    return summary
+
+
+def receive(store, cfg):
+    """Return one verified observation. Never trust a catalog row on its own."""
+    db = store.db
+    rows = json.loads(db.kv_get(INBOX) or '[]')
+    while rows:
+        row = rows.pop(0)
+        p = store.product(SHOP, row['url'])
+        if (not p or p.retailer != SHOP or p.country_code != 'EE' or not p.style_code
+                or not valid_row(row, dict(url=p.url, sku=p.retailer_sku))):
+            db.kv_set(INBOX, json.dumps(rows))
+            continue
+        state = store.state(SHOP, p.url)
+        checked = datetime.fromtimestamp(row['at'], timezone.utc)
+        if not state or (state['stock_checked_at'] and
+                datetime.fromisoformat(state['stock_checked_at']) > checked):
+            db.kv_set(INBOX, json.dumps(rows))
+            continue
+        # Every positive size has its own price and one or more pickup locations.
+        # Never turn an omitted historical size into a sellout.
+        p.sizes = [RetailSize(label=s, system='EU', in_stock=True,
+                   price=row['prices'][s], currency='EUR') for s in row['grid']]
+        p.sizes.extend(RetailSize(label=s, system='EU', in_stock=False) for s in row['unavailable'])
+        p.price, p.currency = min(row['prices'].values()), 'EUR'
+        p.in_stock = p.price_verified = p.pickup_available = True
+        p.on_sale, p.list_price = False, None
+        p.size_stock_unverified, p.units_by_size, p.stock_note = False, {}, None
+        p.scraped_at = checked
+        if not valid_price(p, cfg):
+            db.kv_set(INBOX, json.dumps(rows))
+            continue
+        wait = background_stock_wait(p, cfg, db)
+        store.detail(p, wait, source='browser_pickup')
+        db.kv_set(INBOX, json.dumps(rows))
+        for key, value in [('scan_status:sportland', 'partial'),
+                           ('scan_error:sportland', 'Browser pickup checks active. Full catalog paused.'),
+                           ('inventory:stock_progress:sportland', json.dumps(dict(
+                               at=now(), sku=p.style_code, source='browser_pickup', confirmed=1)))]:
+            db.kv_set(key, value)
+        db.kv_set('sportland:browser:verified', json.dumps(row))
+        return p, row
+    return None
+
+
+def main():
+    cfg = load_config()
+    with closing(Database.open_worker(cfg.db_file)) as db:
+        if sys.argv[1:] == ['lease']:
+            result = lease(db, cfg)
+        elif len(sys.argv) == 3 and sys.argv[1] == 'submit':
+            body = zlib.decompress(base64.urlsafe_b64decode(sys.argv[2]))
+            result = submit(db, json.loads(body))
+        else:
+            raise SystemExit('Expected lease or submit')
+        print('PICKUP_RESULT ' + json.dumps(result, separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    main()
