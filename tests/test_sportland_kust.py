@@ -105,3 +105,27 @@ def test_refusal_retains_cursor_and_host_isolation():
         assert db.conn.execute('SELECT count(*) FROM retail_products').fetchone()[0]==0
     finally:
         db.close()
+
+
+def test_catalog_dashboard_is_read_only_and_escaped():
+    from arb.sportland_prices import prices, render
+    db=Database(':memory:')
+    try:
+        feed.prepare(db)
+        assert not prices(db.conn,{})['items']
+        state=feed.batch({},feed.parse(HOME),None,1000)
+        feed.save(db,feed.parse(HOME.replace("Jordan","Jordan &lt;mark&gt;")),{},state)
+        state['last']=feed.now()
+        db.kv_set(feed.STATE,json.dumps(state))
+        for view in ['all','sale','new','stock']:
+            result=prices(db.conn,{'view':[view]})
+            assert result['total']==1 and result['state']['loaded']==1
+            body=render(result).decode()
+            assert '€70.00' in body and '−30%' in body and 'Jordan &lt;mark&gt;' in body
+        assert prices(db.conn,{'view':['drops']})['total']==0
+        assert prices(db.conn,{'q':["%"]})["total"]==0
+        assert b'<script>' not in render(prices(db.conn,{'q':['<script>']}))
+        db.conn.execute("UPDATE sportland_kust SET observed='2000-01-01'")
+        assert prices(db.conn,{})['total']==0
+    finally:
+        db.close()

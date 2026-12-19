@@ -117,7 +117,7 @@ class ShopPage(HTMLParser):
             c["title"].append(data)
         elif "product-card-shop-name" in keys:
             c["seller"].append(data)
-        elif "product-card-shop-price" in keys and "€" in data:
+        elif "product-card-shop-price" in keys:
             c["prices"].append(money(data))
         if "price may have changed" in data.lower() or "outdated" in data.lower():
             c["stale"] = True

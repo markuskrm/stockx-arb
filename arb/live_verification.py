@@ -55,11 +55,18 @@ def audit_baseline(conn,baseline,at=None):
 def dashboard_probe(port,username,password):
     auth='Basic '+base64.b64encode((username+':'+password).encode()).decode()
     result={}
-    for path in ('/api/runtime','/api/stats','/api/inventory?limit=1'):
+    for path in ('/api/runtime','/api/stats','/api/inventory?limit=1','/sportland'):
         conn=http.client.HTTPConnection('127.0.0.1',port,timeout=30)
         try:
             conn.request('GET',path,headers={'Authorization':auth})
-            response=conn.getresponse();body=json.loads(response.read())
+            response=conn.getresponse()
+            if path=='/sportland':
+                markup=response.read()
+                result[path]={'http_status':response.status,
+                              'valid':response.status==200 and b'Sportland Estonia' in markup and b'<table>' in markup,
+                              'rows':markup.count(b'<tr><td><a ')}
+                continue
+            body=json.loads(response.read())
             valid=response.status==200 and not body.get('error')
             if path=='/api/stats':valid=valid and all(key in body for key in ('scanner','coverage','alerts'))
             if path.startswith('/api/inventory'):valid=valid and isinstance(body.get('summary'),list)

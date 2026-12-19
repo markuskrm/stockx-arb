@@ -19,3 +19,11 @@ Each selected size in **Vaata saadavust** must match the grid and the current EU
 Search Railway logs for “Sportland hosted Firefox” to check startup, “Sportland browser receipt” for accepted observations and “Sportland browser” for market results and delivered alerts. A partial catalog status is expected while only pickup checks are running. Technical messages stay in logs. The last job, browser observation, pricing result and refusal are in the scanner database under the sportland:browser and sportland:last_refusal keys.
 
 Setting ARB_HOSTED_PICKUP to 0 in Railway disables this scheduler on the next deployment. An active retailer refusal remains in force.
+
+## Independent catalog observations
+
+The hosted inventory process reads Kust's public Sportland shop and its linked categories. The authenticated dashboard at /sportland lists advertised prices, product-level availability and discounts. The companion JSON view is at /api/sportland. The reader uses no search, sort, price filter, API or outbound redirect routes. It respects provider robots policies, pacing and backoff. Set ARB_SPORTLAND_KUST=0 to stop this source on the next deployment.
+
+The shop page is checked every 15 minutes. Category sweeps start every four hours when the previous pass is finished. A saved cursor survives restarts. Kust can group products, omit listings or lag behind the shop. Read times describe when the scanner saw each listing. They do not establish when the merchant last updated a price. The dashboard hides observations after eight hours. "New" follows the site's featured arrivals for 48 hours.
+
+The sportland_kust table is separate from retail_products and inventory_sizes. A unique full-title match can prioritize a URL in sportland_sweep for verification. A Kust observation cannot establish an exact color, size or branch, refresh inventory, change a stock-loss state, spend market credits or trigger a Discord alert. Direct checks and the normal marketplace and notification rules still apply. The logs show aggregate progress under Sportland Kust report.

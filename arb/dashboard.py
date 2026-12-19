@@ -508,7 +508,7 @@ async function tick(){
         (s.require_live_bid?"sell-now only (live bid)":"best of bid/ask")+
         ` · fees ${(s.transaction_fee_pct*100).toFixed(1)}%+${(s.processing_fee_pct*100).toFixed(0)}% · ship €${s.shipping_eur}`)}
  </div>`;
- h+=`<h2><a href="/ghost">Ghost simulation →</a> &nbsp; <a href="/sourcing">Find pairs to source →</a> &nbsp; <a href="/inventory">Open pickup stock list →</a></h2>`;
+ h+=`<h2><a href="/ghost">Ghost simulation →</a> &nbsp; <a href="/sourcing">Find pairs to source →</a> &nbsp; <a href="/inventory">Open pickup stock list →</a> &nbsp; <a href="/sportland">Sportland prices →</a></h2>`;
  if(usage.by_worker?.length){
   h+=`<details><summary>Packet use in the last 24 hours · ${fmt(usage.unusable_credits)} credits on unusable responses</summary>
    ${limits?.sweep_hold ? `<p>Earlier clearance sweep · ${fmt(limits.sweep_hold)} credits held until ${esc(limits.sweep_hold_until.slice(0,16).replace("T"," "))} UTC</p>` : ""}
@@ -705,6 +705,14 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 except FileNotFoundError:
                     body = b'{}'
                 self._send(body, 'application/json')
+            elif urlsplit(self.path).path in ('/sportland','/api/sportland'):
+                from .sportland_prices import prices, render
+                with closing(_connect_ro(cfg.db_file)) as reader:
+                    result = prices(reader, parse_qs(urlsplit(self.path).query))
+                if urlsplit(self.path).path == '/sportland':
+                    self._send(render(result), 'text/html; charset=utf-8')
+                else:
+                    self._send(json.dumps(result).encode(), 'application/json')
             elif urlsplit(self.path).path == '/api/inventory':
                 try:
                     body = json.dumps(collect_inventory(cfg, parse_qs(urlsplit(self.path).query))).encode()
