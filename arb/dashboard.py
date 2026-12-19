@@ -18,7 +18,6 @@ import logging
 import sqlite3
 import statistics
 import time
-from collections import deque
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +34,7 @@ STALE_AFTER_S = 180        # no log activity for this long => scanner looks down
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -79,13 +78,21 @@ def collect_inventory(cfg, params):
     offset = max(0, int(params.get('offset', ['0'])[0]))
     search = params.get('q', [''])[0][:200]
     with closing(_connect_ro(cfg.db_file)) as conn:
-        rows = conn.execute("""SELECT r.*,s.product_key,s.stock_checked_at,s.stock_error,
-            s.bid_checked_at,s.bid_error,s.goat_status,s.catalog_seen_at
-            FROM inventory_state s JOIN retail_products r ON r.retailer=s.retailer AND r.url=s.url
+        # Avoid joining every large product payload when paging without search.
+        search_clause = """AND EXISTS (SELECT 1 FROM retail_products r WHERE
+            r.retailer=s.retailer AND r.url=s.url AND (r.name LIKE ? OR r.style_code LIKE ?))""" if search else ""
+        search_args = ('%'+search+'%', '%'+search+'%') if search else ()
+        rows = conn.execute(f"""WITH page AS (
+            SELECT s.* FROM inventory_state s
             WHERE s.retailer IN (SELECT value FROM json_each(?)) AND (?='' OR s.retailer=?)
-            AND (?='' OR r.name LIKE ? OR r.style_code LIKE ?)
-            ORDER BY s.product_key,s.retailer,r.url LIMIT ? OFFSET ?""",
-            (json.dumps(scope), retailer, retailer, search, '%'+search+'%', '%'+search+'%', limit, offset))
+            {search_clause}
+            ORDER BY s.product_key,s.retailer,s.url LIMIT ? OFFSET ?)
+            SELECT r.retailer,r.url,r.name,r.style_code,r.price,r.currency,r.in_stock,
+                s.product_key,s.stock_checked_at,s.stock_error,s.bid_checked_at,s.bid_error,
+                s.goat_status,s.catalog_seen_at
+            FROM page s JOIN retail_products r USING(retailer,url)
+            ORDER BY s.product_key,s.retailer,s.url""",
+            (json.dumps(scope), retailer, retailer, *search_args, limit, offset))
         items = []
         for row in rows:
             item = {key: row[key] for key in ('retailer','url','name','style_code','price','currency',
@@ -113,6 +120,55 @@ def collect_inventory(cfg, params):
                 'packet': usage_summary(conn), 'goat_enabled': cfg.goat.enabled,
                 'items': items, 'overlaps': overlaps,
                 'offset': offset, 'limit': limit, 'next_offset': offset+len(items) if len(items)==limit else None}
+
+
+def _retailer_status(cfg, conn, kv):
+    retailers = []
+    for name, rc in cfg.retailers.items():
+        row = conn.execute(
+            "SELECT * FROM scan_log WHERE retailer=? ORDER BY started_at DESC LIMIT 1",
+            (name,)).fetchone()
+        age = _age(row["started_at"]) if row else None
+        interval_s = rc.scan_interval_minutes * 60
+        started, finished = kv(f"scan_started:{name}"), kv(f"scan_finished:{name}")
+        # a scan is in flight when it started more recently than the last finish
+        scanning = bool(rc.enabled and started and (not finished or started > finished))
+        retailers.append({
+            "name": name,
+            "enabled": rc.enabled,
+            "interval_min": rc.scan_interval_minutes,
+            "scanning": scanning,
+            "scanning_for_s": round(_age(started) or 0) if scanning else None,
+            "last_scan_age_s": round(age) if age is not None else None,
+            "overdue": bool(rc.enabled and not scanning and age is not None
+                            and age > interval_s * 2),
+            "products_seen": row["products_seen"] if row else None,
+            "candidates": row["candidates"] if row else None,
+            "opportunities": row["opportunities"] if row else None,
+            "alerts_sent": row["alerts_sent"] if row else None,
+            "consecutive_failures": int(kv(f"consecutive_failures:{name}") or 0),
+            "last_status": kv(f"scan_status:{name}"),
+            "last_error": kv(f"scan_error:{name}"),
+        })
+    return sorted(retailers, key=lambda r: (not r["enabled"], r["name"]))
+
+
+def monitor_stats(cfg):
+    """The scheduled monitor only needs these live, indexed fields."""
+    now = datetime.now(timezone.utc)
+    with closing(_connect_ro(cfg.db_file)) as conn:
+        def kv(key):
+            row = conn.execute("SELECT v FROM kv WHERE k=?", (key,)).fetchone()
+            return row[0] if row else None
+
+        cutoff = (now - timedelta(minutes=cfg.stockx.market_refresh_minutes)).isoformat()
+        fresh = conn.execute("SELECT count(*) FROM market_snapshots WHERE fetched_at>=?", (cutoff,)).fetchone()[0]
+        used = conn.execute("SELECT count(*) FROM api_requests WHERE ts>=?",
+                            ((now - timedelta(hours=24)).isoformat(),)).fetchone()[0]
+        return dict(generated_at=now.isoformat(), retailers=_retailer_status(cfg, conn, kv),
+                    market=dict(fresh=fresh), api=dict(used_24h=used, budget=cfg.stockx.daily_request_budget),
+                    goat=dict(enabled=cfg.goat.enabled, last_success_at=kv("packet:last_price_success_at"),
+                              usage=dict(provider_pause_until=kv("packet:provider_pause_until"))))
 
 
 def _collect_stats(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -264,34 +320,7 @@ def _collect_stats(cfg: AppConfig, conn: sqlite3.Connection) -> dict[str, Any]:
     out['goat']['last_success_at'] = kv('packet:last_price_success_at')
 
     # --- per-retailer status ------------------------------------------------
-    retailers = []
-    for name, rc in cfg.retailers.items():
-        row = conn.execute(
-            "SELECT * FROM scan_log WHERE retailer=? ORDER BY started_at DESC LIMIT 1",
-            (name,)).fetchone()
-        age = _age(row["started_at"]) if row else None
-        interval_s = rc.scan_interval_minutes * 60
-        started, finished = kv(f"scan_started:{name}"), kv(f"scan_finished:{name}")
-        # a scan is in flight when it started more recently than the last finish
-        scanning = bool(rc.enabled and started and (not finished or started > finished))
-        retailers.append({
-            "name": name,
-            "enabled": rc.enabled,
-            "interval_min": rc.scan_interval_minutes,
-            "scanning": scanning,
-            "scanning_for_s": round(_age(started) or 0) if scanning else None,
-            "last_scan_age_s": round(age) if age is not None else None,
-            "overdue": bool(rc.enabled and not scanning and age is not None
-                            and age > interval_s * 2),
-            "products_seen": row["products_seen"] if row else None,
-            "candidates": row["candidates"] if row else None,
-            "opportunities": row["opportunities"] if row else None,
-            "alerts_sent": row["alerts_sent"] if row else None,
-            "consecutive_failures": int(kv(f"consecutive_failures:{name}") or 0),
-            "last_status": kv(f"scan_status:{name}"),
-            "last_error": kv(f"scan_error:{name}"),
-        })
-    out["retailers"] = sorted(retailers, key=lambda r: (not r["enabled"], r["name"]))
+    out["retailers"] = retailers = _retailer_status(cfg, conn, kv)
     unhealthy = [r for r in retailers if r["enabled"]
                  and r["last_status"] in {"failed", "blocked", "partial", "empty"}]
     out["scanner"]["degraded"] = bool(unhealthy)
@@ -366,8 +395,9 @@ def _tail(path: Path, n: int) -> list[str]:
     if not path.exists():
         return []
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            return [l.rstrip() for l in deque(f, maxlen=n)]
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 128 * 1024))
+            return f.read().decode("utf-8", errors="replace").splitlines()[-n:]
     except OSError:
         return []
 
@@ -684,7 +714,13 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                 self._send(body, 'application/json')
             elif self.path.startswith("/api/stats"):
                 try:
-                    body = json.dumps(collect_stats(cfg), default=str).encode()
+                    if self.headers.get("Authorization", "").startswith("Bearer ") and username:
+                        body = json.dumps(monitor_stats(cfg)).encode()
+                    else:
+                        body = json.dumps(collect_stats(cfg), default=str).encode()
+                except sqlite3.Error:
+                    self.send_error(503, "Scanner database unavailable")
+                    return
                 except Exception as e:         # never take the page down
                     body = json.dumps({"error": str(e)}).encode()
                 self._send(body, "application/json")

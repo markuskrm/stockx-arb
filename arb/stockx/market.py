@@ -67,7 +67,7 @@ class StockXOfficialProvider(MarketDataProvider):
             if md.lowest_ask is None and md.highest_bid is None:
                 nulls += 1
             out[variant_id] = md
-            self.db.put_market_data(product_id, md)
+        self.db.put_market_batch(product_id, out.values())
         if nulls:
             log.info("market data for %s: %d/%d variants had null ask AND bid",
                      product_id, nulls, len(rows))

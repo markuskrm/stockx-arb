@@ -70,7 +70,7 @@ class PoliteFetcher:
         self.base_delay_s = base_delay_s
         self.db = db
         self._http = httpx.AsyncClient(
-            timeout=30, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+            timeout=httpx.Timeout(30, connect=12), follow_redirects=True, headers={"User-Agent": USER_AGENT})
         self._robots: dict[str, Optional[urllib.robotparser.RobotFileParser]] = {}
         self._consecutive_failures: dict[str, int] = {}
         self._given_up: set[str] = set()
@@ -113,6 +113,13 @@ class PoliteFetcher:
         """RobotFileParser for host; None means 'everything disallowed'."""
         if host in self._robots:
             return self._robots[host]
+        # Stock, catalog and bid workers create separate short-lived clients.
+        # Reuse only successful policy reads for the same scanner connection.
+        policies = getattr(self.db, 'robots_cache', None)
+        if policies is not None:
+            saved = policies.get(host)
+            if saved and time.monotonic() - saved[0] < 300:
+                return saved[1]
         rp = urllib.robotparser.RobotFileParser()
         try:
             resp = await self._request(f"https://{host}/robots.txt", host, None)
@@ -130,17 +137,26 @@ class PoliteFetcher:
                 rp.parse([])
             elif resp.status_code >= 400:
                 self._note_failure(host, f"robots HTTP {resp.status_code}")
+                self._given_up.add(host)
+                self._cooldown(host, 120)
                 self._robots[host] = None
                 return None
             else:
                 rp.parse(resp.text.splitlines())
         except httpx.HTTPError as e:
             self._note_failure(host, "robots unreachable")
+            # A network failure on robots is a host failure. Do not copy it
+            # onto every product in this batch or keep reusing this session.
+            self._given_up.add(host)
+            self._cooldown(host, 120)
             log.warning("%s robots.txt unreachable (%s) — treating as disallow-all",
-                        host, e)
+                        host, type(e).__name__)
             self._robots[host] = None
             return None
-        self._robots[host] = rp
+        if policies is not None:
+            policies[host] = time.monotonic(), rp
+        else:
+            self._robots[host] = rp
         return rp
 
     async def _wait_turn(self, host: str, rp) -> bool:
@@ -229,8 +245,8 @@ class PoliteFetcher:
             if len(self.last_status) > 512:
                 self.last_status.pop(next(iter(self.last_status)))
         except httpx.HTTPError as e:
-            log.warning("request failed for %s: %s", url, e)
-            self._note_failure(host, str(e)[:60])
+            log.warning("request failed for %s: %s", url, type(e).__name__)
+            self._note_failure(host, type(e).__name__)
             return None
         if resp.status_code == 403:
             self._refused(host, resp)

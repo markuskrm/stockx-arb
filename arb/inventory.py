@@ -7,7 +7,10 @@ import logging
 import re
 import sqlite3
 import time
+from collections import deque
+from contextlib import closing
 from datetime import datetime, timezone
+from weakref import WeakValueDictionary
 
 from .goat.market import GoatMarket
 from .goat.operations import packet_job
@@ -51,7 +54,7 @@ class ScraperPool:
 class CoalescingProvider:
     """Concurrent stores share a just-completed StockX product read."""
     def __init__(self, provider):
-        self.provider, self.locks, self.recent = provider, {}, {}
+        self.provider, self.locks, self.recent = provider, WeakValueDictionary(), {}
 
     async def get_market_data(self, product_id):
         async with self.locks.setdefault(product_id, asyncio.Lock()):
@@ -60,8 +63,12 @@ class CoalescingProvider:
                 return cached[1]
             result = await self.provider.get_market_data(product_id)
             if result:
-                self.recent[product_id] = time.monotonic(), result
-                if len(self.recent) > 2048:
+                # The sharing window lasts one second. Thousands of expired
+                # variant books used to stay resident for hours.
+                stamp = time.monotonic()
+                self.recent = {k: v for k, v in self.recent.items() if stamp - v[0] < 1}
+                self.recent[product_id] = stamp, result
+                if len(self.recent) > 32:
                     self.recent.pop(next(iter(self.recent)))
             return result
 
@@ -206,6 +213,7 @@ async def sync_catalog(name, cfg, store, scraper=None):
             count += 1
             if count % 25 == 0:
                 db.kv_set('scanner_heartbeat', now())
+                await asyncio.sleep(0)
         failures = getattr(scraper.fetcher, 'failures', [])
         status = ('partial' if count else 'blocked') if failures else ('success' if count else 'empty')
         db.kv_set(f'scan_status:{name}', status)
@@ -254,7 +262,9 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
         try:
             async for old, confirmed in detail_results(scraper, products):
                 attempted += 1
-                if confirmed is None and host_wait(store, name):
+                refused = getattr(getattr(scraper, 'fetcher', None), '_given_up', None)
+                if confirmed is None and (host_wait(store, name) or
+                        isinstance(refused, set) and HOSTS[name] in refused):
                     break  # host refusal is not a failed check of every queued item
                 try:
                     if (confirmed is None or not confirmed.price_verified
@@ -300,6 +310,27 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
             await scraper.close()
 
 
+class BidQueue:
+    """Amortize large queue sorts. A queued URL is never itself price or stock evidence."""
+    def __init__(self, store):
+        self.store = store
+        self.batches = {}
+
+    def take(self, name, pilot_keys, fair, wait_for_stock):
+        key = name, fair
+        expiry, urls = self.batches.get(key, (0, ()))
+        while urls and time.monotonic() < expiry:
+            row = self.store.due_listing(name, urls.popleft(), wait_for_stock)
+            if row:
+                return row
+        rows = self.store.due_bids(name, 32, preferred_keys=pilot_keys,
+                                   fair=fair, wait_for_stock=wait_for_stock)
+        # Preserve immediate reprioritization for small queues.
+        if len(rows) == 32:
+            self.batches[key] = time.monotonic() + 5, deque(r['url'] for r in rows[1:])
+        return rows[0] if rows else None
+
+
 @packet_job("Live inventory")
 async def price_inventory(cfg, store, resolver, provider, goat, notifier, names,
                           *, once=False, dry_run=False):
@@ -316,7 +347,10 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
     from .scanner import (_cheap_screen, _evaluate_product, _maybe_alert, ScanStats)
     cursor = 0
     selections = 0
+    queue = BidQueue(store)
     processed, market_calls = 0, 0
+    delivered = profitable_count = pending_count = 0
+    last_summary = time.monotonic()
     while True:
         did_work = False
         pilot = goat.operations.pilot() if goat is not None else {}
@@ -328,12 +362,11 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             # One listing per store per round keeps a large catalog from starving others.
             # Four priority turns, then one oldest-assessment turn independent
             # of sample membership, profitability and ongoing stock churn.
-            items = store.due_bids(name, 1, preferred_keys=pilot_keys,
-                                   fair=selections % 5 == 4)
-            if not items:
+            item = queue.take(name, pilot_keys, selections % 5 == 4,
+                              goat is not None and goat.active)
+            if item is None:
                 continue
             did_work = True
-            item = items[0]
             selections += 1
             try:
                 product = apply_policy(store.product(name, item['url']), cfg)
@@ -364,7 +397,7 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 # Do not spend market credits on a shop page that cannot establish stock.
                 checked_at = item['stock_checked_at']
                 stock_fresh = (checked_at and not item['stock_error'] and
-                    (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
+                    0 <= (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
                     < cfg.inventory.stock_refresh_minutes*60 and item['stock_hash'] == digest(product))
                 goat_allowed = goat is not None and goat.operations.allowed([code_for(product)])
                 no_goat_match = cached_goat_absence(product, cfg, store.db) if goat_allowed else False
@@ -439,6 +472,14 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 'alerts_sent': stats.alerts_sent, 'error': error,
                 'elapsed_seconds': round(time.monotonic()-started, 3)}))
             processed += 1
+            delivered += stats.alerts_sent
+            profitable_count += int(profitable)
+            pending_count += int(status == 'stock_pending')
+            if stats.alerts_sent or time.monotonic() - last_summary >= 300:
+                log.info('Live pricing %s: %d profitable listings, %d waiting for stock, %d alerts delivered',
+                         ','.join(names), profitable_count, pending_count, delivered)
+                delivered = profitable_count = pending_count = 0
+                last_summary = time.monotonic()
             await asyncio.sleep(0)
             if processed >= cfg.inventory.market_batch:
                 # An explicit bounded batch, with the same global daily budget
@@ -462,6 +503,7 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
              and (retailer_filter is None or n == retailer_filter)]
     if not names:
         raise ValueError('No supported pickup retailers enabled')
+    db.robots_cache = {}
     store = InventoryStore(db)
     store.seed(names)
     if not dry_run:
@@ -528,12 +570,26 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         finally:
             await pool.close()
 
+    source = db.conn.execute('PRAGMA database_list').fetchone()[2]
+
+    def summary_from_disk():
+        from pathlib import Path
+        with closing(sqlite3.connect(Path(source).as_uri() + '?mode=ro', uri=True)) as reader:
+            reader.row_factory = sqlite3.Row
+            return inventory_summary(reader)
+
     async def health():
+        next_prune = 0
         while True:
             try:
-                db.kv_set('inventory:progress', json.dumps(inventory_summary(db.conn)))
+                summary = (await asyncio.to_thread(summary_from_disk) if source
+                           else inventory_summary(db.conn))
+                db.kv_set('inventory:progress', json.dumps(summary))
                 db.kv_set('inventory:worker_heartbeat', now())
-                store.prune(cfg.retention.scan_log_days)
+                db.prune_diagnostics_batch(cfg.retention.market_history_days, cfg.retention.scan_log_days)
+                if time.monotonic() >= next_prune:
+                    store.prune(cfg.retention.scan_log_days)
+                    next_prune = time.monotonic() + 600
             except sqlite3.OperationalError as error:
                 if not retry_contention(error, "health"):
                     raise

@@ -326,10 +326,13 @@ async def _evaluate_product(product: Product, cfg: AppConfig, db: Database,
     # remember how close this got (on either venue), so the next re-check is
     # scheduled sensibly
     combined = max(best, goat_best)
-    db.put_watch(sx_product.product_id,
-                 None if combined == float("-inf") else combined,
-                 product.retailer, product.url,
-                 min((m.fetched_at.isoformat() for m in fresh.values()), default=None))
+    # A deferred stock check has no new market evidence. Preserve the last
+    # real quote as a scheduling hint without extending its expiry.
+    if not stockx_unavailable or goat_live:
+        db.put_watch(sx_product.product_id,
+                     None if combined == float("-inf") else combined,
+                     product.retailer, product.url,
+                     min((m.fetched_at.isoformat() for m in fresh.values()), default=None))
 
     # An alert must never rest on a stale bid. If cached data says this looks
     # profitable, confirm against live market data before going any further —

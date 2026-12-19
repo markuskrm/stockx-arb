@@ -438,7 +438,7 @@ async def _cmd_report(args) -> int:
 
     cfg = load_config(args.config)
     # read-only: the scanner may be mid-write, and we must never block it
-    ro = sqlite3.connect(f"file:{cfg.db_file}?mode=ro", uri=True, timeout=30)
+    ro = sqlite3.connect(cfg.db_file.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
     ro.row_factory = sqlite3.Row
     rows = ro.execute("SELECT key, last_alerted, payload_json "
                       "FROM opportunities").fetchall()

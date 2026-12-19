@@ -185,6 +185,15 @@ def _now() -> str:
 
 
 class Database:
+    @classmethod
+    def open_worker(cls, path: Path):
+        """Join an existing scanner DB without re-running migrations or taking a writer lock."""
+        db = cls.__new__(cls)
+        db.conn = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=rw', uri=True, timeout=20)
+        db.conn.row_factory = sqlite3.Row
+        db._alert_locks = WeakValueDictionary()
+        return db
+
     def __init__(self, path: Path | str):
         self.conn = sqlite3.connect(str(path))
         self.conn.row_factory = sqlite3.Row
@@ -240,6 +249,13 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_market_history_time ON market_history(fetched_at);
             CREATE INDEX IF NOT EXISTS idx_scan_time ON scan_log(started_at);
             CREATE INDEX IF NOT EXISTS idx_retail_style ON retail_products(style_code, retailer);
+            CREATE INDEX IF NOT EXISTS idx_stockx_coverage ON stockx_products(cache_key COLLATE NOCASE,found);
+            CREATE INDEX IF NOT EXISTS idx_retail_stock_summary ON retail_products(retailer,url,in_stock);
+            CREATE INDEX IF NOT EXISTS idx_watch_upside ON retail_watch(retailer,url,checked_at)
+                WHERE best_profit>0;
+            CREATE INDEX IF NOT EXISTS idx_active_alert_url ON opportunities(
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.retail.url') END)
+                WHERE was_in_stock=1;
             CREATE INDEX IF NOT EXISTS idx_snapshot_time ON market_snapshots(fetched_at);
             CREATE INDEX IF NOT EXISTS idx_review_open ON review_queue(resolved, url, reason);
             CREATE INDEX IF NOT EXISTS idx_resolution_product ON stockx_products(
@@ -261,6 +277,20 @@ class Database:
             lock = asyncio.Lock()
             self._alert_locks[key] = lock
         return lock
+
+    def prune_diagnostics_batch(self, market_days: int, scan_days: int, limit: int = 1000):
+        """Bound each inventory-loop cleanup by row count. Never lock a writer for an empty sweep."""
+        if min(market_days, scan_days, limit) < 1:
+            raise ValueError("Invalid history retention or batch size")
+        now = datetime.now(timezone.utc)
+        for table, column, days in (('market_history', 'fetched_at', market_days),
+                                    ('scan_log', 'started_at', scan_days)):
+            before = (now - timedelta(days=days)).isoformat()
+            if self.conn.execute(f"SELECT 1 FROM {table} WHERE {column}<? LIMIT 1", (before,)).fetchone():
+                with self.conn:
+                    self.conn.execute(f"""DELETE FROM {table} WHERE rowid IN
+                        (SELECT rowid FROM {table} WHERE {column}<? ORDER BY {column} LIMIT ?)""",
+                        (before, limit))
 
     def prune_history(self, market_days: int, scan_days: int) -> None:
         """Bound diagnostic history. Sales, alerts and current state are retained."""
@@ -561,14 +591,20 @@ class Database:
         return MarketData.model_validate_json(row["data_json"])
 
     def put_market_data(self, product_id: str, md: MarketData) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO market_snapshots VALUES (?,?,?,?)",
-            (md.variant_id, product_id, md.fetched_at.isoformat(), md.model_dump_json()))
-        self.conn.execute(
-            "INSERT INTO market_history (variant_id, fetched_at, lowest_ask, highest_bid) "
-            "VALUES (?,?,?,?)",
-            (md.variant_id, md.fetched_at.isoformat(), md.lowest_ask, md.highest_bid))
-        self.conn.commit()
+        self.put_market_batch(product_id, [md])
+
+    def put_market_batch(self, product_id, quotes):
+        """Publish the complete StockX response and history in one short transaction."""
+        snapshots, history = [], []
+        for md in quotes:
+            stamp = md.fetched_at.isoformat()
+            snapshots.append((md.variant_id, product_id, stamp, md.model_dump_json()))
+            history.append((md.variant_id, stamp, md.lowest_ask, md.highest_bid))
+        with self.conn:
+            self.conn.executemany("INSERT OR REPLACE INTO market_snapshots VALUES (?,?,?,?)", snapshots)
+            self.conn.executemany(
+                "INSERT INTO market_history (variant_id, fetched_at, lowest_ask, highest_bid) "
+                "VALUES (?,?,?,?)", history)
 
     # -- opportunity dedup ---------------------------------------------------
     def should_alert(self, key: str, profit: float, in_stock: bool,
@@ -618,7 +654,8 @@ class Database:
         """Only explicit stock evidence can re-arm an alert; missing pages cannot."""
         rows = self.conn.execute(
             "SELECT key, payload_json FROM opportunities WHERE was_in_stock=1 "
-            "AND key LIKE ?", (product.retailer + "|%",)).fetchall()
+            "AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.retail.url') END=? "
+            "AND key LIKE ?", (product.url, product.retailer + "|%")).fetchall()
         for row in rows:
             try:
                 old = json.loads(row["payload_json"])

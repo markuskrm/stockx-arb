@@ -203,8 +203,10 @@ class SportlandScraper(RetailerScraper):
             return None
         sku = str(item.get("sku") or "").strip()
         candidates = style_code_candidates_from_sku(sku)
+        color = sport_color(item.get("name"), sku)
         if (not sku or (product.retailer_sku and sku != product.retailer_sku)
-                or (product.style_code and product.style_code not in candidates)):
+                or (product.style_code and product.style_code not in candidates
+                    and not (product.retailer_sku == sku and product.style_code == color))):
             return None
         enriched = product.model_copy(deep=True)
 

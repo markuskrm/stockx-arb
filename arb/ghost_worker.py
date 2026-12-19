@@ -99,7 +99,7 @@ class GhostWorker:
         except (ValueError, OSError):
             log.warning("Invalid Ghost evidence file, ignoring optional inputs")
             inputs = Inputs()
-        retail_db = Database(self.database)
+        retail_db = Database.open_worker(self.database)
         try:
             market["account"] = await reconcile(retail_db, market.get("ghost", {}).get("stockx_read"))
             state, report = await refresh(market, previous, controls, inputs=inputs,

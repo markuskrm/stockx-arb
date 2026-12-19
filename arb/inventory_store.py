@@ -21,7 +21,11 @@ CREATE TABLE IF NOT EXISTS inventory_state (
  PRIMARY KEY(retailer,url)
 );
 CREATE INDEX IF NOT EXISTS idx_inventory_stock ON inventory_state(retailer,next_stock_at,stock_checked_at);
+CREATE INDEX IF NOT EXISTS idx_inventory_verified ON inventory_state(retailer,stock_checked_at)
+ WHERE stock_error IS NULL AND stock_checked_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_inventory_bid ON inventory_state(retailer,next_bid_at,backfill_pending);
+CREATE INDEX IF NOT EXISTS idx_inventory_actionable ON inventory_state(retailer,next_bid_at)
+ WHERE goat_status!='stock_pending' OR next_bid_at='';
 CREATE INDEX IF NOT EXISTS idx_inventory_key ON inventory_state(product_key);
 CREATE TABLE IF NOT EXISTS inventory_sizes (
  retailer TEXT NOT NULL,url TEXT NOT NULL,system TEXT NOT NULL,label TEXT NOT NULL,
@@ -33,6 +37,7 @@ CREATE TABLE IF NOT EXISTS inventory_events (
  id INTEGER PRIMARY KEY,retailer TEXT NOT NULL,url TEXT NOT NULL,
  observed_at TEXT NOT NULL,source TEXT NOT NULL,before_json TEXT,after_json TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_inventory_event_time ON inventory_events(observed_at);
 CREATE TABLE IF NOT EXISTS inventory_signals (
  retailer TEXT NOT NULL,url TEXT NOT NULL,reason TEXT NOT NULL,observed_at TEXT NOT NULL,
  PRIMARY KEY(retailer,url)
@@ -177,7 +182,11 @@ class InventoryStore:
                 sizes[key] = RetailSize(label=row['label'], system=row['system'],
                     us_size=row['us_size'], in_stock=False if complete else None)
         for (system, label), s in sizes.items():
-            self.db.conn.execute('INSERT OR REPLACE INTO inventory_sizes VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+            self.db.conn.execute('''INSERT INTO inventory_sizes VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(retailer,url,system,label) DO UPDATE SET
+                in_stock=excluded.in_stock,us_size=excluded.us_size,price=excluded.price,
+                currency=excluded.currency,ean=excluded.ean,observed_at=excluded.observed_at,
+                source=excluded.source''',
                 (p.retailer, p.url, system, label, s.in_stock, s.us_size, s.price,
                  s.currency or p.currency, s.ean, now(), source))
 
@@ -222,7 +231,8 @@ class InventoryStore:
                 (now(), digest(p), product_key(p), int(changed), changed, changed, p.retailer, p.url))
             if changed:
                 self._event(p, 'catalog', old)
-            if p.sizes or not p.in_stock:
+            if (p.sizes or not p.in_stock) and (changed or not state['stock_checked_at'] or not identity
+                                                or (old.in_stock and not p.in_stock)):
                 self._sizes(merged, 'catalog', True)
         self.db.sync_alert_stock(merged)
         return changed
@@ -268,19 +278,31 @@ class InventoryStore:
                 (item['retailer'], item['url']))
 
     def due_stock(self, retailer, limit, *, fair=False):
-        # A failed page's old match/profit flags must never outrank reachable
-        # stock work. Its existing retry deadline still controls admission.
+        # A successful source always gets the first slot. Reserve part of
+        # every fifth batch for overdue retries so a site-wide outage cannot
+        # strand thousands of listings behind continually refreshed pages.
+        retry = []
+        if fair and limit >= 2:
+            retry = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=?
+                AND next_stock_at<=? AND stock_error IS NOT NULL
+                ORDER BY next_stock_at,url LIMIT ?""", (retailer, now(), max(1, limit // 2))).fetchall()
         priority = ("" if fair else """profitable DESC,
             EXISTS(SELECT 1 FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
                 AND z.url=inventory_state.url AND z.reason!='new') DESC,
+            EXISTS(SELECT 1 FROM retail_watch w WHERE w.retailer=inventory_state.retailer
+                AND w.url=inventory_state.url AND w.best_profit>0
+                AND w.checked_at>=strftime('%Y-%m-%dT%H:%M:%S','now','-72 hours')) DESC,
             (goat_status='stock_pending') DESC,
             EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||product_key AND g.found=1) DESC,
             EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
-        return self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
+        rows = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
             ORDER BY (stock_error IS NOT NULL),""" + priority + "coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?",
             (retailer, now(), limit)).fetchall()
+        if not retry or not rows:
+            return rows
+        return list({r['url']: r for r in [rows[0], *retry, *rows[1:]]}.values())[:limit]
 
-    def due_bids(self, retailer, limit, preferred_keys=(), *, fair=False):
+    def due_bids(self, retailer, limit, preferred_keys=(), *, fair=False, wait_for_stock=False):
         # A reserved fairness turn ignores changing priority flags. Sorting by
         # the last actual assessment prevents stock/catalog churn from keeping
         # an already-due listing behind dirty or profitable work forever.
@@ -303,11 +325,23 @@ class InventoryStore:
                  "(revision!=priced_revision) DESC,next_bid_at,url")
         params = ((retailer, now(), limit) if fair else
                   (retailer, now(), json.dumps(list(preferred_keys)), limit))
+        # A pending listing was already screened. detail() wakes even an
+        # unchanged stock check, and catalog changes clear next_bid_at.
+        ready = " AND (goat_status!='stock_pending' OR next_bid_at='')" if wait_for_stock else ""
         return self.db.conn.execute("""SELECT inventory_state.*,
             (SELECT reason FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
               AND z.url=inventory_state.url) AS signal
-            FROM inventory_state WHERE retailer=? AND next_bid_at<=?
-            ORDER BY """ + order + " LIMIT ?", params).fetchall()
+            FROM inventory_state WHERE retailer=? AND next_bid_at<=?""" + ready +
+            " ORDER BY " + order + " LIMIT ?", params).fetchall()
+
+    def due_listing(self, retailer, url, wait_for_stock):
+        """Only queue identities are reusable. Read current facts and signal together."""
+        row = self.db.conn.execute("""SELECT i.*,z.reason AS signal FROM inventory_state i
+            LEFT JOIN inventory_signals z USING(retailer,url)
+            WHERE i.retailer=? AND i.url=? AND i.next_bid_at<=?""", (retailer, url, now())).fetchone()
+        if row and wait_for_stock and row['goat_status'] == 'stock_pending' and row['next_bid_at']:
+            return None
+        return row
 
     def priced(self, item, status, error, refresh_seconds, profitable=False):
         """A concurrent stock revision remains dirty for an immediate recheck."""
@@ -336,9 +370,13 @@ class InventoryStore:
                  later(refresh_seconds), item['retailer'], item['url']))
 
     def prune(self, days=30):
-        with self.db.conn:
-            self.db.conn.execute('DELETE FROM inventory_events WHERE observed_at<?',
-                ((datetime.now(timezone.utc) - timedelta(days=days)).isoformat(),))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        if self.db.conn.execute('SELECT 1 FROM inventory_events WHERE observed_at<? LIMIT 1',
+                                (cutoff,)).fetchone():
+            with self.db.conn:
+                self.db.conn.execute('''DELETE FROM inventory_events WHERE id IN
+                    (SELECT id FROM inventory_events WHERE observed_at<? ORDER BY observed_at LIMIT 500)''',
+                    (cutoff,))
 
 
 def inventory_summary(conn):
