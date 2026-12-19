@@ -1,20 +1,22 @@
-"""Short-lived pickup observations exchanged over authenticated Railway SSH.
+"""Coordinate short-lived pickup jobs inside the live Railway deployment.
 
-The PC has no webhook or market credentials. Only the live inventory process
-can apply an observation, price it or notify. No public import endpoint.
+Only the existing inventory process can apply observations, price or alert.
+The browser has no database handle, webhook, token or marketplace credentials.
 """
-import base64
 import json
 import math
+import os
 import re
 import secrets
+import signal
+import subprocess
 import sys
+import tempfile
+import threading
 import time
-import zlib
 from contextlib import closing
 from datetime import datetime, timezone
 
-from .config import load_config
 from .db import Database
 from .inventory_store import now, later
 from .inventory_schedule import background_stock_wait
@@ -236,18 +238,67 @@ def receive(store, cfg):
     return None
 
 
-def main():
-    cfg = load_config()
+def isolated_session(job):
+    """Separate the renderer from application credentials and the mounted DB."""
+    import pwd
+    user = pwd.getpwnam('arb-browser')
+    with tempfile.TemporaryDirectory(prefix='pickup-') as home:
+        os.chown(home, user.pw_uid, user.pw_gid)
+        env = dict(PATH='/usr/local/bin:/usr/bin:/bin', HOME=home, TMPDIR=home,
+                   LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1',
+                   PLAYWRIGHT_BROWSERS_PATH='/opt/arb-browsers')
+        with subprocess.Popen([sys.executable, '-m', 'arb.pickup_worker'],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True, user=user.pw_uid, group=user.pw_gid, extra_groups=[],
+                umask=0o077, env=env, text=True, encoding='utf-8') as child:
+            try:
+                output, err = child.communicate(json.dumps(job), timeout=WINDOW-5)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.communicate()
+                raise
+            if child.returncode:
+                # The child has no secrets. Avoid emitting HTML, URLs and page text.
+                names = re.findall(r'(?m)^([a-zA-Z.]+Error):', err)
+                reason = names[-1] if names else 'exit '+str(child.returncode)
+                raise RuntimeError('Browser session failed: '+reason)
+            for line in err.splitlines():
+                if line.startswith(('WARNING Sportland HTTP','WARNING Browser did not',
+                                    'WARNING Missing public','INFO ')) or ' unverified (' in line:
+                    print('Sportland browser '+line[:155], flush=True)
+            return json.loads(output)
+
+
+def hosted_cycle(cfg):
     with closing(Database.open_worker(cfg.db_file)) as db:
-        if sys.argv[1:] == ['lease']:
-            result = lease(db, cfg)
-        elif len(sys.argv) == 3 and sys.argv[1] == 'submit':
-            body = zlib.decompress(base64.urlsafe_b64decode(sys.argv[2]))
-            result = submit(db, json.loads(body))
-        else:
-            raise SystemExit('Expected lease or submit')
-        print('PICKUP_RESULT ' + json.dumps(result, separators=(',', ':')))
+        job = lease(db, cfg)
+    if 'wait' in job:
+        remaining = job['wait']
+        return remaining - 300 if remaining > 600 else remaining
+    print('Sportland browser checking %d listings' % len(job['items']), flush=True)
+    data = isolated_session(job)
+    with closing(Database.open_worker(cfg.db_file)) as db:
+        result = submit(db, data)
+    print('Sportland browser receipt '+json.dumps(result), flush=True)
+    return max(90, result.get('pause', 0) - 300)
 
 
-if __name__ == '__main__':
-    main()
+def start_hosted(cfg, stopping):
+    def watch():
+        ready = False
+        while not stopping.is_set():
+            try:
+                if not ready:
+                    result = isolated_session({'probe':True})
+                    if not result.get('ready'):
+                        raise RuntimeError('No browser renderer')
+                    print('Sportland hosted Firefox %s ready (offline check)' % result['version'],
+                          flush=True)
+                    ready = True
+                delay = hosted_cycle(cfg)
+            except Exception as exc:
+                reason = str(exc)[:100] if isinstance(exc, RuntimeError) else type(exc).__name__
+                print('Sportland hosted check deferred: '+reason, flush=True)
+                delay = 60
+            stopping.wait(max(5, min(delay, 3600)))
+    threading.Thread(target=watch, name='sportland-pickup', daemon=True).start()

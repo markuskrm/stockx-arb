@@ -203,6 +203,10 @@ class Runtime(ResumableUpload):
                                           text=True, encoding='utf-8', errors='replace')
             threading.Thread(target=self._forward_logs, daemon=True).start()
             print('Railway scanner started', flush=True)
+            if (os.environ.get('ARB_HOSTED_PICKUP') == '1' and self.cfg.inventory.enabled
+                    and self.cfg.execution_country == 'EE' and not self.cfg.operator_profile_id):
+                from .sportland_browser import start_hosted
+                start_hosted(self.cfg, self.stopping)
             if os.environ.get('ARB_ALIAS_PASS_1'):
                 from .alias_repricing import start
                 start(self.cfg, self.directory, self.stopping)

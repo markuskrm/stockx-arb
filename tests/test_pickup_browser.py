@@ -132,7 +132,7 @@ def test_browser_access_policy():
         assert not worker.allowed(rp,url)
 
 
-@pytest.mark.skipif(os.environ.get('PICKUP_TEST_CHROME')!='1',reason='local sandboxed Chrome only')
+@pytest.mark.skipif(os.environ.get('PICKUP_TEST_BROWSER')!='1',reason='separate browser fixture')
 def test_browser_fixture_and_scanner(shop, monkeypatch):
     from playwright.async_api import async_playwright
     db,cfg,store,p = shop
@@ -230,3 +230,32 @@ def test_failed_browser_delivery_gets_another_turn(shop):
     assert db.conn.execute('SELECT 1 FROM inventory_rechecks').fetchone()
     state=store.state(p.retailer,p.url)
     assert state['next_stock_at']==state['next_bid_at']
+
+
+def test_hosted_worker_waits_reserves_then_prices(tmp_path, monkeypatch):
+    cfg=AppConfig(db_path=str(tmp_path/'scanner.db'),retailers={'sportland':RetailerConfig()})
+    cfg.inventory.enabled=True
+    db=Database(cfg.db_file)
+    try:
+        store=InventoryStore(db)
+        fixtures.seed_catalog(db)
+        p=fixtures.retail_products()[0].model_copy(update=dict(retailer='sportland',
+            retailer_sku='HQ2010_005',url='https://sportland.ee/product/jordan_hq2010_005'))
+        store.catalog(p)
+        store.retry_confirmation(p.retailer,p.url,now())
+        db.retailer_host_cooldown(bridge.HOST,time.time()+200)
+        calls=[]
+        def fake(job):
+            calls.append(job['id'])
+            return dict(id=job['id'],rows=[observation(p)])
+        monkeypatch.setattr(bridge,'isolated_session',fake)
+        assert 190 < bridge.hosted_cycle(cfg) < 210 and not calls
+        assert bridge.active(db)
+        db.kv_set('retailer:host:'+bridge.HOST,'{}')
+        assert bridge.hosted_cycle(cfg)==90 and len(calls)==1
+        notifier=AsyncMock()
+        consume((db,cfg,store,p),notifier)
+        notifier.send.assert_awaited_once()
+        assert json.loads(db.kv_get(bridge.LAST))['accepted']==1
+    finally:
+        db.close()

@@ -1,25 +1,15 @@
-"""Windows companion for the Sportland Estonia pickup panel.
-
-Run with python -m arb.pickup_worker --project ... --environment ... --service ...
-Use a private, sandboxed browser. No saved profile, proxy or webhook access.
-"""
-import argparse
+"""Read the public Sportland pickup panel as a disposable, unprivileged browser."""
 import asyncio
-import base64
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import math
 import os
-from pathlib import Path
 import random
 import re
-import subprocess
+import sys
 import time
 import urllib.robotparser
 from urllib.parse import urlsplit
-from uuid import UUID
-import zlib
 
 from .retailers.base import USER_AGENT
 from .sportland_browser import HOST, URL, valid_row
@@ -210,8 +200,12 @@ async def check_page(page, job):
 
 
 async def open_browser(driver):
-    # Retain Chrome's real version and automation identity, adding our contact.
-    browser = await driver.chromium.launch(channel='chrome',headless=True,chromium_sandbox=True)
+    # The local regression suite can use the installed Chrome. Production
+    # always runs Firefox as a separate user with a temporary home.
+    if sys.platform == 'win32':
+        browser = await driver.chromium.launch(channel='chrome',headless=True,chromium_sandbox=True)
+    else:
+        browser = await driver.firefox.launch(headless=True)
     tab = await browser.new_page()
     ua = await tab.evaluate('navigator.userAgent')
     await tab.close()
@@ -225,82 +219,19 @@ async def run_job(job):
     async with async_playwright() as driver:
         browser, page = await open_browser(driver)
         try:
+            if job == {'probe': True}:
+                await page.context.set_offline(True)
+                await page.set_content('<article>Pickup</article>')
+                return dict(ready=await page.locator('article').inner_text() == 'Pickup',
+                            version=browser.version)
             return await check_page(page, job)
         finally:
             await browser.close()
 
 
-def exchange(args, data=None):
-    executable = Path(os.environ['APPDATA'])/'npm/node_modules/@railway/cli/bin/railway.exe'
-    command = 'python -m arb.sportland_browser '
-    if data is None:
-        command += 'lease'
-    else:
-        payload = zlib.compress(json.dumps(data, ensure_ascii=False).encode())
-        command += 'submit '+base64.urlsafe_b64encode(payload).decode()
-    proc = subprocess.run([str(executable), 'ssh', '--project', str(args.project),
-             '--environment', str(args.environment), '--service', str(args.service),command],
-             stdin=subprocess.DEVNULL, capture_output=True, timeout=40,
-             creationflags=subprocess.CREATE_NO_WINDOW)
-    if proc.returncode or b'PICKUP_RESULT ' not in proc.stdout:
-        raise RuntimeError('Scanner connection unavailable')
-    return json.loads(proc.stdout.split(b'PICKUP_RESULT ')[-1].splitlines()[0])
-
-
-def run(args, directory):
-    pending = directory/'latest.json'
-    deadline = directory/'pause.txt'
-    if pending.exists():
-        data = json.loads(pending.read_text(encoding='utf-8'))
-        if data:
-            log.info('Resuming delivery: %s',exchange(args,data))
-            pending.write_text('{}', encoding='utf-8')
-    if deadline.exists():
-        remaining = math.ceil(float(deadline.read_text()) - time.time())
-        if remaining > 600:
-            return remaining-300
-    job = exchange(args)
-    if 'wait' in job:
-        log.info('Scanner requested a pause of %ds',job['wait'])
-        return job['wait']-300 if job['wait']>600 else job['wait']
-    if deadline.exists() and float(deadline.read_text()) > time.time():
-        return 180
-    log.info('Starting %d pickup checks',len(job['items']))
-    data = asyncio.run(run_job(job))
-    if data.get('pause'):
-        deadline.write_text(str(time.time()+data['pause']), encoding='ascii')
-    temp = pending.with_suffix('.tmp')
-    temp.write_text(json.dumps(data),encoding='utf-8')
-    temp.replace(pending)
-    reply = exchange(args,data)
-    log.info('Scanner receipt: %s',reply)
-    pending.write_text('{}',encoding='utf-8')
-    return 90 if not data.get('pause') else max(60,data['pause']-300)
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    for field in ('project','environment','service'):
-        parser.add_argument('--'+field,type=UUID,required=True)
-    parser.add_argument('--once',action='store_true')
-    args = parser.parse_args()
-    directory = Path(os.environ['LOCALAPPDATA'])/'stockx-arb'/'sportland'
-    directory.mkdir(parents=True,exist_ok=True)
-    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s',
-                        handlers=[RotatingFileHandler(directory/'worker.log',maxBytes=500000,
-                                  backupCount=2,encoding='utf-8')])
-    while True:
-        try:
-            seconds = run(args,directory)
-        except Exception as exc:
-            log.error('Pickup cycle stopped (%s). No stock inferred.',type(exc).__name__)
-            if args.once:
-                raise
-            seconds = 180
-        if args.once:
-            break
-        time.sleep(max(5,seconds))
-
-
 if __name__ == '__main__':
-    main()
+    if sys.platform != 'linux' or os.getuid() == 0:
+        raise SystemExit('Hosted browser requires a dedicated non-root account')
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(message)s')
+    payload = json.loads(sys.stdin.buffer.read(32768))
+    print(json.dumps(asyncio.run(run_job(payload))))
