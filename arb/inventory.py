@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -724,6 +725,12 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         workers = {name: (ObservedGoat(goat.client, db, market_cfg.goat) if goat else None)
                    for name in price_names}
         extra = []
+        if ('sportland' in live_shops and 'sportland' in names and not dry_run
+                and not retailer_filter and cfg.execution_country == "EE"
+                and not cfg.operator_profile_id and os.environ.get("ARB_HOSTED_PICKUP") == "1"
+                and os.environ.get("ARB_SPORTLAND_KUST", "1") == "1"):
+            from .sportland_kust import run as run_sportland_kust
+            extra.append(run_sportland_kust(cfg))
         if (cfg.inventory.style_watch and not dry_run and not retailer_filter
                 and cfg.execution_country == "EE" and not cfg.operator_profile_id):
             from .style_watch import run_style_watch
