@@ -74,6 +74,39 @@ def test_retry_slots_respect_cooldowns_and_preserve_healthy_work(inventory):
     assert len({r['url'] for r in rows}) == 4
 
 
+def test_missed_confirmation_gets_one_retry_without_changing_stock_or_deadline(inventory):
+    from arb.inventory import ConfirmingScraper
+    for i in range(10):
+        inventory.catalog(shoe(i))
+    p = shoe(9)
+    inventory.stock_failed('ballzy', p.url, 'network', 3600)
+    before = dict(inventory.state('ballzy', p.url))
+    scraper = AsyncMock()
+    scraper.enrich.return_value = None
+    assert asyncio.run(ConfirmingScraper(scraper, AppConfig(), inventory).enrich(p)) is None
+    assert dict(inventory.state('ballzy', p.url)) == before
+    assert p.url not in [r['url'] for r in inventory.due_stock('ballzy', 4)]
+    with inventory.db.conn as c:
+        c.execute("UPDATE inventory_state SET next_stock_at='' WHERE url=?", (p.url,))
+    assert inventory.due_stock('ballzy', 4)[1]['url'] == p.url
+    inventory.detail(p, 3600)
+    assert not c.execute('SELECT 1 FROM inventory_rechecks').fetchone()
+    assert not inventory.retry_confirmation('ballzy', p.url, '2026-01-01')
+    assert not c.execute('SELECT 1 FROM opportunities').fetchone()
+
+
+def test_recent_catalog_transient_retry_precedes_missing_and_retired_urls(inventory):
+    for i in range(10):
+        inventory.catalog(shoe(i))
+    for i, err in [(7, 'HTTP 404: missing'), (8, 'network'), (9, 'network')]:
+        inventory.stock_failed('ballzy', shoe(i).url, err, -30)
+    with inventory.db.conn as c:
+        c.execute("UPDATE inventory_state SET catalog_seen_at=NULL WHERE url=?", (shoe(8).url,))
+    batch = inventory.due_stock('ballzy', 6)
+    assert batch[0]['stock_error'] is None
+    assert [r['url'] for r in batch if r['stock_error']] == [shoe(9).url]
+
+
 def test_robots_timeout_does_not_poison_a_batch(inventory):
     async def run():
         cfg = AppConfig(retailers={'ballzy': RetailerConfig()})

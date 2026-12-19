@@ -132,6 +132,8 @@ class ConfirmingScraper:
         if (result is not None and result.price_verified and same_identity(product, result)
                 and valid_price(result, self.cfg)):
             self.store.detail(result, self.cfg.inventory.stock_refresh_minutes * 60)
+        elif result is None or not result.price_verified:
+            self.store.retry_confirmation(product.retailer, product.url, now())
         return result
 
     async def close(self):
@@ -263,8 +265,9 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
             async for old, confirmed in detail_results(scraper, products):
                 attempted += 1
                 refused = getattr(getattr(scraper, 'fetcher', None), '_given_up', None)
+                gave_up = isinstance(refused, set) and HOSTS[name] in refused
                 if confirmed is None and (host_wait(store, name) or
-                        isinstance(refused, set) and HOSTS[name] in refused):
+                        (gave_up and old.url not in getattr(scraper, 'detail_errors', {}))):
                     break  # host refusal is not a failed check of every queued item
                 try:
                     if (confirmed is None or not confirmed.price_verified

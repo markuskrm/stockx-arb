@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS inventory_events (
  observed_at TEXT NOT NULL,source TEXT NOT NULL,before_json TEXT,after_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_inventory_event_time ON inventory_events(observed_at);
+CREATE TABLE IF NOT EXISTS inventory_rechecks (
+ retailer TEXT NOT NULL, url TEXT NOT NULL, requested_at TEXT NOT NULL,
+ PRIMARY KEY(retailer,url)
+);
 CREATE TABLE IF NOT EXISTS inventory_signals (
  retailer TEXT NOT NULL,url TEXT NOT NULL,reason TEXT NOT NULL,observed_at TEXT NOT NULL,
  PRIMARY KEY(retailer,url)
@@ -252,12 +256,16 @@ class InventoryStore:
         changed = state['stock_hash'] != digest(p)
         self.db.upsert_retail_product(p)
         with self.db.conn:
+            retry = self.db.conn.execute(
+                'DELETE FROM inventory_rechecks WHERE retailer=? AND url=?',
+                (p.retailer, p.url)).rowcount
             self.db.conn.execute("""UPDATE inventory_state SET stock_checked_at=?,stock_hash=?,stock_error=NULL,
                 next_stock_at=?,revision=revision+?,product_key=?,
-                next_bid_at=CASE WHEN ? OR goat_status IN ('stock_pending','stock_unverified') THEN '' ELSE next_bid_at END,
+                next_bid_at=CASE WHEN ? OR (? AND bid_error IS NULL)
+                    OR goat_status IN ('stock_pending','stock_unverified') THEN '' ELSE next_bid_at END,
                 goat_status=CASE WHEN goat_status IN ('stock_pending','stock_unverified') THEN 'stock_ready' ELSE goat_status END
                 WHERE retailer=? AND url=?""", (now(), digest(p), later(refresh_seconds),
-                    int(changed), product_key(p), changed, p.retailer, p.url))
+                    int(changed), product_key(p), changed, retry, p.retailer, p.url))
             self._sizes(p, 'product_page', not p.size_stock_unverified)
             if changed:
                 self._event(p, 'product_page', old)
@@ -266,6 +274,7 @@ class InventoryStore:
 
     def stock_failed(self, retailer, url, error, retry_seconds):
         with self.db.conn:
+            self.db.conn.execute('DELETE FROM inventory_rechecks WHERE retailer=? AND url=?', (retailer, url))
             self.db.conn.execute('UPDATE inventory_state SET stock_error=?,next_stock_at=? '
                 'WHERE retailer=? AND url=?', (str(error)[:300], later(retry_seconds), retailer, url))
 
@@ -277,15 +286,38 @@ class InventoryStore:
                 goat_status='stock_pending' WHERE retailer=? AND url=?""",
                 (item['retailer'], item['url']))
 
+    def retry_confirmation(self, retailer, url, observed_at):
+        """One priority turn after an inconclusive product page, only when due.
+
+        A missed confirmation is neither a price/stock change nor a sale.
+        No stock, bid or delivery state is inferred from this scheduling hint.
+        """
+        with self.db.conn:
+            return self.db.conn.execute("""INSERT OR IGNORE INTO inventory_rechecks
+                SELECT retailer,url,? FROM inventory_state WHERE retailer=? AND url=?
+                AND coalesce(stock_checked_at,'')<?""", (observed_at, retailer, url, observed_at)).rowcount
+
     def due_stock(self, retailer, limit, *, fair=False):
-        # A successful source always gets the first slot. Reserve part of
-        # every fifth batch for overdue retries so a site-wide outage cannot
-        # strand thousands of listings behind continually refreshed pages.
+        # Preserve a first healthy slot and regular oldest-due turns. During
+        # recovery prefer pages seen in the live catalog over retired URLs.
         retry = []
-        if fair and limit >= 2:
+        at = now()
+        if limit >= 2 and fair:
             retry = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=?
                 AND next_stock_at<=? AND stock_error IS NOT NULL
-                ORDER BY next_stock_at,url LIMIT ?""", (retailer, now(), max(1, limit // 2))).fetchall()
+                ORDER BY next_stock_at,url LIMIT ?""", (retailer, at, limit // 2)).fetchall()
+        elif limit >= 2:
+            retry = self.db.conn.execute("""SELECT i.* FROM inventory_rechecks q
+                JOIN inventory_state i USING(retailer,url)
+                WHERE q.retailer=? AND i.next_stock_at<=? AND q.requested_at>=?
+                ORDER BY q.requested_at,i.url LIMIT ?""", (retailer, at, later(-72*3600), limit // 2)).fetchall()
+            slots = max(0, limit // 3 - len(retry))
+            if slots:
+                retry.extend(self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=?
+                    AND next_stock_at<=? AND stock_error IS NOT NULL AND catalog_seen_at>=?
+                    AND stock_error NOT LIKE 'HTTP 404%' AND stock_error NOT LIKE 'HTTP 410%'
+                    AND stock_error NOT LIKE 'Product URL returned search results%'
+                    ORDER BY next_stock_at,url LIMIT ?""", (retailer, at, later(-86400), slots)))
         priority = ("" if fair else """profitable DESC,
             EXISTS(SELECT 1 FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
                 AND z.url=inventory_state.url AND z.reason!='new') DESC,
@@ -297,7 +329,7 @@ class InventoryStore:
             EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
         rows = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
             ORDER BY (stock_error IS NOT NULL),""" + priority + "coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?",
-            (retailer, now(), limit)).fetchall()
+            (retailer, at, limit)).fetchall()
         if not retry or not rows:
             return rows
         return list({r['url']: r for r in [rows[0], *retry, *rows[1:]]}.values())[:limit]
@@ -370,6 +402,11 @@ class InventoryStore:
                  later(refresh_seconds), item['retailer'], item['url']))
 
     def prune(self, days=30):
+        expired = later(-72*3600)
+        if self.db.conn.execute('SELECT 1 FROM inventory_rechecks WHERE requested_at<? LIMIT 1',
+                                (expired,)).fetchone():
+            with self.db.conn:
+                self.db.conn.execute('DELETE FROM inventory_rechecks WHERE requested_at<?', (expired,))
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         if self.db.conn.execute('SELECT 1 FROM inventory_events WHERE observed_at<? LIMIT 1',
                                 (cutoff,)).fetchone():
