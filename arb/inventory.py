@@ -123,6 +123,37 @@ def host_wait(store, name):
     return max(0, store.db.retailer_host_cooldown(HOSTS[name]) - time.time())
 
 
+def sportland_recovery_wait(store, name):
+    """Reserve the first 90 seconds after a pause for small stock checks."""
+    if name != 'sportland':
+        return 0
+    until = store.db.retailer_host_cooldown(HOSTS[name])
+    elapsed = time.time() - until
+    return 90 - elapsed if until and 0 <= elapsed < 90 else 0
+
+
+def cooldown_message(store, name):
+    db = store.db
+    until = db.retailer_host_cooldown(HOSTS[name])
+    if name != 'sportland' or until <= time.time():
+        return 'Shop cooldown; existing inventory retained'
+    refusal = json.loads(db.kv_get('sportland:last_refusal') or '{}')
+    reason = 'Sportland paused'
+    if refusal.get('retry_at') == until:
+        reason = "HTTP %s on %s" % (refusal['status'], refusal['resource'])
+    when = datetime.fromtimestamp(until, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    return f'{reason}. Next check no earlier than {when}. Stock remains unverified.'
+
+
+def record_pause(store, name):
+    db = store.db
+    message = cooldown_message(store, name)
+    if db.kv_get(f'scan_status:{name}') != 'blocked':
+        db.kv_set(f'scan_status:{name}', 'blocked')
+    if db.kv_get(f'scan_error:{name}') != message:
+        db.kv_set(f'scan_error:{name}', message)
+
+
 class ConfirmingScraper:
     def __init__(self, scraper, cfg, store):
         self.scraper, self.cfg, self.store = scraper, cfg, store
@@ -219,7 +250,8 @@ async def sync_catalog(name, cfg, store, scraper=None):
         failures = getattr(scraper.fetcher, 'failures', [])
         status = ('partial' if count else 'blocked') if failures else ('success' if count else 'empty')
         db.kv_set(f'scan_status:{name}', status)
-        db.kv_set(f'scan_error:{name}', '; '.join(failures[-3:]))
+        db.kv_set(f'scan_error:{name}', cooldown_message(store, name) if name == 'sportland'
+                  and host_wait(store, name) else '; '.join(failures[-3:]))
         db.kv_set(f'consecutive_failures:{name}', '0' if status == 'success' else str(
             int(db.kv_get(f'consecutive_failures:{name}') or 0) + 1))
         if status == 'success':
@@ -301,6 +333,10 @@ async def refresh_stock(name, cfg, store, scraper=None, limit=None, *, fair=Fals
                     'confirmed': checked, 'sku': old.style_code,
                     'elapsed_seconds': round(time.monotonic()-started, 3)}))
         except Exception as error:
+            if name == 'sportland' and (isinstance(error, sqlite3.Error) or host_wait(store, name)):
+                # A database failure or a shared pause tells us nothing
+                # about the unprocessed listings. Let the worker recover.
+                raise
             for item in items:
                 if item['url'] not in finished:
                     store.stock_failed(name, item['url'], error, cfg.inventory.retry_minutes * 60)
@@ -365,6 +401,10 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             # One listing per store per round keeps a large catalog from starving others.
             # Four priority turns, then one oldest-assessment turn independent
             # of sample membership, profitability and ongoing stock churn.
+            if name == 'sportland' and host_wait(store, name):
+                # The product page is mandatory before a purchase alert.
+                # Keep the retailer's bid turns available for verified stock.
+                continue
             item = queue.take(name, pilot_keys, selections % 5 == 4,
                               goat is not None and goat.active)
             if item is None:
@@ -537,9 +577,12 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
             try:
                 wait = host_wait(store, name)
                 if wait:
-                    db.kv_set(f'scan_status:{name}', 'blocked')
-                    db.kv_set(f'scan_error:{name}', 'Shop cooldown; existing inventory retained')
+                    record_pause(store, name)
                     await asyncio.sleep(min(60, wait))
+                    continue
+                recovery = sportland_recovery_wait(store, name)
+                if recovery:
+                    await asyncio.sleep(recovery)
                     continue
                 await sync_catalog(name, cfg, store)
             except Exception as error:
@@ -559,12 +602,23 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                     if wait:
                         await asyncio.sleep(min(60, wait))
                         continue
-                    await refresh_stock(name, cfg, store, await pool.get(name), fair=batches % 5 == 4)
+                    recovering = sportland_recovery_wait(store, name)
+                    scraper = await pool.get(name)
+                    limit = min(12, scraper.detail_batch_size) if recovering else None
+                    checked = await refresh_stock(name, cfg, store, scraper, limit=limit,
+                                                  fair=not recovering and batches % 5 == 4)
+                    if recovering:
+                        log.info('Sportland recovery stock check confirmed %d listings', checked)
+                    if name == 'sportland' and host_wait(store, name):
+                        record_pause(store, name)
                     batches += 1
                     entry = pool.items.get(name)
                     failures = getattr(getattr(entry[1], 'fetcher', None), '_given_up', None) if entry else None
                     if isinstance(failures, set) and failures:
                         await pool.discard(name)
+                    if recovering:
+                        await asyncio.sleep(max(30, cfg.inventory.idle_seconds))
+                        continue
                 except Exception as error:
                     if not retry_contention(error, "stock " + name):
                         log.exception('inventory stock %s failed; retrying', name)

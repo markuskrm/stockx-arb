@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+import time
 from typing import Optional
 from urllib.parse import quote
 
@@ -62,6 +63,29 @@ _DETAIL_QUERY = """
 } } }"""
 
 
+def _usable_items(items, errors):
+    """Keep independent results only for errors scoped to specific Magento rows."""
+    if not isinstance(items, list):
+        return None
+    if items and not any(isinstance(i, dict) and isinstance(i.get('url_key'), str) for i in items):
+        return None
+    if not errors:
+        return items
+    if not isinstance(errors, list):
+        return None
+    rejected = set()
+    for error in errors:
+        path = error.get('path') if isinstance(error, dict) else None
+        if (not isinstance(path, list) or len(path) < 3 or path[:2] != ['products', 'items']
+                or type(path[2]) is not int or not 0 <= path[2] < len(items)):
+            return None
+        rejected.add(path[2])
+    # Keep duplicate slugs ambiguous even if one of them is the failed row.
+    unsafe = [items[i].get('url_key') for i in rejected if isinstance(items[i], dict)]
+    return [item for i, item in enumerate(items) if i not in rejected and isinstance(item, dict)
+            and isinstance(item.get('url_key'), str) and item['url_key'] not in unsafe] or None
+
+
 class SportlandScraper(RetailerScraper):
     """sportland.ee by default; the LV/LT subclasses below reuse everything —
     the whole Sportland group runs one ScandiPWA platform (verified 2026-07-27)."""
@@ -77,16 +101,37 @@ class SportlandScraper(RetailerScraper):
 
     async def _graphql(self, query: str) -> Optional[dict]:
         raw = await self.fetcher.get(f"{self.base}/graphql?query=" + quote(query))
-        if not raw:
-            return None
         try:
-            data = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        if data.get("errors"):
-            log.info("sportland graphql error: %s",
-                     str(data["errors"])[:200])
-        return data.get("data")
+            body = json.loads(raw) if raw else None
+        except (json.JSONDecodeError, TypeError):
+            body = None
+        data = body.get('data') if isinstance(body, dict) else None
+        products = data.get('products') if isinstance(data, dict) else None
+        if self.name != 'sportland' or self.base != 'https://sportland.ee':
+            return data
+        items = (_usable_items(products.get('items'), body.get('errors'))
+                 if isinstance(products, dict) else None)
+        if items is not None:
+            if body.get('errors'):
+                self.fetcher.failures.append('sportland.ee: incomplete GraphQL rows skipped')
+                products['items'] = items
+            return data
+        return None
+
+    async def _batch_graphql(self, query):
+        data = await self._graphql(query)
+        if data is not None or self.name != 'sportland' or self.base != 'https://sportland.ee':
+            return data
+        # A failed request is one unknown batch, not evidence about the
+        # individual listings. Single-product lookups use their own retries.
+        # Never shorten the existing host refusal deadline.
+        host = 'sportland.ee'
+        if self.fetcher._cooldown(host) <= time.time():
+            self.fetcher._note_failure(host, 'GraphQL batch unavailable')
+            self.fetcher._given_up.add(host)
+            self.fetcher._cooldown(host, 120)
+            log.warning('Sportland batch unavailable. Holding stock and catalog work for 120s')
+        return None
 
     async def scan(self) -> list[Product]:
         return [p async for p in self.iter_catalog()]
@@ -114,9 +159,13 @@ class SportlandScraper(RetailerScraper):
         for i in range(0, len(rotation), batch_size):
             batch = rotation[i:i + batch_size]
             quoted = ",".join(f'"{s}"' for s in batch)
-            data = await self._graphql(_LIST_QUERY % (quoted, batch_size))
+            data = await self._batch_graphql(_LIST_QUERY % (quoted, batch_size))
+            if data is None and self.name == 'sportland':
+                break
             items = (((data or {}).get("products") or {}).get("items")) or []
             for item in items:
+                if not isinstance(item, dict) or item.get("url_key") not in batch:
+                    continue
                 p = self._product_from_item(item)
                 if p is not None:
                     products += 1
@@ -162,7 +211,8 @@ class SportlandScraper(RetailerScraper):
         items = (((data or {}).get("products") or {}).get("items")) or []
         if not items:
             return None
-        if len(items) != 1:
+        if (len(items) != 1 or not isinstance(items[0], dict)
+                or items[0].get('url_key', url_key) != url_key):
             return None
         return self._enrich_item(product, items[0])
 
@@ -177,11 +227,14 @@ class SportlandScraper(RetailerScraper):
             return [(p, None) for p in products]
         query = _DETAIL_QUERY.replace('filter: {url_key: {eq: "%s"}}',
             'filter: {url_key: {in: [%s]}}, pageSize: %d')
-        data = await self._graphql(query % (','.join(json.dumps(s) for s in valid_slugs), len(valid_slugs)))
+        data = await self._batch_graphql(query % (','.join(json.dumps(s) for s in valid_slugs), len(valid_slugs)))
+        if data is None and self.name == 'sportland':
+            # No per-product outcomes. The stock worker retains all queue entries.
+            return []
         items = (((data or {}).get('products') or {}).get('items')) or []
         by_slug, ambiguous = {}, set()
         for item in items:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or not isinstance(item.get('url_key'), str):
                 continue
             slug = item.get('url_key')
             if slug in by_slug:

@@ -61,6 +61,11 @@ class ScrapeError(RuntimeError):
     """The catalog could not be read; this is not a successful empty scan."""
 
 
+def _ray_id(resp: httpx.Response) -> Optional[str]:
+    ray = resp.headers.get('cf-ray', '')
+    return ray if re.fullmatch(r'[a-fA-F0-9]{12,32}-[A-Z]{3}', ray) else None
+
+
 class PoliteFetcher:
     # stop pestering a host that is refusing us: after this many consecutive
     # failed responses the host is dropped for the rest of the run
@@ -85,13 +90,22 @@ class PoliteFetcher:
         state["until"] = max(state.get("until", 0), until)
         return state["until"]
 
-    def _refused(self, host: str, resp: httpx.Response) -> None:
+    def _refused(self, host: str, resp: httpx.Response, *, robots=False) -> None:
         # Repeated scans must not reset the server's requested quiet period.
         floor = _retry_after_seconds(resp.headers.get("Retry-After")) or 0
         seconds = max(3600 if resp.status_code in (401, 403) else 1800, floor)
-        self._cooldown(host, seconds)
+        until = self._cooldown(host, seconds)
         self._note_failure(host, f"HTTP {resp.status_code}; cooldown {seconds:.0f}s")
         self._given_up.add(host)
+        if host == "sportland.ee":
+            # Keep only support-safe metadata. Never log query strings,
+            # response bodies, cookies or credentials for this status.
+            info = dict(status=resp.status_code, resource='robots.txt' if robots else 'storefront',
+                        checked_at=time.time(), retry_at=until, ray=_ray_id(resp),
+                        challenge=resp.headers.get('cf-mitigated') == 'challenge')
+            log.warning("Sportland access refusal %s", json.dumps(info))
+            if self.db is not None:
+                self.db.kv_set('sportland:last_refusal', json.dumps(info))
 
     def _note_failure(self, host: str, why: str) -> None:
         self.failures.append(f"{host}: {why}")
@@ -126,7 +140,7 @@ class PoliteFetcher:
             if resp is None:
                 return None
             if resp.status_code in (401, 403, 429):
-                self._refused(host, resp)
+                self._refused(host, resp, robots=True)
             if resp.status_code in (401, 403):
                 self._note_failure(host, f"robots HTTP {resp.status_code}")
                 log.warning("%s robots.txt answered %s — treating as disallow-all",
@@ -248,14 +262,13 @@ class PoliteFetcher:
             log.warning("request failed for %s: %s", url, type(e).__name__)
             self._note_failure(host, type(e).__name__)
             return None
-        if resp.status_code == 403:
+        if resp.status_code in (401, 403):
             self._refused(host, resp)
             body = resp.text[:2000].lower()
             challenge = "just a moment" in body or "cf-chl" in body
-            log.warning("%s returned 403 (cloudflare_challenge=%s, cf_ray=%s) "
-                        "— not retrying this run", host, challenge,
-                        resp.headers.get("cf-ray", "none"))
-            self._given_up.add(host)
+            log.warning("%s returned %d (cloudflare_challenge=%s, cf_ray=%s) "
+                        "— not retrying this run", host, resp.status_code, challenge,
+                        _ray_id(resp) or "none")
             return None
         if resp.status_code == 429:
             self._refused(host, resp)
