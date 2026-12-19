@@ -129,3 +129,43 @@ def test_catalog_dashboard_is_read_only_and_escaped():
         assert prices(db.conn,{})['total']==0
     finally:
         db.close()
+
+
+def test_age_sample_must_match_exact_merchant_and_price():
+    card=feed.parse(HOME).rows[PATH]
+    offer='''<li><div data-testid="offer-row"><a href="/en/shop/sportland">Sportland</a>
+        <span>€70.00</span><span data-testid="offer-checked">Price updated yesterday at 18:14</span>
+        </div></li>'''
+    assert feed.price_note(offer,card)['note']=='Price updated yesterday at 18:14'
+    assert not feed.price_note(offer.replace("sportland","elsewhere"),card)
+    assert not feed.price_note(offer.replace("70.00","7.00"),card)
+    assert not feed.price_note(offer+offer,card)
+
+
+def test_arrivals_beyond_the_featured_row_after_a_complete_pass():
+    from arb.sportland_prices import prices, render
+    db=Database(':memory:')
+    try:
+        feed.prepare(db)
+        page=feed.parse(HOME.replace("New at this shop","Popular"))
+        state=feed.batch({},page,None,1000)
+        feed.save(db,page,{},state)
+        for job in list(state['todo']):
+            feed.batch(state,page,job,1010)
+        assert state['baseline']==state['complete']
+        state=feed.batch(state,page,None,18000)
+        db.kv_set(feed.STATE,json.dumps(state))
+        assert not prices(db.conn,{'view':['new']})['items']
+        feed.save(db,feed.parse(HOME.replace("New at this shop","Popular").replace(
+            '/en/p/air-jordan-1-low-se','/en/p/air-jordan-1-low-se-2')),{},state)
+        assert feed.summary(db,state)['since_baseline']==1
+        data=prices(db.conn,{'view':['new']})
+        assert data['total']==1 and b'First seen' in render(data)
+        assert prices(db.conn,{})['total']==2
+        for job in list(state['todo']):
+            feed.batch(state,page,job,19000)
+        db.kv_set(feed.STATE,json.dumps(state))
+        assert prices(db.conn,{})['total']==1
+        assert db.conn.execute('SELECT count(*) FROM sportland_kust WHERE status=?',('in',)).fetchone()[0]==2
+    finally:
+        db.close()

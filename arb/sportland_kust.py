@@ -194,6 +194,7 @@ def save(db, page, index, state, category=None):
             prev = db.conn.execute(
                 "SELECT price,status,observed FROM sportland_kust WHERE path=?", (path,)).fetchone()
             match = index.get(norm(r["name"]))
+            newly_listed = prev is None and bool(state.get("baseline"))
             delta = prev and r["price"] < prev["price"] and prev["status"]!="stale"
             restock = prev and prev["status"]=="out" and r["status"]=="in"
             added += int(prev is None)
@@ -212,7 +213,7 @@ def save(db, page, index, state, category=None):
                 (path,r["name"],r["price"],r["regular"],r["status"],seen,seen,
                  seen if r["featured"] else None,category,state["round"],url))
             if not (match and r["status"]=="in" and (
-                    r["price"]<match[1] or delta or restock or r["featured"])):
+                    r["price"]<match[1] or delta or restock or r["featured"] or newly_listed)):
                 continue
             # Rechecks only. Never change stock errors, refusal timers, price or alert history.
             rank = 112 if catalog.FOOTWEAR.search(r["name"]+" "+url) else 70
@@ -264,6 +265,9 @@ def batch(state, page, job, stamp):
                 state["todo"].append(next_job)
         if not state["todo"]:
             state["complete"] = now()
+            if not state["skipped"]:
+                state.setdefault("baseline",state["complete"])
+                state["last_good_round"] = state["round"]
     return state
 
 
@@ -272,8 +276,45 @@ def summary(db,state):
         coalesce(sum(regular>price),0) AS discounted,coalesce(sum(status='in'),0) AS listed_in_stock,
         coalesce(sum(hint_url IS NOT NULL),0) AS name_matches,
         coalesce(sum(old_price>price),0) AS down,coalesce(sum(featured>=?),0) AS featured,
-        coalesce(sum(category='246'),0) AS shoes
-        FROM sportland_kust WHERE round_id=?""",(state["round"],state["round"])).fetchone())
+        coalesce(sum(category='246'),0) AS shoes,
+        coalesce(sum(first_seen>=?),0) AS since_baseline
+        FROM sportland_kust WHERE round_id=?""",(state["round"],state.get("baseline"),state["round"])).fetchone())
+
+
+
+def price_note(body, card):
+    """Match one merchant, amount and explicit public update label in a product offer."""
+    if not body or len(body)>8_000_000:
+        return None
+    content = re.sub(r"<(script|style|svg)\b[^>]*>.*?</\1\s*>", "", body, flags=re.I|re.S)
+    matches = []
+    for row in content.split('data-testid="offer-row"')[1:]:
+        row = row.partition("</li>")[0]
+        if 'href="/en/shop/sportland"' not in row:
+            continue
+        prices = re.findall(r">(\s*€[\d,.]+\s*)<",row)
+        if len(prices)!=1 or money(prices[0].strip())!=card["price"]:
+            continue
+        stamp = re.search(r'data-testid="offer-checked"[^>]*>\s*'
+                          r'Price updated (today|yesterday) at ([01]\d|2[0-3]):([0-5]\d)\s*<',row)
+        if stamp:
+            matches.append(f"Price updated {stamp[1]} at {stamp[2]}:{stamp[3]}")
+    if len(matches)==1:
+        return dict(path=card["path"],name=card["name"],price=card["price"],
+                    note=matches[0],read=now())
+
+
+async def sample_offer(db, state, fetcher, card):
+    """One public detail for context per shop refresh. Never project its age onto other items."""
+    url = BASE + card["path"]
+    response = await fetcher.get_response(url)
+    if response is None or str(response.url)!=url:
+        return
+    example = await asyncio.to_thread(price_note,response.text,card)
+    if example:
+        state["example"]=example
+        db.kv_set(STATE,json.dumps(state))
+        log.info("Sportland Kust update sample %s",json.dumps(example,ensure_ascii=False))
 
 
 async def cycle(db, state, fetcher, index):
@@ -301,7 +342,7 @@ async def cycle(db, state, fetcher, index):
             index.clear()
             index.update(name_index(db))
         added,drops,queued=save(db,page,index,updated,job[0] if job else None)
-        updated.update(last=now(),errors=0,defer=0,last_error=None)
+        updated.update(last=now(),errors=0,defer=0,last_error=None,error_job=None)
         updated["queued"] = state.get("queued",0)+queued if state.get("round")==updated["round"] else queued
         if job is None or updated["pages"]<=8 or updated["pages"]%25==0 or not updated["todo"]:
             report = dict(pages=updated["pages"],skipped=updated["skipped"],queued=updated["queued"],
@@ -320,16 +361,25 @@ async def cycle(db, state, fetcher, index):
         state.clear()
         state.update(updated)
         db.kv_set(STATE,json.dumps(state))
+        if job is None:
+            example = next((x for x in page.rows.values() if x["status"]=="in"
+                            and x["regular"] and x["grid"] and catalog.FOOTWEAR.search(x["name"])),None)
+            if example:
+                await sample_offer(db,state,fetcher,example)
         return 2
     except (ValueError,TypeError,KeyError) as err:
-        state["errors"]=state.get("errors",0)+1
+        state["errors"] = (state.get("errors",0)+1 if job==state.get("error_job") else 1)
+        state["error_job"] = job
         status = fetcher.last_status.get(url)
         cooldown = db.retailer_host_cooldown(HOST)
-        # A refused page stops all requests. A missing page can be retried on the next pass.
-        if (job and state["errors"]>=2 and status in (404,410) and cooldown<=time.time()):
+        # A refusal stops the worker. A category that disappeared or no longer
+        # has any usable cards must not permanently block every other category.
+        if (job and state["errors"]>=2 and status in (200,404,410) and cooldown<=time.time()):
             state["todo"].pop(0)
             state["skipped"]+=1
             state["errors"]=0
+            if not state["todo"]:
+                state["complete"]=now()
         delay=max(3600 if status in (401,403,429) else 300, cooldown-time.time())
         state.update(defer=time.time()+delay,last_error=now())
         db.kv_set(STATE,json.dumps(state))

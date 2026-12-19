@@ -37,11 +37,15 @@ def prices(conn, params):
     cutoff=(datetime.now(timezone.utc)-timedelta(seconds=MAX_AGE)).isoformat()
     recent=(datetime.now(timezone.utc)-timedelta(days=2)).isoformat()
     terms=["observed>=:cutoff"]
-    args=dict(cutoff=cutoff,term=q,featured=recent)
+    args=dict(cutoff=cutoff,term=q,featured=recent,baseline=st.get("baseline"),
+              good=st.get("last_good_round"))
+    if args["good"]:
+        # Dropping out of a comparison listing cannot prove the item sold out.
+        terms.append("round_id>=:good")
     if q:
         terms.append("(instr(lower(name),lower(:term))>0 OR instr(path,lower(:term))>0)")
     filters={
-        'new':"featured>=:featured",
+        'new':"featured>=:featured OR (first_seen>=:baseline AND first_seen>=:featured)",
         'sale':"regular>price AND status!='stale'",
         'drops':"old_price>price AND status!='stale'",
         'stock':"status='in'",
@@ -52,17 +56,18 @@ def prices(conn, params):
     if view in filters:
         terms.append('('+filters[view]+')')
     order={"sale":"1.0*price/regular,observed DESC","drops":"changed DESC",
-           "new":"featured DESC"}.get(view,"first_seen DESC")
+           "new":"first_seen DESC,featured DESC"}.get(view,"first_seen DESC")
     where=" FROM sportland_kust WHERE "+" AND ".join(terms)
     count=conn.execute("SELECT count(*)"+where,args).fetchone()[0]
     pages=max(1,(count+49)//50)
     page=min(page,pages)
     args['start']=(page-1)*50
     rows=conn.execute("""SELECT path,name,price,regular,status,observed,
-        old_price,changed,featured>=:featured AS is_new""" + where +
+        old_price,changed,featured>=:featured AS is_new,first_seen,
+        first_seen>=:baseline AND first_seen>=:featured AS added""" + where +
         " ORDER BY "+order+",path LIMIT 50 OFFSET :start",args).fetchall()
     # Do not publish any internal credentials or queue contents.
-    state={k:st.get(k) for k in ("last","pages","complete","expected","last_error","skipped","round")}
+    state={k:st.get(k) for k in ("last","pages","complete","expected","last_error","skipped","round","example","baseline")}
     state["loaded"]=conn.execute("SELECT count(*) FROM sportland_kust WHERE round_id=?",
                                   (st["round"],)).fetchone()[0]
     return dict(view=view,q=q,page=page,total=count,pages=pages,
@@ -105,12 +110,20 @@ def render(data):
     parts=[TOP]
     if st:
         state="Last pass finished" if st["complete"] else "Checking categories"
+        if st["skipped"]:
+            state+=f' · {int(st["skipped"])} pages skipped'
         if st["last_error"]:
             state="Temporarily paused"
         parts.append(f'<p><b>{state}</b> · {st["loaded"]:,} distinct listings seen this pass · '
                      f'{st["pages"]:,} pages · Last read {when(st["last"])} Tallinn time</p>')
+    sample=st.get("example")
+    if (sample and PATH.fullmatch(sample["path"]) and
+            datetime.fromisoformat(sample["read"])>=datetime.now(timezone.utc)-timedelta(minutes=45)):
+        parts.append(f'<p class="muted">One offer checked {when(sample["read"])} · '
+                     f'<a rel="noreferrer" href="{BASE}{escape(sample["path"])}">{escape(sample["name"])}</a>'
+                     f' · €{sample["price"]/100:.2f} · Kust showed “{escape(sample["note"])}” at that time.</p>')
     parts.append('<p class="muted">Only listings read in the last eight hours appear here. '
-                 '“New” follows Kust’s new arrivals. Each observed drop compares two recorded prices for the same listing.</p>')
+                 '“New” covers featured arrivals from the last 48 hours and products first seen in that period after the initial scan.</p>')
     parts.append('<nav>'+''.join(link(name,key) for key,name in VIEWS.items())+'</nav>')
     parts.append(f'<form method="get"><input type="hidden" name="view" value="{view}">'
                  f'<input aria-label="Search listings" name="q" value="{q}" placeholder="Search brand or product">'
@@ -124,7 +137,7 @@ def render(data):
         p,r,old=item["price"],item["regular"],item["old_price"]
         label={"in":"In stock","out":"Out of stock","stale":"Outdated"}.get(item["status"],"Unknown")
         link_url=escape(BASE+item["path"])
-        info='New at Sportland' if item["is_new"] else ''
+        info='Featured arrival' if item["is_new"] else ('First seen '+when(item["first_seen"]) if item["added"] else '')
         if old and old>p and item['status']!='stale':
             info+=(' · ' if info else '')+f'Down from €{old/100:.2f} on {when(item["changed"])}'
         sale=r and r>p and item['status']!='stale'
