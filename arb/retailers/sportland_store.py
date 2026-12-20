@@ -132,6 +132,12 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approv
         if slug in by_slug:
             duplicates.add(slug)
         by_slug[slug] = item
+    db = getattr(fetcher, "db", None)
+    if (not outlet and approved_only and getattr(db, "share_sportland_pickups", False) is True
+            and response.status_code == 200 and str(response.url) == url and not response.history
+            and date <= utcnow()+timedelta(seconds=5)):
+        from ..sportland_pickup import publish
+        publish(db, products, by_slug, duplicates, observed_at.timestamp())
     results = {}
     for slug, sku in products.items():
         if slug not in by_slug or slug in duplicates:

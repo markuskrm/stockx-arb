@@ -22,7 +22,7 @@ from .inventory_schedule import background_stock_wait, cached_market_wait, sync_
 from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
-from . import sportland_browser, sportland_catalog
+from . import sportland_browser, sportland_catalog, sportland_pickup
 
 log = logging.getLogger(__name__)
 from .regions import STORES
@@ -411,15 +411,20 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             # One listing per store per round keeps a large catalog from starving others.
             # Four priority turns, then one oldest-assessment turn independent
             # of sample membership, profitability and ongoing stock churn.
-            browser = None
+            pickup = None
+            branch = False
             if name == 'sportland':
-                if host_wait(store, name):
-                    continue
                 if not dry_run:
-                    browser = sportland_browser.receive(store, cfg)
-                if not browser and sportland_browser.active(store.db):
-                    continue
-            item = (store.listing(name, browser[0].url) if browser else
+                    pickup = sportland_pickup.take(store, cfg)
+                    branch = pickup is not None
+                if not pickup:
+                    if host_wait(store, name):
+                        continue
+                    if not dry_run:
+                        pickup = sportland_browser.receive(store, cfg)
+                    if not pickup and sportland_browser.active(store.db):
+                        continue
+            item = (store.listing(name, pickup[0].url) if pickup else
                     queue.take(name, pilot_keys, selections % 5 == 4,
                                goat is not None and goat.active))
             if item is None:
@@ -427,17 +432,20 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             did_work = True
             selections += 1
             try:
-                product = apply_policy(browser[0] if browser else store.product(name, item['url']), cfg)
+                product = apply_policy(pickup[0] if pickup else store.product(name, item['url']), cfg)
             except (ValueError, TypeError) as error:
-                store.priced(item, 'invalid_inventory', error, cfg.inventory.retry_minutes * 60)
+                if not branch:
+                    store.priced(item, 'invalid_inventory', error, cfg.inventory.retry_minutes * 60)
                 continue
             if not _cheap_screen(product, cfg):
-                store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes * 60)
+                if not branch:
+                    store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes * 60)
                 await asyncio.sleep(0)
                 continue
             from .regions import can_price
             if not can_price(product, cfg):
-                store.priced(item, 'inventory_only', None, cfg.inventory.bid_refresh_minutes * 60)
+                if not branch:
+                    store.priced(item, 'inventory_only', None, cfg.inventory.bid_refresh_minutes * 60)
                 await asyncio.sleep(0)
                 continue
             scraper = ConfirmingScraper(await pool.get(name), cfg, store)
@@ -454,7 +462,9 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             try:
                 # Do not spend market credits on a shop page that cannot establish stock.
                 checked_at = item['stock_checked_at']
-                stock_fresh = (checked_at and not item['stock_error'] and
+                if branch and not sportland_pickup.current(store.db, pickup[1]):
+                    continue
+                stock_fresh = branch or (checked_at and not item['stock_error'] and
                     0 <= (datetime.now(timezone.utc)-datetime.fromisoformat(checked_at)).total_seconds()
                     < cfg.inventory.stock_refresh_minutes*60 and item['stock_hash'] == digest(product))
                 goat_allowed = goat is not None and goat.operations.allowed([code_for(product)])
@@ -465,7 +475,8 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 if stock_pending:
                     store.request_stock(item)
                 if not product.in_stock:
-                    store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes*60)
+                    if not branch:
+                        store.priced(item, 'not_buyable', None, cfg.inventory.bid_refresh_minutes*60)
                     continue
                 # GOAT needs an exact stocked size. StockX may still support a sizeless item.
                 product_goat = goat if goat_screen and stock_fresh and goat_sized_stock(product) else None
@@ -474,9 +485,9 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     product_goat.needs_chart = requires_size_chart(product, cfg)
                     product_goat.inventory_signal = changed
                 market_room = market_calls < cfg.stockx.market_calls_per_scan and not stock_pending
-                if browser:
+                if pickup:
                     # Preserve unknown historical rows in inventory, never pass
-                    # them to the market matcher as current browser evidence.
+                    # them to the market matcher as current pickup evidence.
                     product = product.model_copy(update={'sizes': [
                         s for s in product.sizes if s.in_stock is True]})
                 opportunities, used = await _evaluate_product(product, cfg, store.db, resolver,
@@ -496,12 +507,13 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 if status in ('unavailable', 'matched') and not error:
                     error = 'GOAT bid response could not be checked'
                 for opp in opportunities:
-                    if browser:
-                        evidence = browser[1]
+                    if pickup:
+                        evidence = pickup[1]
                         shops = evidence['branches'].get(opp.size_label)
                         if (not shops or opp.size_system.upper() != 'EU' or
                                 opp.retail.price != evidence['prices'][opp.size_label] or
-                                not sportland_browser.fresh(evidence['at'])):
+                                not sportland_browser.fresh(evidence['at']) or
+                                (branch and not sportland_pickup.current(store.db, evidence))):
                             continue
                         from .ghost_stores import SPORTLAND
                         local = [s for s in shops if s in SPORTLAND.values()
@@ -539,9 +551,10 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     wait = max(wait, market_wait)
             if not dry_run and (profitable or item['profitable']):
                 wait = followup_seconds(cfg, store.db, item, confirmed_opps, stats.alerts_sent, error, wait)
-            store.priced(item, status, error, wait, profitable)
-            if browser:
-                if profitable or stats.error:
+            if not branch:
+                store.priced(item, status, error, wait, profitable)
+            if pickup:
+                if not branch and (profitable or stats.error):
                     # Obtain a fresh page for a hot followup or failed delivery.
                     with store.db.conn:
                         store.db.conn.execute("""UPDATE inventory_state SET
@@ -550,10 +563,13 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                             (name, product.url, item['revision']))
                     if stats.error:
                         store.retry_confirmation(name, product.url, now())
-                store.db.kv_set('sportland:browser:priced', json.dumps(dict(
+                if branch and stats.error:
+                    store.retry_confirmation(name, product.url, now())
+                channel = 'branch' if branch else 'browser'
+                store.db.kv_set(f'sportland:{channel}:priced', json.dumps(dict(
                     at=now(), sku=product.style_code, sizes=len(product.sizes),
                     profitable=profitable, delivered=stats.alerts_sent, status=status)))
-                log.info('Sportland browser %s: %d sizes, %s, %d alerts delivered',
+                log.info('Sportland %s %s: %d sizes, %s, %d alerts delivered',channel,
                          product.style_code, len(product.sizes), status, stats.alerts_sent)
             store.db.kv_set('scanner_heartbeat', now())
             store.db.kv_set('inventory:last_bid_progress', json.dumps({
@@ -727,10 +743,12 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         extra = []
         if ('sportland' in live_shops and 'sportland' in names and not dry_run
                 and not retailer_filter and cfg.execution_country == "EE"
-                and not cfg.operator_profile_id and os.environ.get("ARB_HOSTED_PICKUP") == "1"
-                and os.environ.get("ARB_SPORTLAND_KUST", "1") == "1"):
-            from .sportland_kust import run as run_sportland_kust
-            extra.append(run_sportland_kust(cfg))
+                and not cfg.operator_profile_id and os.environ.get("ARB_HOSTED_PICKUP") == "1"):
+            if notifier is not None:
+                sportland_pickup.enable(db)
+            if os.environ.get("ARB_SPORTLAND_KUST", "1") == "1":
+                from .sportland_kust import run as run_sportland_kust
+                extra.append(run_sportland_kust(cfg))
         if (cfg.inventory.style_watch and not dry_run and not retailer_filter
                 and cfg.execution_country == "EE" and not cfg.operator_profile_id):
             from .style_watch import run_style_watch

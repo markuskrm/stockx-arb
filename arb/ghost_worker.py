@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import time
 from threading import Thread
@@ -101,6 +102,9 @@ class GhostWorker:
             inputs = Inputs()
         retail_db = Database.open_worker(self.database)
         try:
+            if os.environ.get("ARB_HOSTED_PICKUP") == "1":
+                from .sportland_pickup import enable
+                enable(retail_db)
             market["account"] = await reconcile(retail_db, market.get("ghost", {}).get("stockx_read"))
             state, report = await refresh(market, previous, controls, inputs=inputs,
                                           retail_db=retail_db, pickup_budget=200)

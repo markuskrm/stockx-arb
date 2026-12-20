@@ -338,3 +338,118 @@ def test_hosted_worker_waits_reserves_then_prices(tmp_path, monkeypatch):
         assert json.loads(db.kv_get(bridge.LAST))['accepted']==1
     finally:
         db.close()
+
+
+def branch_item():
+    def variant(size, option, status):
+        return dict(product=dict(
+            sku='HQ2010_005_' + size, footwear_size=option, stock_status=status,
+            price={'maximalPrice': {'amount': dict(currency='EUR', value=79)}},
+            assigned_sources=[dict(name='Sportland Viru', source_code='2975',
+                                   city='Tallinn', status=1, available_qty=2)]))
+    return dict(url_key='jordan_hq2010_005', sku='HQ2010_005',
+                configurable_options=[dict(attribute_code='footwear_size', values=[
+                    dict(value_index=17, label='42'), dict(value_index=18, label='44')])],
+                variants=[variant('42', 17, 'IN_STOCK'), variant('44', 18, 'OUT_OF_STOCK')])
+
+
+def branch_fetch(shop, items, *, age=0, outlet=False, approved=True, sku=None, redirected=False):
+    from email.utils import formatdate
+    from types import SimpleNamespace
+    import httpx
+    from arb.retailers.sportland_store import pickup_batch
+    db, cfg, store, p = shop
+
+    async def get(url):
+        return httpx.Response(200, request=httpx.Request('GET', url if not redirected else p.url),
+                              headers={'Date': formatdate(time.time()+1, usegmt=True), 'Age': str(age)},
+                              json={'data': {'products': {'items': items}}})
+    fetcher = SimpleNamespace(db=db, get_response=get)
+    return asyncio.run(pickup_batch(fetcher, {'jordan_hq2010_005': sku or p.style_code},
+                                    approved_only=approved, include_shelf_signals=True, outlet=outlet))
+
+
+def test_branch_to_scanner_uses_exact_pickup_only(shop, monkeypatch):
+    from arb import sportland_pickup as shared
+    db, cfg, store, p = shop
+    shared.enable(db)
+    notifier = AsyncMock()
+    notifier.send.return_value = True
+    blocked = AsyncMock(side_effect=AssertionError('Pickup already verified'))
+    monkeypatch.setattr(PoliteFetcher, 'get', blocked)
+    monkeypatch.setattr(PoliteFetcher, 'get_response', blocked)
+    for i in range(2):
+        result = branch_fetch(shop, [branch_item()])
+        # The research board can inspect shelf stock. The scanner must exclude it.
+        assert 'Sportland Viru' in result['jordan_hq2010_005'][1]['44']
+        db.retailer_host_cooldown(bridge.HOST, time.time()+3600)
+        consume(shop, notifier)
+        summary = json.loads(db.kv_get('sportland:branch:priced'))
+        assert summary['delivered'] == 1-i
+        assert summary['sizes'] == 1
+        assert not store.state(p.retailer, p.url)['stock_checked_at']
+        assert not store.product(p.retailer, p.url).price_verified
+        assert shared.take(store, cfg) is None
+        assert db.retailer_host_cooldown(bridge.HOST) > time.time()+3500
+    notifier.send.assert_awaited_once()
+    assert 'Sportland Viru' in notifier.send.call_args.args[0]
+    blocked.assert_not_awaited()
+
+
+@pytest.mark.parametrize('bad', [
+    'out_of_stock', 'supplier_sku', 'child_sku', 'price', 'money', 'quantity', 'disabled', 'unapproved',
+    'age', 'duplicate_product', 'duplicate_variant', 'duplicate_label', 'size', 'redirect', 'outlet',
+    'research_only', 'request_sku', 'no_opt_in'])
+def test_bad_branch_evidence_excluded(shop, bad):
+    from arb import sportland_pickup as shared
+    db, cfg, store, p = shop
+    if bad != 'no_opt_in':
+        shared.enable(db)
+    item = branch_item()
+    child = item['variants'][0]['product']
+    source = child['assigned_sources'][0]
+    values = item['configurable_options'][0]['values']
+    if bad == 'out_of_stock':
+        child['stock_status'] = 'OUT_OF_STOCK'
+    if bad == 'supplier_sku':
+        item['sku'] = 'HQ2010_009'
+    if bad == 'child_sku':
+        del child['sku']
+    if bad == 'price':
+        item['price'] = child.pop('price')
+    if bad == 'money':
+        child['price']['maximalPrice']['amount']['currency'] = 'USD'
+    if bad == 'quantity':
+        source['available_qty'] = 0
+    if bad == 'disabled':
+        source['status'] = 0
+    if bad == 'unapproved':
+        source['source_code'] = '1111'
+    if bad == 'duplicate_variant':
+        item['variants'].append(item['variants'][0])
+    if bad == 'duplicate_label':
+        values[1]['label'] = values[0]['label']
+    if bad == 'size':
+        values[0]['label'] = 'XL'
+    branch_fetch(shop, [item, item] if bad == 'duplicate_product' else [item],
+                 age=300 if bad == 'age' else 0, outlet=bad == 'outlet',
+                 redirected=bad == 'redirect', approved=bad != 'research_only',
+                 sku='HQ2010-009' if bad == 'request_sku' else None)
+    assert shared.take(store, cfg) is None
+    assert not store.state(p.retailer, p.url)['stock_checked_at']
+
+
+def test_branch_evidence_can_be_superseded_before_delivery(shop):
+    from arb import sportland_pickup as shared
+    db, cfg, store, p = shop
+    shared.enable(db)
+    branch_fetch(shop, [branch_item()])
+    _, row = shared.take(store, cfg)
+    assert shared.current(db, row)
+    branch_fetch(shop, [])
+    assert not shared.current(db, row)
+    assert shared.take(store, cfg) is None
+    branch_fetch(shop, [branch_item()])
+    store.catalog(p)
+    assert shared.take(store, cfg) is None
+    assert not store.state(p.retailer, p.url)['stock_checked_at']
