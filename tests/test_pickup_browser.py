@@ -115,6 +115,18 @@ def test_browser_respects_and_propagates_shared_refusals(shop):
     assert not db.retailer_host_cooldown('ballzy.eu')
 
 
+def test_repeated_browser_refusals_wait_longer(shop):
+    db,cfg,store,p = shop
+    for expected in (3600, 7200, 14400, 21600):
+        db.kv_set('retailer:host:'+bridge.HOST,'{}')
+        job = bridge.lease(db,cfg)
+        bridge.submit(db,dict(id=job['id'],rows=[],status=403,pause=3600))
+        wait = db.retailer_host_cooldown(bridge.HOST)-time.time()
+        assert expected-5 < wait <= expected
+        # The outlet and the other country shops wait with it.
+        assert db.retailer_host_cooldown('outlet.sportland.ee') == db.retailer_host_cooldown(bridge.HOST)
+
+
 def test_missing_browser_listing_does_not_clear_stock_or_recheck(shop):
     db,cfg,store,p=shop
     job = bridge.lease(db,cfg)

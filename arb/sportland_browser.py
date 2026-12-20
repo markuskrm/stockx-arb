@@ -17,7 +17,7 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 
-from .db import Database
+from .db import Database, SPORTLAND_REFUSAL_STREAK, sportland_refusal_pause
 from .inventory_store import now, later
 from .inventory_schedule import background_stock_wait
 from .models import Product, RetailSize
@@ -188,6 +188,15 @@ def submit(db, data):
             host = json.loads(db.kv_get(key) or '{}')
             status = data.get('status')
             floor = 3600 if status in (401, 403, 429) else 120
+            if status in (401, 403):
+                # The browser takes the first turn after a quiet period, so it
+                # carries the same lengthening pause as the HTTP checks.
+                try:
+                    streak = int(db.kv_get(SPORTLAND_REFUSAL_STREAK) or 0) + 1
+                except (TypeError, ValueError):
+                    streak = 1
+                _set(db, SPORTLAND_REFUSAL_STREAK, streak)
+                floor = max(floor, sportland_refusal_pause(streak))
             host['until'] = max(host.get('until', 0), stamp + max(pause, floor))
             _set(db, key, host)
             if status in (401, 403, 429):
@@ -205,6 +214,7 @@ def submit(db, data):
                 db.conn.executemany("UPDATE sportland_sweep SET checked=? WHERE url=?",
                     [(now(),u) for u in missing | {r['url'] for r in rows}])
             _set(db, INBOX, rows)
+            _set(db, SPORTLAND_REFUSAL_STREAK, 0)
             # Leave a quiet gap after rendering, then let normal catalog, stock
             # and price workers resume between browser sessions.
             _set(db, OWNER, stamp+max(job['delay'],15))

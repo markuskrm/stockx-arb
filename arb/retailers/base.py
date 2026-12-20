@@ -24,6 +24,8 @@ from urllib.parse import urlparse
 import httpx
 
 from ..config import RetailerConfig
+from ..db import (SPORTLAND_GROUP_DELAY_S, SPORTLAND_REFUSAL_STREAK, SPORTLAND_SITEMAP_HOURS,
+                  pacing_host, sportland_refusal_pause)
 from ..models import Product
 from ..stockx.client import _retry_after_seconds
 
@@ -86,14 +88,35 @@ class PoliteFetcher:
         until = time.time() + seconds if seconds else 0
         if self.db is not None:
             return self.db.retailer_host_cooldown(host, until)
-        state = _HOST_STATE.setdefault(host, {})
+        state = _HOST_STATE.setdefault(pacing_host(host), {})
         state["until"] = max(state.get("until", 0), until)
         return state["until"]
+
+    def _refusal_streak(self, host: str, *, refused: bool) -> int:
+        """Count Sportland-group refusals once per quiet period; clear on success."""
+        get, put = getattr(self.db, 'kv_get', None), getattr(self.db, 'kv_set', None)
+        if pacing_host(host) != 'sportland.ee' or get is None or put is None:
+            return 1
+        try:
+            streak = int(get(SPORTLAND_REFUSAL_STREAK) or 0)
+        except (TypeError, ValueError):
+            streak = 0
+        if not refused:
+            if streak:
+                put(SPORTLAND_REFUSAL_STREAK, '0')
+            return 0
+        # Two requests already in flight can both be refused. That is one refusal.
+        if self._cooldown(host) <= time.time():
+            streak += 1
+            put(SPORTLAND_REFUSAL_STREAK, str(streak))
+        return max(streak, 1)
 
     def _refused(self, host: str, resp: httpx.Response, *, robots=False) -> None:
         # Repeated scans must not reset the server's requested quiet period.
         floor = _retry_after_seconds(resp.headers.get("Retry-After")) or 0
         seconds = max(3600 if resp.status_code in (401, 403) else 1800, floor)
+        if resp.status_code in (401, 403) and pacing_host(host) == 'sportland.ee':
+            seconds = max(seconds, sportland_refusal_pause(self._refusal_streak(host, refused=True)))
         until = self._cooldown(host, seconds)
         self._note_failure(host, f"HTTP {resp.status_code}; cooldown {seconds:.0f}s")
         self._given_up.add(host)
@@ -118,6 +141,8 @@ class PoliteFetcher:
 
     def _note_success(self, host: str) -> None:
         self._consecutive_failures[host] = 0
+        if pacing_host(host) == 'sportland.ee':
+            self._refusal_streak(host, refused=False)
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -175,7 +200,7 @@ class PoliteFetcher:
 
     async def _wait_turn(self, host: str, rp) -> bool:
         """Compatibility helper for callers only waiting on a host's pace."""
-        delay = self._delay(rp)
+        delay = self._delay(rp, host)
         while True:
             if self._cooldown(host) > time.time():
                 return False
@@ -184,19 +209,23 @@ class PoliteFetcher:
                 return True
             await asyncio.sleep(wait)
 
-    def _delay(self, rp):
+    def _delay(self, rp, host=None):
         delay = self.base_delay_s
         if rp is not None:
             crawl_delay = rp.crawl_delay(USER_AGENT) or rp.crawl_delay("*")
             if crawl_delay:
                 delay = max(delay, float(crawl_delay))
+        # Every Sportland hostname draws from one turn, so the gap is the
+        # whole group's request rate. A zero delay is an offline test client.
+        if delay > 0 and host and pacing_host(host) == 'sportland.ee':
+            delay = max(delay, SPORTLAND_GROUP_DELAY_S)
         return delay * (1 + random.random() * 0.3)
 
     def _claim_turn(self, host, delay):
         now = time.time()
         if self.db is not None:
             return self.db.retailer_host_turn(host, delay, now)
-        state = _HOST_STATE.setdefault(host, {})
+        state = _HOST_STATE.setdefault(pacing_host(host), {})
         delay = max(delay, state.get("delay", 0))
         wait = state.get("last", 0) + delay - now
         if wait <= 0:
@@ -210,7 +239,7 @@ class PoliteFetcher:
         Claim the persisted turn immediately before sending, not before
         waiting for the global slot, so pacing also holds across processes.
         """
-        delay = self._delay(rp)
+        delay = self._delay(rp, host)
         while True:
             if self._cooldown(host) > time.time():
                 self._note_failure(host, "shared host cooldown")
@@ -330,7 +359,10 @@ class RetailerScraper(ABC):
         key = f"sitemap:{self.name}"
         if self.db is not None and (raw := self.db.kv_get(key)):
             data = json.loads(raw)
-            if time.time() - data["fetched_at"] < self.cfg.sitemap_refresh_hours * 3600:
+            hours = self.cfg.sitemap_refresh_hours
+            if any(pacing_host(urlparse(u).netloc.lower()) == 'sportland.ee' for u in sitemap_urls):
+                hours = max(hours, SPORTLAND_SITEMAP_HOURS)
+            if time.time() - data["fetched_at"] < hours * 3600:
                 return data["slugs"]
         slugs: list[str] = []
         for url in sitemap_urls[:max_sitemaps]:

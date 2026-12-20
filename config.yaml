@@ -324,7 +324,9 @@ retailers:
     sitemap_slice_per_scan: 1200
     graphql_batch_size: 40
     slug_filters: []            # map the entire shop catalog
-    sitemap_refresh_hours: 0.25
+    # The sitemap is over 10 MB. The scanner never reads it more often than
+    # every six hours for any Sportland hostname, whatever is set here.
+    sitemap_refresh_hours: 6
 
   # sportsdirect.ee: NOT implemented â€” the site drops connections from
   # non-browser clients (Frasers bot wall, verified 2026-07-27). Respecting

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import re
 import sqlite3
 from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
@@ -182,6 +183,37 @@ CREATE TABLE IF NOT EXISTS goat_api_requests (
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+# Sportland's country shops and outlets are separate hostnames on one
+# platform. Pacing each hostname on its own let the scanner send seven
+# independent request streams at that platform (about 740 connections an hour
+# from 2026-12-16), and on 2026-12-18 every one of those hostnames began
+# answering 403. They share one request turn and one quiet period.
+_SPORTLAND_GROUP = re.compile(r"(?:[a-z0-9-]+\.)?sportland\.(?:ee|lv|lt|fi)")
+
+
+def pacing_host(host: str) -> str:
+    """The host whose turn and cooldown a request to `host` must use."""
+    return "sportland.ee" if _SPORTLAND_GROUP.fullmatch(host or "") else host
+
+
+# One request every ten seconds across the whole group is at most 360 an hour,
+# close to the 210-280 connections an hour that ran without refusals for weeks.
+SPORTLAND_GROUP_DELAY_S = 10.0
+# The published sitemap is over 10 MB. Reading it every 15 minutes was about
+# 1 GB a day for a file that lists the same products for hours.
+SPORTLAND_SITEMAP_HOURS = 6.0
+# A refusal is an answer, not a transient fault. Each further refusal waits
+# longer before the next single check, so a blocked scanner asks four times a
+# day instead of on every hostname every hour.
+SPORTLAND_REFUSAL_STREAK = "sportland:refusal_streak"
+SPORTLAND_REFUSAL_PAUSES = (3600, 7200, 14400, 21600)
+
+
+def sportland_refusal_pause(streak: int) -> int:
+    steps = SPORTLAND_REFUSAL_PAUSES
+    return steps[min(max(int(streak), 1), len(steps)) - 1]
 
 
 class Database:
@@ -816,7 +848,7 @@ class Database:
 
         Do not book future slots: a cooling host must not accumulate a queue.
         """
-        key = f"retailer:host:{host}"
+        key = f"retailer:host:{pacing_host(host)}"
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             state = json.loads(self.kv_get(key) or "{}")
@@ -834,7 +866,7 @@ class Database:
             raise
 
     def retailer_host_cooldown(self, host: str, until: float = 0) -> float:
-        key = f"retailer:host:{host}"
+        key = f"retailer:host:{pacing_host(host)}"
         if not until:
             return json.loads(self.kv_get(key) or "{}").get("until", 0)
         self.conn.execute("BEGIN IMMEDIATE")
