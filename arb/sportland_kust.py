@@ -421,6 +421,7 @@ async def cycle(db, state, fetcher, index):
 
 async def run(cfg):
     """An independent, restartable reader running only in the hosted inventory process."""
+    inspect = now() < '2026-12-20T08:20:00'
     while True:
         try:
             with closing(Database.open_worker(cfg.db_file)) as db:
@@ -430,6 +431,12 @@ async def run(cfg):
                 fetcher = PoliteFetcher(8,db)
                 fetcher._http.follow_redirects=False
                 try:
+                    if inspect and db.retailer_host_cooldown(HOST)<=time.time() and state.get('defer',0)<=time.time():
+                        inspect=False
+                        try:
+                            await _inspect_sizes(db,fetcher)
+                        except Exception as exc:
+                            log.warning("Sportland variant check failed (%s)",type(exc).__name__)
                     deadline = time.monotonic()+900
                     while True:
                         delay = await cycle(db,state,fetcher,index)
@@ -441,3 +448,51 @@ async def run(cfg):
         except Exception as exc:
             log.warning("Sportland Kust reader deferred (%s)",type(exc).__name__)
             await asyncio.sleep(300)
+
+async def _inspect_sizes(db,fetcher):
+    """Bounded comparison of public, merchant-attributed fields. No changes to inventory."""
+    def emit(**kw):
+        log.info("Sportland variant check %s",json.dumps(kw,ensure_ascii=False))
+    seen = (datetime.now(timezone.utc)-timedelta(seconds=MAX_AGE)).isoformat()
+    raw = db.conn.execute("""SELECT path,name,price,category,observed FROM sportland_kust
+        WHERE status='in' AND observed>=? ORDER BY observed DESC""",(seen,)).fetchall()
+    shoes=[x for x in raw if x['category']=='246' or catalog.FOOTWEAR.search(x['name'])]
+    # Include ambiguous numbers as leads, never as size proof.
+    tagged=[r for r in shoes if re.search(r'(?:\bEU[ -]?|(?<!\w))(?:[2-4]\d|5[0-4])(?:[.,]5| [12]/3)?(?:\s*EU)?$',r['name'],re.I)]
+    explicit=[r for r in shoes if re.search(r'\b(?:size|suurus|EU)\s*[: -]?\s*\d\d\b|\d\d\s*EU\b',r['name'],re.I)]
+    watched=[r for r in shoes if re.search(r'calm.*slide|610t|velocity nitro|campus 00s street|9060r|hyperboost edge',r['name'],re.I)]
+    emit(total=len(raw),footwear_candidates=len(shoes),numeric_endings=len(tagged),explicit_sizes=len(explicit),
+         sportland_size_ids=db.conn.execute("SELECT count(*) FROM inventory_sizes WHERE retailer='sportland' AND ean IS NOT NULL AND ean!=''").fetchone()[0],
+         market_gtins=db.conn.execute("SELECT count(*) FROM stockx_gtins WHERE found=1").fetchone()[0],
+         watch_titles=[r['name'][:46] for r in watched[:6]])
+    groups=[explicit,tagged,watched]
+    chosen={'/en/p/adidas-predator-league-2'}
+    for rows in groups:
+        for x in rows[:3]:
+            chosen.add(x['path'])
+    for path in sorted(chosen, key=lambda p:('calm' not in p,'610t' not in p,'adidas-predator-league-2' not in p,p)):
+        if not PATH.fullmatch(path) or not any(r['path']==path for r in raw):
+            continue
+        response = await fetcher.get_response(BASE+path)
+        if response is None or str(response.url)!=BASE+path:
+            emit(unavailable=path)
+            break
+        body=response.text
+        pd=[]
+        for block in re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>',body,re.S|re.I):
+            try:
+                obj=json.loads(block)
+            except ValueError:
+                continue
+            if isinstance(obj,dict) and obj.get('@type') in ('Product','ProductGroup'):
+                pd.append(obj)
+        public=re.sub(r"<(script|style|svg)\b[^>]*>.*?</\1\s*>", "", body, flags=re.I|re.S)
+        rows=[part.partition('</li>')[0] for part in public.split('data-testid="offer-row"')[1:]
+              if 'href="/en/shop/sportland"' in part.partition('</li>')[0]]
+        fields={k:v for m in pd for k,v in m.items() if k in ('sku','gtin','gtin13','size','mpn','productID','name') and isinstance(v,(str,int))}
+        shapes=[sorted((m.get('offers') or {}).keys()) if isinstance(m.get('offers'),dict) else 'list' for m in pd]
+        def txt(s):
+            return re.sub(r'\s+',' ',re.sub(r'<[^>]+>',' ',s)).strip()
+        emit(path=path,fields=fields,offer_fields=shapes,merchant=[txt(row)[:140] for row in rows][:2],
+             variant_tags=[k for k in sorted(set(re.findall(r'data-testid="([^"]+)"',public))) if re.search(r'variant|size|gtin|ean',k)][:10])
+    emit(finished=True)
