@@ -14,9 +14,11 @@ import signal
 import sqlite3
 import subprocess
 import sys
+from tempfile import gettempdir
 import threading
 import time
 
+from . import page_cache
 from .config import Secrets, data_dir, load_config
 from .db import Database
 from .ghost_worker import GhostWorker
@@ -237,6 +239,20 @@ class Runtime(ResumableUpload):
                 self.child.wait(timeout=5)
 
 
+def cache_roots(directory):
+    """Where the large files live: the data volume (state.db, probe files) and the temporary folder."""
+    return [Path(directory), Path(gettempdir())]
+
+
+def start_cache_trim(directory, environment):
+    """Keep the page cache of the data volume small; Railway bills it as memory (20 December 2026)."""
+    limit, interval = page_cache.settings(environment)
+    thread = threading.Thread(target=page_cache.cache_loop, args=(cache_roots(directory),),
+                              kwargs={'limit_bytes': limit, 'interval': interval}, name='page-cache', daemon=True)
+    thread.start()
+    return thread
+
+
 def main():
     from .tls import configure_system_trust
     configure_system_trust()
@@ -244,6 +260,7 @@ def main():
     if not os.environ.get('DASHBOARD_USERNAME') or not os.environ.get('DASHBOARD_PASSWORD'):
         raise SystemExit('Railway requires dashboard credentials')
     runtime = Runtime(load_config(), data_dir())
+    start_cache_trim(runtime.directory, os.environ)
     from .goat.budget import bind_service_balance
     bind_service_balance(runtime.cfg.db_file)
     from .packet_credentials import source_status
