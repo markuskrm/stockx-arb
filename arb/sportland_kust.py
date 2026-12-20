@@ -421,7 +421,7 @@ async def cycle(db, state, fetcher, index):
 
 async def run(cfg):
     """An independent, restartable reader running only in the hosted inventory process."""
-    inspect = now() < '2026-12-20T08:20:00'
+    inspect = now() < '2026-12-20T08:24:00'
     while True:
         try:
             with closing(Database.open_worker(cfg.db_file)) as db:
@@ -468,7 +468,7 @@ async def _inspect_sizes(db,fetcher):
     groups=[explicit,tagged,watched]
     chosen={'/en/p/adidas-predator-league-2'}
     for rows in groups:
-        for x in rows[:3]:
+        for x in rows[:5]:
             chosen.add(x['path'])
     for path in sorted(chosen, key=lambda p:('calm' not in p,'610t' not in p,'adidas-predator-league-2' not in p,p)):
         if not PATH.fullmatch(path) or not any(r['path']==path for r in raw):
@@ -493,6 +493,16 @@ async def _inspect_sizes(db,fetcher):
         shapes=[sorted((m.get('offers') or {}).keys()) if isinstance(m.get('offers'),dict) else 'list' for m in pd]
         def txt(s):
             return re.sub(r'\s+',' ',re.sub(r'<[^>]+>',' ',s)).strip()
+        picker=public.partition('data-testid="variant-picker"')[2]
+        options=[]
+        if picker:
+            import html
+            sub=picker.partition("</section>")[0][:14000]
+            options=re.findall(r'(?:aria-label|alt|title)="([^"]+)"',sub)
+            options=list(dict.fromkeys(html.unescape(s)[:75] for s in options if s))
+            emit(variants=path,labels=options[:6],content=txt(sub.partition('>')[2])[:170])
+        offers=[(txt(v.partition('>')[2])[:130],re.findall(r'data-testid="([^"]+)"',v)[:11]) for v in rows]
+        emit(shop=path,offers=offers[:2])
         emit(path=path,fields=fields,offer_fields=shapes,merchant=[txt(row)[:140] for row in rows][:2],
              variant_tags=[k for k in sorted(set(re.findall(r'data-testid="([^"]+)"',public))) if re.search(r'variant|size|gtin|ean',k)][:10])
     emit(finished=True)
