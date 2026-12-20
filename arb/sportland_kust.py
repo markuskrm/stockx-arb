@@ -421,7 +421,6 @@ async def cycle(db, state, fetcher, index):
 
 async def run(cfg):
     """An independent, restartable reader running only in the hosted inventory process."""
-    check = datetime.now(timezone.utc) < datetime(2026,12,20,12,34,tzinfo=timezone.utc)
     while True:
         try:
             with closing(Database.open_worker(cfg.db_file)) as db:
@@ -431,12 +430,6 @@ async def run(cfg):
                 fetcher = PoliteFetcher(8,db)
                 fetcher._http.follow_redirects=False
                 try:
-                    if check and db.retailer_host_cooldown(HOST)<=time.time() and state.get('defer',0)<=time.time():
-                        check=False
-                        try:
-                            await _check_independent_offers(db,fetcher)
-                        except Exception as exc:
-                            log.warning("Sportland offer mapping unavailable (%s)",type(exc).__name__)
                     deadline = time.monotonic()+900
                     while True:
                         delay = await cycle(db,state,fetcher,index)
@@ -448,68 +441,3 @@ async def run(cfg):
         except Exception as exc:
             log.warning("Sportland Kust reader deferred (%s)",type(exc).__name__)
             await asyncio.sleep(300)
-
-
-async def _check_independent_offers(db, fetcher):
-    """One bounded check of the public offers already listed in our price dashboard.
-    Never follow merchant or affiliate links. No inventory or notification writes.
-    """
-    import html
-    from urllib.parse import urlsplit, parse_qsl
-    def emit(**kw):
-        log.info("Sportland offer mapping %s", json.dumps(kw,ensure_ascii=False))
-    cutoff=(datetime.now(timezone.utc)-timedelta(seconds=MAX_AGE)).isoformat()
-    raw=db.conn.execute("""SELECT name,price,path,regular,category,hint_url FROM sportland_kust
-        WHERE observed>=? AND status='in' ORDER BY first_seen DESC, observed DESC""",(cutoff,)).fetchall()
-    # Broad discovery only. Product version numbers are not sizes.
-    number=r'(?:[2-4]\d|5[0-5])(?:[.,]5|[ -]?[12]/[23]|[½⅓⅔])?'
-    specific=re.compile(r'(?<!\w)(?:eu|eur|size|suurus|nr\.?)\s*[:=-]?\s*'+number+r'(?!\d)|(?<!\d)'+number+r'\s*(?:eu|eur)\b|[\[(]\s*'+number+r'\s*[\])]|(?<!\d)(?:[2-4]\d|5[0-5])(?:[.,]5|[ -]?[12]/[23]|[½⅓⅔])(?!\d)',re.I)
-    shoe=[r for r in raw if r['category']=='246' or catalog.FOOTWEAR.search(r["name"])]
-    signal=[r for r in raw if specific.search(r["name"])]
-    signals=[r for r in shoe if specific.search(r["name"])]
-    numbers=[r for r in shoe if re.search(r'(?<!\w)'+number+r'(?!\w)',r['name'])]
-    ids=[r for r in raw if re.search(r'(?<!\d)\d{12,14}(?!\d)',r['name'])]
-    emit(total=len(raw),footwear=len(shoe),size_patterns=len(signal),shoe_patterns=len(signals),
-         possible_code=len(ids),numbers=len(numbers),examples=[r['name'][:72] for r in (signals+signal+numbers)[:8]])
-    targets={}
-    for group,limit in [(signals,4),(signal,2),(ids,1),
-                         ([r for r in shoe if re.search(r'adidas.*predator league|nike.*(air max|dunk low)',r['name'],re.I)],2),
-                         ([r for r in shoe if r['regular'] and r['hint_url']],2),
-                         ([r for r in shoe if r['regular']],2), (numbers,2)]:
-        for r in group[:limit]:
-            targets[r['path']]=r
-    for path,card in list(targets.items())[:9]:
-        if not PATH.fullmatch(path) or db.retailer_host_cooldown(HOST)>time.time():
-            break
-        res=await fetcher.get_response(BASE+path)
-        if res is None or str(res.url)!=BASE+path or len(res.content)>8_000_000:
-            emit(stopped=path)
-            break
-        body=res.text
-        clean=re.sub(r"<(script|style|svg)\b[^>]*>.*?</\1\s*>", "", body, flags=re.I|re.S)
-        rows=[part.partition('</li>')[0] for part in clean.split('data-testid="offer-row"')[1:]
-              if 'href="/en/shop/sportland"' in part.partition('</li>')[0]]
-        def key_tags(data):
-            return sorted(set(k for k in re.findall(r'[\s"]((?:data-|aria-|itemprop)[a-zA-Z0-9_-]{0,40})=',data)
-                              if k not in ('data-testid','aria-hidden','aria-label','aria-describedby')))[:18]
-        def schema_keys(data):
-            return sorted(set(re.findall(r'"([A-Za-z0-9_-]{0,22}(?:size|sku|mpn|gtin|ean|variant|availabilit|stockStatus|stockQuantity)[A-Za-z0-9_-]{0,20})"\s*:',data,re.I)))[:26]
-        attrs=[]
-        for row in rows[:2]:
-            urls=[]
-            for link in re.findall(r'href="([^"]+)"',row):
-                url=urlsplit(html.unescape(link))
-                if url.path=='/en/shop/sportland':
-                    continue
-                urls.append(dict(host=url.hostname or 'local',route=url.path.strip('/').split('/')[0][:20] if url.path.startswith(('/out/','/go/','/product/','/en/')) else 'other',
-                                 params=sorted({k for k,_ in parse_qsl(url.query) if re.fullmatch(r'[\w-]{1,30}',k)})[:10]))
-            label=html.unescape(re.sub(r'\s+',' ',re.sub(r'<[^>]+>',' ',row.partition('>')[2]))).strip()
-            attrs.append(dict(markup=key_tags(row),has_size=bool(specific.search(label)),
-                              offer_code=bool(re.search(r'\b(?:SKU|GTIN|EAN|MPN|product code|product ID|footwear_size)\b',label,re.I)),
-                              links=urls[:2],price_stamp=re.findall(r'Price updated (?:yesterday|today) at \d\d:\d\d',label)[:1]))
-        annotations=html.unescape(body).replace('\\"','"')
-        ld=re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>',body,re.S|re.I)
-        emit(item=path,eur=card['price']/100,merchant=attrs,
-             embedded=schema_keys(annotations),public_schema=schema_keys(" ".join(ld)),
-             variant_specifiers=sorted(set(re.findall(r'data-testid="([^"]*(?:size|gtin|sku|attribute|variation|variant|barcode)[^"]*)"',clean,re.I)))[:10])
-    emit(complete=True)
