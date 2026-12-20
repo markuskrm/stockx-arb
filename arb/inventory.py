@@ -746,6 +746,9 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                 and not cfg.operator_profile_id and os.environ.get("ARB_HOSTED_PICKUP") == "1"):
             if notifier is not None:
                 sportland_pickup.enable(db)
+                if getattr(db, "share_sportland_pickups", False) is True:
+                    log.info("Sportland branch pricing ready, evidence expires after %d seconds",
+                             sportland_browser.MAX_AGE)
             if os.environ.get("ARB_SPORTLAND_KUST", "1") == "1":
                 from .sportland_kust import run as run_sportland_kust
                 extra.append(run_sportland_kust(cfg))

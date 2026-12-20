@@ -345,9 +345,11 @@ def branch_item():
         return dict(product=dict(
             sku='HQ2010_005_' + size, footwear_size=option, stock_status=status,
             price={'maximalPrice': {'amount': dict(currency='EUR', value=79)}},
+            price_range={'minimum_price': {'final_price': dict(currency='EUR', value=79),
+                                           'regular_price': dict(currency='EUR', value=79)}},
             assigned_sources=[dict(name='Sportland Viru', source_code='2975',
                                    city='Tallinn', status=1, available_qty=2)]))
-    return dict(url_key='jordan_hq2010_005', sku='HQ2010_005',
+    return dict(url_key='jordan_hq2010_005', sku='HQ2010_005', stock_status='IN_STOCK',
                 configurable_options=[dict(attribute_code='footwear_size', values=[
                     dict(value_index=17, label='42'), dict(value_index=18, label='44')])],
                 variants=[variant('42', 17, 'IN_STOCK'), variant('44', 18, 'OUT_OF_STOCK')])
@@ -361,6 +363,9 @@ def branch_fetch(shop, items, *, age=0, outlet=False, approved=True, sku=None, r
     db, cfg, store, p = shop
 
     async def get(url):
+        from urllib.parse import unquote
+        if not outlet and approved and getattr(db, 'share_sportland_pickups', False):
+            assert 'sku url_key stock_status' in unquote(url) and 'final_price' in unquote(url)
         return httpx.Response(200, request=httpx.Request('GET', url if not redirected else p.url),
                               headers={'Date': formatdate(time.time()+1, usegmt=True), 'Age': str(age)},
                               json={'data': {'products': {'items': items}}})
@@ -399,7 +404,8 @@ def test_branch_to_scanner_uses_exact_pickup_only(shop, monkeypatch):
 @pytest.mark.parametrize('bad', [
     'out_of_stock', 'supplier_sku', 'child_sku', 'price', 'money', 'quantity', 'disabled', 'unapproved',
     'age', 'duplicate_product', 'duplicate_variant', 'duplicate_label', 'size', 'redirect', 'outlet',
-    'research_only', 'request_sku', 'no_opt_in'])
+    'research_only', 'request_sku', 'no_opt_in', 'parent_out', 'final_currency',
+    'final_missing', 'price_conflict', 'same_child'])
 def test_bad_branch_evidence_excluded(shop, bad):
     from arb import sportland_pickup as shared
     db, cfg, store, p = shop
@@ -411,6 +417,16 @@ def test_bad_branch_evidence_excluded(shop, bad):
     values = item['configurable_options'][0]['values']
     if bad == 'out_of_stock':
         child['stock_status'] = 'OUT_OF_STOCK'
+    if bad == 'parent_out':
+        item['stock_status'] = 'OUT_OF_STOCK'
+    if bad == 'final_missing':
+        del child['price_range']
+    if bad == 'final_currency':
+        child['price_range']['minimum_price']['final_price']['currency'] = 'USD'
+    if bad == 'price_conflict':
+        child['price_range']['minimum_price']['final_price']['value'] = 85
+    if bad == 'same_child':
+        item['variants'][1]['product']['sku'] = child['sku']
     if bad == 'supplier_sku':
         item['sku'] = 'HQ2010_009'
     if bad == 'child_sku':
@@ -453,3 +469,23 @@ def test_branch_evidence_can_be_superseded_before_delivery(shop):
     store.catalog(p)
     assert shared.take(store, cfg) is None
     assert not store.state(p.retailer, p.url)['stock_checked_at']
+
+
+def test_branch_sale_price_is_specific_to_the_size(shop):
+    from arb import sportland_pickup as shared
+    db, cfg, store, p = shop
+    shared.enable(db)
+    item = branch_item()
+    child = item['variants'][0]['product']
+    child['price_range']['minimum_price']['final_price']['value'] = 68.95
+    branch_fetch(shop, [item])
+    confirmed, evidence = shared.take(store, cfg)
+    assert confirmed.price == 68.95 and confirmed.list_price == 79 and confirmed.on_sale
+    assert evidence['prices'] == {'42': 68.95}
+    # A mixed grid keeps exact EUR prices but cannot assume a blanket sale.
+    item['variants'][1]['product']['stock_status'] = 'IN_STOCK'
+    branch_fetch(shop, [item])
+    mixed, evidence = shared.take(store, cfg)
+    assert evidence['prices'] == {'42': 68.95, '44': 79}
+    assert not mixed.on_sale and mixed.list_price is None
+    assert mixed.for_size(mixed.sizes[1]).price == 79

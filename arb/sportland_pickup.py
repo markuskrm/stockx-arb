@@ -37,37 +37,51 @@ def positive(item, at):
     from .retailers.sportland_store import parse_pickup
     slug, sku = item['url_key'], item['sku']
     url = PRODUCT + slug
-    if not URL.fullmatch(url) or not browser.fresh(at):
+    if item.get("stock_status") != "IN_STOCK" or not URL.fullmatch(url) or not browser.fresh(at):
         return None
     options = [opt for opt in item["configurable_options"] if opt["attribute_code"] == "footwear_size"]
     if len(options) != 1:
         return None
-    labels = {str(v["value_index"]):str(v["label"]).strip() for v in options[0]["values"]
+    labels = {str(v["value_index"]): str(v["label"]).strip() for v in options[0]["values"]
               if v.get("value_index") is not None}
     if len(labels) != len(options[0]["values"]) or len(set(labels.values())) != len(labels):
         return None
     # Deliberately parse again without the sourcing board's shelf-only mode.
     shops, _ = parse_pickup({"data":{"products":{"items":[item]}}}, slug, sku,
-                            include_shelf_signals = False, approved_only=True)
-    branches, prices, children = {}, {}, set()
+                            include_shelf_signals=False, approved_only=True)
+    branches, prices, children, regulars = {}, {}, set(), set()
     for entry in item["variants"]:
         child = entry["product"]
         size = labels.get(str(child.get("footwear_size")))
+        child_sku = child.get("sku")
+        if not isinstance(child_sku, str) or not child_sku.strip() or child_sku.strip() in children:
+            return None
+        children.add(child_sku.strip())
         if child.get("stock_status") != "IN_STOCK" or not shops.get(size):
             continue
-        child_sku = child.get("sku")
-        if not isinstance(child_sku, str) or not child_sku.strip() or child_sku in children:
-            return None
-        children.add(child_sku)
-        price = ((child.get("price") or {}).get("maximalPrice") or {}).get("amount") or {}
-        amount = price.get("value")
-        if (price.get("currency") != "EUR" or type(amount) not in (int, float)
-                or not browser.SIZE.fullmatch(size)):
+        maximum = ((child.get("price") or {}).get("maximalPrice") or {}).get("amount") or {}
+        minimum = (child.get("price_range") or {}).get("minimum_price") or {}
+        final, regular = minimum.get("final_price") or {}, minimum.get("regular_price") or {}
+        amount, ceiling = final.get("value"), maximum.get("value")
+        if (not browser.SIZE.fullmatch(size) or final.get("currency") != "EUR"
+                or maximum.get("currency") != "EUR" or type(amount) not in (int, float)
+                or type(ceiling) not in (int, float) or not 0 < amount <= ceiling <= 10000):
+            continue
+        was = regular.get("value")
+        if (regular.get("currency") != "EUR" or type(was) not in (int, float)
+                or not amount <= was <= 10000 or round(was, 2) != was):
+            was = None
+        if amount != ceiling and ceiling != was:
             continue
         prices[size] = amount
         branches[size] = sorted(shops[size])
+        regulars.add(was)
     row = dict(url=url, sku=sku, at=at, grid=list(prices), prices=prices,
-             branches = branches, unavailable=[])
+               branches=branches, unavailable=[])
+    if prices and len(regulars) == 1 and None not in regulars:
+        regular = regulars.pop()
+        if regular > max(prices.values()):
+            row["regular"] = regular
     if not prices or not browser.valid_row(row, dict(url=url, sku=sku)):
         return None
     return row
@@ -104,7 +118,7 @@ def publish(db, requested, items, duplicates, at):
               ON CONFLICT(url) DO UPDATE SET observed=excluded.observed,
                 evidence=excluded.evidence,pending=excluded.pending
               WHERE excluded.observed > observed OR (excluded.observed = observed
-                    AND excluded.evidence IS NULL)""",updates)
+                    AND excluded.evidence IS NULL)""", updates)
         if accepted:
             log.info("Sportland branch evidence received for %d listings", accepted)
     except sqlite3.Error as exc:
@@ -115,13 +129,13 @@ def publish(db, requested, items, duplicates, at):
 def current(db, row):
     if not browser.fresh(row["at"]):
         return False
-    state=db.conn.execute("""SELECT e.observed,e.evidence,i.stock_checked_at,i.catalog_seen_at
+    state = db.conn.execute("""SELECT e.observed,e.evidence,i.stock_checked_at,i.catalog_seen_at
         FROM sportland_pickup_evidence e JOIN inventory_state i ON i.url=e.url
-        AND i.retailer='sportland' WHERE e.url=?""",(row["url"],)).fetchone()
+        AND i.retailer='sportland' WHERE e.url=?""", (row["url"],)).fetchone()
     if not state or state["observed"] != row["at"] or not state["evidence"]:
         return False
     stamp = datetime.fromtimestamp(row["at"], timezone.utc).isoformat()
-    return all(not state[key] or state[key]<=stamp for key in ("stock_checked_at", "catalog_seen_at"))
+    return all(not state[key] or state[key] <= stamp for key in ("stock_checked_at", "catalog_seen_at"))
 
 
 def take(store, cfg):
@@ -138,14 +152,14 @@ def _claim(store, cfg):
     db = store.db
     # Compare and claim. Recheck the timestamp after pricing, since a newer
     # observation may arrive while marketplace requests are in flight.
-    entry=db.conn.execute("""SELECT url,observed,evidence FROM sportland_pickup_evidence
+    entry = db.conn.execute("""SELECT url,observed,evidence FROM sportland_pickup_evidence
         WHERE pending=1 AND observed>? ORDER BY observed LIMIT 1""",
         (time.time() - browser.MAX_AGE,)).fetchone()
     if not entry:
         return None
     with db.conn:
-        changed=db.conn.execute("""UPDATE sportland_pickup_evidence SET pending=0
-            WHERE url=? AND observed=? AND pending=1""",(entry["url"],entry["observed"])).rowcount
+        changed = db.conn.execute("""UPDATE sportland_pickup_evidence SET pending=0
+            WHERE url=? AND observed=? AND pending=1""", (entry["url"], entry["observed"])).rowcount
     if not changed:
         return None
     row = json.loads(entry["evidence"])
@@ -157,11 +171,13 @@ def _claim(store, cfg):
             or any(shop not in SPORTLAND.values() for names in row["branches"].values() for shop in names)):
         return None
     p.sizes = [RetailSize(label=s, system="EU", in_stock=True, currency="EUR",
-                        price = row["prices"][s]) for s in row["grid"]]
+                        price=row["prices"][s]) for s in row["grid"]]
     p.price, p.currency = min(row["prices"].values()), "EUR"
     p.scraped_at = datetime.fromtimestamp(row["at"], timezone.utc)
-    p.pickup_available = p.in_stock=p.price_verified = True
+    p.pickup_available = p.in_stock = p.price_verified = True
     p.size_stock_unverified, p.units_by_size, p.stock_note = False, {}, None
-    # A prior promotion or sale-only discount cannot be inferred from this feed.
-    p.list_price, p.on_sale = None, False
+    # Apply sale-only policy only if all confirmed variants show the same
+    # higher regular price in this current response.
+    p.list_price = row.get("regular")
+    p.on_sale = bool(p.list_price and p.list_price > max(row["prices"].values()))
     return (p, row) if valid_price(p, cfg) else None

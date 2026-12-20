@@ -109,8 +109,19 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approv
         raise ValueError("Invalid Sportland product URL key")
     started = utcnow()
     keys = ",".join(json.dumps(slug) for slug in products)
+    db = getattr(fetcher, "db", None)
+    share = (not outlet and approved_only
+             and getattr(db, "share_sportland_pickups", False) is True)
+    fields = _PICKUP_FIELDS
+    if share:
+        # Keep sourcing's price fields, and check the actual selling price on
+        # the individual variant for alerts. The parent minimum can be cheaper.
+        fields = fields.replace("sku url_key", "sku url_key stock_status").replace(
+            "sku footwear_size stock_status", """sku footwear_size stock_status
+        price_range { minimum_price { final_price { value currency }
+                                      regular_price { value currency } } }""")
     query = (f"{{ products(filter: {{url_key: {{in: [{keys}]}}}}, pageSize: {len(products)}) "
-             f"{{ items {{ {_PICKUP_FIELDS} }} }} }}")
+             f"{{ items {{ {fields} }} }} }}")
     host = "outlet.sportland.ee" if outlet else "sportland.ee"
     url = f"https://{host}/graphql?query=" + quote(query)
     response = await fetcher.get_response(url)
@@ -132,9 +143,7 @@ async def pickup_batch(fetcher, products, *, include_shelf_signals=False, approv
         if slug in by_slug:
             duplicates.add(slug)
         by_slug[slug] = item
-    db = getattr(fetcher, "db", None)
-    if (not outlet and approved_only and getattr(db, "share_sportland_pickups", False) is True
-            and response.status_code == 200 and str(response.url) == url and not response.history
+    if (share and response.status_code == 200 and str(response.url) == url and not response.history
             and date <= utcnow()+timedelta(seconds=5)):
         from ..sportland_pickup import publish
         publish(db, products, by_slug, duplicates, observed_at.timestamp())
