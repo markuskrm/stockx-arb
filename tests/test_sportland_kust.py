@@ -152,6 +152,8 @@ def test_arrivals_beyond_the_featured_row_after_a_complete_pass():
         feed.save(db,page,{},state)
         for job in list(state['todo']):
             feed.batch(state,page,job,1010)
+        assert not state.get('baseline')
+        feed.finish_page(state)
         assert state['baseline']==state['complete']
         state=feed.batch(state,page,None,18000)
         db.kv_set(feed.STATE,json.dumps(state))
@@ -164,8 +166,35 @@ def test_arrivals_beyond_the_featured_row_after_a_complete_pass():
         assert prices(db.conn,{})['total']==2
         for job in list(state['todo']):
             feed.batch(state,page,job,19000)
+        feed.finish_page(state)
         db.kv_set(feed.STATE,json.dumps(state))
         assert prices(db.conn,{})['total']==1
         assert db.conn.execute('SELECT count(*) FROM sportland_kust WHERE status=?',('in',)).fetchone()[0]==2
+    finally:
+        db.close()
+
+
+def test_last_initial_grid_does_not_count_as_arrivals():
+    db=Database(':memory:')
+    try:
+        feed.prepare(db)
+        page=feed.parse(HOME.replace("New at this shop","Popular"))
+        state=feed.batch({},page,None,1000)
+        state['todo']=[['246',1]]
+        feed.batch(state,page,state['todo'][0],1010)
+        before=feed.now()
+        feed.save(db,page,{},state,"246")
+        feed.finish_page(state)
+        assert feed.summary(db,state)['since_baseline']==0
+        # Upgrade an older saved boundary with a separate later listing.
+        state.pop("baseline_version")
+        state["baseline"]=before
+        db.conn.execute("""INSERT INTO sportland_kust(path,name,price,status,first_seen,observed,round_id)
+                      VALUES ('/en/p/another','Another',5500,'in','2099-01-01','2099-01-01',?)""",
+                      (state['round'],))
+        db.kv_set(feed.STATE,json.dumps(state))
+        upgraded=feed.load_progress(db)
+        assert feed.summary(db,upgraded)['since_baseline']==1
+        assert feed.load_progress(db)==upgraded
     finally:
         db.close()

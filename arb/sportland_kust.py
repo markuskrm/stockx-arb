@@ -263,11 +263,41 @@ def batch(state, page, job, stamp):
                 state["todo"].insert(0,next_job)
             else:
                 state["todo"].append(next_job)
-        if not state["todo"]:
-            state["complete"] = now()
-            if not state["skipped"]:
-                state.setdefault("baseline",state["complete"])
-                state["last_good_round"] = state["round"]
+    return state
+
+
+def finish_page(state):
+    """Call only after the final page's observations have committed."""
+    if not state["todo"] and not state.get("complete"):
+        state["complete"] = now()
+        if not state["skipped"]:
+            state.setdefault("baseline",state["complete"])
+            state["baseline_version"] = 2
+            state["last_good_round"] = state["round"]
+
+
+def load_progress(db):
+    state = json.loads(db.kv_get(STATE) or "{}")
+    if state.get("baseline") and not state.get("baseline_version"):
+        # The original boundary was captured immediately before the final
+        # INSERT batch. Its rows share a single timestamp. Only exclude that
+        # exact batch if recorded within a second of the original boundary.
+        cutoff = datetime.fromisoformat(state["baseline"])
+        row = db.conn.execute("""SELECT first_seen,count(*) FROM sportland_kust
+                WHERE first_seen>=? AND first_seen<? GROUP BY first_seen
+                ORDER BY first_seen LIMIT 1""",
+                (state["baseline"],(cutoff+timedelta(seconds=1)).isoformat())).fetchone()
+        if row:
+            state["baseline"]=(datetime.fromisoformat(row[0])+timedelta(microseconds=1)).isoformat()
+        state["baseline_version"]=2
+        db.kv_set(STATE,json.dumps(state))
+        arrivals = db.conn.execute("""SELECT name,price,path FROM sportland_kust
+                  WHERE first_seen>=? ORDER BY first_seen DESC""",(state["baseline"],)).fetchall()
+        log.info("Sportland Kust initial pass correction excluded=%d arrivals=%d",
+                 row[1] if row else 0,len(arrivals))
+        for name,price,path in arrivals[:6]:
+            log.info("Sportland Kust addition %s",json.dumps(
+                dict(title=name[:80],eur=price/100,path=path),ensure_ascii=False))
     return state
 
 
@@ -342,6 +372,7 @@ async def cycle(db, state, fetcher, index):
             index.clear()
             index.update(name_index(db))
         added,drops,queued=save(db,page,index,updated,job[0] if job else None)
+        finish_page(updated)
         updated.update(last=now(),errors=0,defer=0,last_error=None,error_job=None)
         updated["queued"] = state.get("queued",0)+queued if state.get("round")==updated["round"] else queued
         if job is None or updated["pages"]<=8 or updated["pages"]%25==0 or not updated["todo"]:
@@ -394,7 +425,7 @@ async def run(cfg):
         try:
             with closing(Database.open_worker(cfg.db_file)) as db:
                 prepare(db)
-                state = json.loads(db.kv_get(STATE) or "{}")
+                state = load_progress(db)
                 index = {}
                 fetcher = PoliteFetcher(8,db)
                 fetcher._http.follow_redirects=False
