@@ -17,7 +17,8 @@ import time
 from contextlib import closing
 from datetime import datetime, timezone
 
-from .db import Database, SPORTLAND_REFUSAL_STREAK, sportland_refusal_pause
+from .db import (Database, SPORTLAND_ATTEMPT, SPORTLAND_REFUSAL_STREAK, SPORTLAND_RESUMED,
+                 sportland_refusal_pause)
 from .inventory_store import now, later
 from .inventory_schedule import background_stock_wait
 from .models import Product, RetailSize
@@ -91,10 +92,15 @@ def lease(db, cfg):
     if (not rc or not rc.enabled or rc.mode != 'live' or cfg.execution_country != 'EE'
             or not cfg.inventory.enabled):
         return {'wait': 600}
+    refused = db.sportland_refused()
+    if not refused and db.kv_get(SPORTLAND_RESUMED):
+        # The site answers again. Page rendering would not fit the lower request
+        # rate, so the paced HTTP checks carry on alone.
+        return {'wait': 600}
     stamp = time.time()
     host = json.loads(db.kv_get('retailer:host:'+HOST) or '{}')
     delay = max(6, rc.request_delay_seconds, host.get('delay', 0))
-    due = max(host.get('until', 0), host.get('last', 0) + delay)
+    due = max(db.sportland_next_attempt(), host.get('last', 0) + delay)
     if due > stamp:
         # Reserve the next allowed turn shortly before the deadline. The
         # browser and HTTP scraper must not both probe after a refusal.
@@ -111,17 +117,22 @@ def lease(db, cfg):
         db.kv_set(INBOX, '[]')
     items = catalog.blend(db, targets(db))
     page = catalog.due_page(db)
+    if refused and items:
+        items, page = items[:1], None       # one page answers whether we are welcome
     if not items and not page:
         return {'wait': 180}
     with db.conn:
         db.conn.execute('BEGIN IMMEDIATE')
         # Re-read after selection, before handing out a unique batch.
         other = json.loads(db.kv_get(JOB) or '{}')
-        if (other.get('expires', 0) > stamp or db.retailer_host_cooldown(HOST) > stamp
+        if (other.get('expires', 0) > stamp or db.sportland_next_attempt() > stamp
                 or json.loads(db.kv_get(INBOX) or '[]')):
             return {'wait': 30}
         job = dict(id=secrets.token_hex(12), start=time.time(), expires=time.time()+WINDOW,
                    delay=delay, items=items, page=page)
+        if refused:
+            # Counts even if the browser crashes or the site does not answer.
+            _set(db, SPORTLAND_ATTEMPT, stamp)
         _set(db, OWNER, stamp+420)
         _set(db, JOB, job)
     return job
@@ -188,22 +199,29 @@ def submit(db, data):
             host = json.loads(db.kv_get(key) or '{}')
             status = data.get('status')
             floor = 3600 if status in (401, 403, 429) else 120
-            if status in (401, 403):
+            if status in (401, 403, 429):
                 # The browser takes the first turn after a quiet period, so it
-                # carries the same lengthening pause as the HTTP checks.
+                # carries the same daily pause as the HTTP checks.
                 try:
                     streak = int(db.kv_get(SPORTLAND_REFUSAL_STREAK) or 0) + 1
                 except (TypeError, ValueError):
                     streak = 1
                 _set(db, SPORTLAND_REFUSAL_STREAK, streak)
                 floor = max(floor, sportland_refusal_pause(streak))
+            elif db.sportland_refused():
+                floor = sportland_refusal_pause(1)
             host['until'] = max(host.get('until', 0), stamp + max(pause, floor))
             _set(db, key, host)
             if status in (401, 403, 429):
                 _set(db, 'sportland:last_refusal', dict(status=status, resource='browser',
                      checked_at=stamp, retry_at=host['until']))
             rows = []
-        if not pause and db.retailer_host_cooldown(HOST) <= stamp:
+        host = json.loads(db.kv_get('retailer:host:'+HOST) or '{}')
+        if not pause and host.get('until', 0) <= stamp:
+            # A timeout or an unread page is no sign that the refusal is over.
+            welcome = bool(rows) or data.get('answered') is True
+            if welcome and db.sportland_refused():
+                _set(db, SPORTLAND_RESUMED, stamp)
             missing = (set(data.get('missing', [])) & expected.keys()) - {r['url'] for r in rows}
             for url in missing:
                 # A missing listing is unknown. Defer it without retiring stock or its recheck.
@@ -214,7 +232,8 @@ def submit(db, data):
                 db.conn.executemany("UPDATE sportland_sweep SET checked=? WHERE url=?",
                     [(now(),u) for u in missing | {r['url'] for r in rows}])
             _set(db, INBOX, rows)
-            _set(db, SPORTLAND_REFUSAL_STREAK, 0)
+            if welcome or not db.sportland_refused():
+                _set(db, SPORTLAND_REFUSAL_STREAK, 0)
             # Leave a quiet gap after rendering, then let normal catalog, stock
             # and price workers resume between browser sessions.
             _set(db, OWNER, stamp+max(job['delay'],15))

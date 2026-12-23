@@ -97,7 +97,9 @@ def test_refusal_then_stock_pricing_confirmation_and_single_delivery(shop):
             assert db.conn.execute('SELECT count(*) FROM inventory_rechecks').fetchone()[0] == 1
             assert seen == ['refused'] and sent == []
 
-            # Only the test database advances to the end of the quiet period.
+            # Only the test database advances to the end of the quiet period,
+            # and to a daily browser attempt that found the shop open again.
+            db.kv_set('sportland:refusal_streak', '0')
             db.kv_set('retailer:host:sportland.ee', json.dumps({'until': time.time() - 1}))
             routes['sportland.ee', '/robots.txt'] = allow
             assert 0 < sportland_recovery_wait(store, 'sportland') < 90

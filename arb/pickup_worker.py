@@ -232,6 +232,8 @@ async def check_page(page, job):
             if not resp or resp.status not in (200, 404, 410):
                 result.update(pause=180)
                 break
+            # A normal page, even one without this product, means we are welcome.
+            result['answered'] = 'challenge' not in resp.headers.get('cf-mitigated','')
             if resp.status in (404,410) or await page.get_by_text('Lehekülge ei leitud', exact=True).count():
                 result['missing'].append(url)
                 continue

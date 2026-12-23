@@ -265,6 +265,8 @@ async def search(cfg, db, sku, originals, labels):
     if cfg.sourcing.regional:
         names.update([*SPORT, "sportpoint_lt", "beamhill_fi", "beyond_fi",
                       "weekend", "sns", "kickz", *MARKETS])
+    # Sportland is limited to its own Estonian stock checks since 2026-12-18.
+    names.difference_update(SPORT)
     async def check(shop):
         started = utcnow()
         try:

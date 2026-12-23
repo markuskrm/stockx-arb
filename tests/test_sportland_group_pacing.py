@@ -1,5 +1,5 @@
-"""Sportland's hostnames share one request turn, one quiet period and a
-lengthening pause after each refusal.
+"""Sportland's hostnames share one request turn and one quiet period. After a
+refusal the hosted browser asks once a day and nothing else asks at all.
 
 On 2026-12-18 every Sportland-group hostname began answering 403 two days
 after the scanner started pacing seven of them independently.
@@ -12,7 +12,7 @@ import httpx
 
 from arb.config import RetailerConfig
 from arb.db import (Database, SPORTLAND_GROUP_DELAY_S, SPORTLAND_REFUSAL_STREAK,
-                    pacing_host, sportland_refusal_pause)
+                    pacing_host)
 from arb.retailers import base
 from arb.retailers.base import PoliteFetcher
 from arb.retailers.sportland import SportlandScraper
@@ -37,11 +37,14 @@ def test_turn_and_quiet_period_are_shared_in_the_database():
     db = Database(':memory:')
     try:
         assert db.retailer_host_turn('sportland.ee', 10, 1000) == 0
-        assert db.retailer_host_turn('outlet.sportland.lv', 10, 1004) == 6
+        assert db.retailer_host_turn('sportland.ee', 10, 1004) == 6
         assert db.retailer_host_turn('ballzy.eu', 10, 1004) == 0
         db.retailer_host_cooldown('sportland.fi', 5000)
         assert db.retailer_host_cooldown('sportland.ee') == 5000
-        assert db.retailer_host_cooldown('outlet.sportland.lt') == 5000
+        # Only the Estonian shop is open, with or without a refusal.
+        for host in GROUP[1:]:
+            assert db.retailer_host_turn(host, 10, 9000) == 86400
+            assert db.retailer_host_cooldown(host) > time.time() + 86000
         assert not db.retailer_host_cooldown('ballzy.eu')
     finally:
         db.close()
@@ -64,12 +67,20 @@ def test_group_gap_applies_to_paced_sportland_clients_only(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_refusal_pause_steps():
-    assert [sportland_refusal_pause(n) for n in (0, 1, 2, 3, 4, 9)] == [
-        3600, 3600, 7200, 14400, 21600, 21600]
+def test_group_stays_at_or_below_100_requests_an_hour():
+    db = Database(':memory:')
+    try:
+        at, sent = 1000.0, 0
+        while at < 1000 + 3600:
+            wait = db.retailer_host_turn('sportland.ee', SPORTLAND_GROUP_DELAY_S, at)
+            sent += not wait
+            at += wait or .5
+        assert 90 <= sent <= 100
+    finally:
+        db.close()
 
 
-def test_refusal_quiets_every_hostname_and_each_repeat_waits_longer():
+def test_a_refusal_closes_every_hostname_to_ordinary_clients():
     async def scenario():
         db = Database(':memory:')
         seen = []
@@ -83,23 +94,24 @@ def test_refusal_quiets_every_hostname_and_each_repeat_waits_longer():
                 return httpx.Response(200, text='User-agent: *\nAllow: /\n')
             return httpx.Response(200, text='ok')
         try:
-            for expected in (3600, 7200, 14400, 21600, 21600):
-                fetcher = mocked(PoliteFetcher(0, db), refuse)
-                try:
-                    count = len(seen)
-                    assert await fetcher.get('https://outlet.sportland.ee/product/x') is None
-                    assert len(seen) == count + 1
-                    wait = db.retailer_host_cooldown('sportland.ee') - time.time()
-                    assert expected - 5 < wait <= expected
-                    # No other hostname of the group asks during the quiet period.
+            fetcher = mocked(PoliteFetcher(0, db), refuse)
+            try:
+                assert await fetcher.get('https://sportland.ee/product/x') is None
+                assert len(seen) == 1 and db.kv_get(SPORTLAND_REFUSAL_STREAK) == '1'
+                assert 86395 < db.retailer_host_cooldown('sportland.ee') - time.time() <= 86400
+                # The next attempt belongs to the browser, even when it is due.
+                for passed in (False, True):
+                    if passed:
+                        db.kv_set('retailer:host:sportland.ee', json.dumps({'until': time.time() - 1}))
+                        db.kv_set('sportland:last_refusal', json.dumps({'checked_at': time.time() - 90000}))
+                        assert db.sportland_next_attempt() < time.time()
                     for host in GROUP:
                         assert await fetcher.get('https://' + host + '/product/x') is None
-                    assert len(seen) == count + 1
-                finally:
-                    await fetcher.close()
-                db.kv_set('retailer:host:sportland.ee', json.dumps({'until': time.time() - 1}))
-            assert db.kv_get(SPORTLAND_REFUSAL_STREAK) == '5'
+                assert len(seen) == 1
+            finally:
+                await fetcher.close()
 
+            db.kv_set(SPORTLAND_REFUSAL_STREAK, '0')
             fetcher = mocked(PoliteFetcher(0, db), allow)
             try:
                 assert await fetcher.get('https://sportland.ee/product/x') == 'ok'

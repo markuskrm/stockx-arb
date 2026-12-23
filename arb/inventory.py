@@ -141,7 +141,7 @@ def cooldown_message(store, name):
         return 'Shop cooldown; existing inventory retained'
     refusal = json.loads(db.kv_get('sportland:last_refusal') or '{}')
     reason = 'Sportland paused'
-    if refusal.get('retry_at') == until:
+    if refusal and (db.sportland_refused() or refusal.get('retry_at') == until):
         reason = "HTTP %s on %s" % (refusal['status'], refusal['resource'])
     when = datetime.fromtimestamp(until, timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
     return f'{reason}. Next check no earlier than {when}. Stock remains unverified.'

@@ -115,16 +115,52 @@ def test_browser_respects_and_propagates_shared_refusals(shop):
     assert not db.retailer_host_cooldown('ballzy.eu')
 
 
-def test_repeated_browser_refusals_wait_longer(shop):
+def refused_at(db, stamp):
+    """The state the previous version left behind: a shorter pause that has ended."""
+    db.kv_set('sportland:refusal_streak','15')
+    db.kv_set('sportland:last_refusal',json.dumps(dict(status=403,resource='browser',checked_at=stamp)))
+    db.kv_set('retailer:host:'+bridge.HOST,json.dumps(dict(until=min(stamp+21600,time.time()-1))))
+
+
+def test_refused_group_makes_one_attempt_every_24_hours(shop,monkeypatch):
     db,cfg,store,p = shop
-    for expected in (3600, 7200, 14400, 21600):
-        db.kv_set('retailer:host:'+bridge.HOST,'{}')
+    refused_at(db,time.time()-23*3600)
+    assert 3500 < bridge.lease(db,cfg)['wait'] <= 3602     # an old 6 hour pause does not count
+    start,clock = time.time(),[time.time()]
+    monkeypatch.setattr(bridge.time,'time',lambda:clock[0])
+    attempts=[]
+    outcomes=[dict(status=403,pause=3600),dict(status=429,pause=60),dict(pause=180),
+              dict(missing=[p.url]),None]             # None: the browser never reports back
+    while clock[0] < start+5*86400:
         job = bridge.lease(db,cfg)
-        bridge.submit(db,dict(id=job['id'],rows=[],status=403,pause=3600))
-        wait = db.retailer_host_cooldown(bridge.HOST)-time.time()
-        assert expected-5 < wait <= expected
-        # The outlet and the other country shops wait with it.
-        assert db.retailer_host_cooldown('outlet.sportland.ee') == db.retailer_host_cooldown(bridge.HOST)
+        if 'id' not in job:
+            clock[0] += 600
+            continue
+        assert len(job['items']) == 1 and not job['page']
+        result = outcomes[len(attempts)]
+        attempts.append(clock[0])
+        if result is not None:
+            bridge.submit(db,dict(result,id=job['id'],rows=[]))
+        assert db.sportland_refused()
+        with db.conn:
+            db.conn.execute("UPDATE inventory_state SET next_stock_at=''")
+    assert len(attempts) == 5
+    assert min(b-a for a,b in zip(attempts,attempts[1:])) >= 86400
+
+
+@pytest.mark.parametrize('reply',['page','no longer listed'])
+def test_one_normal_answer_resumes_http_checks_only(shop,reply):
+    db,cfg,store,p = shop
+    refused_at(db,time.time()-86401)
+    assert db.retailer_host_turn(bridge.HOST,36,time.time()) > 0       # not for ordinary clients
+    job = bridge.lease(db,cfg)
+    result = (dict(rows=[observation(p)]) if reply == 'page'
+              else dict(rows=[],missing=[p.url],answered=True))
+    bridge.submit(db,dict(result,id=job['id']))
+    assert not db.sportland_refused()
+    assert bridge.lease(db,cfg) == {'wait':600}
+    assert db.retailer_host_turn(bridge.HOST,36,time.time()) == 0
+    assert db.retailer_host_turn('outlet.sportland.ee',36,time.time()) > 80000
 
 
 def test_missing_browser_listing_does_not_clear_stock_or_recheck(shop):

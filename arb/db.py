@@ -6,6 +6,7 @@ import json
 import asyncio
 import re
 import sqlite3
+import time
 from weakref import WeakValueDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -206,20 +207,22 @@ def pacing_host(host: str) -> str:
 
 # One request every ten seconds across the whole group is at most 360 an hour,
 # close to the 210-280 connections an hour that ran without refusals for weeks.
-SPORTLAND_GROUP_DELAY_S = 10.0
+# Since the 2026-12-18 refusal: 100 requests an hour, Estonia only. Raise this
+# by hand, after at least three days of normal answers. Nothing raises it alone.
+SPORTLAND_GROUP_DELAY_S = 36.0
 # The published sitemap is over 10 MB. Reading it every 15 minutes was about
 # 1 GB a day for a file that lists the same products for hours.
 SPORTLAND_SITEMAP_HOURS = 6.0
-# A refusal is an answer, not a transient fault. Each further refusal waits
-# longer before the next single check, so a blocked scanner asks four times a
-# day instead of on every hostname every hour.
+# A refusal is an answer, not a transient fault. While refused, the hosted
+# browser asks once a day for the whole group and every other client stays quiet.
 SPORTLAND_REFUSAL_STREAK = "sportland:refusal_streak"
-SPORTLAND_REFUSAL_PAUSES = (3600, 7200, 14400, 21600)
+SPORTLAND_RETRY_S = 86400
+SPORTLAND_ATTEMPT = "sportland:attempt"        # start of the last daily check
+SPORTLAND_RESUMED = "sportland:resumed_at"     # first normal answer after a refusal
 
 
 def sportland_refusal_pause(streak: int) -> int:
-    steps = SPORTLAND_REFUSAL_PAUSES
-    return steps[min(max(int(streak), 1), len(steps)) - 1]
+    return SPORTLAND_RETRY_S
 
 
 class Database:
@@ -884,7 +887,8 @@ class Database:
         try:
             state = json.loads(self.kv_get(key) or "{}")
             delay = max(delay, state.get("delay", 0))
-            wait = max(state.get("last", 0) + delay, state.get("until", 0)) - now
+            wait = max(state.get("last", 0) + delay, state.get("until", 0),
+                       self._sportland_closed(host, now)) - now
             if wait <= 0:
                 state["last"] = now
                 state["delay"] = delay
@@ -896,10 +900,35 @@ class Database:
             self.conn.rollback()
             raise
 
+    def sportland_refused(self) -> bool:
+        try:
+            return int(self.kv_get(SPORTLAND_REFUSAL_STREAK) or 0) > 0
+        except (TypeError, ValueError):
+            return True
+
+    def sportland_next_attempt(self) -> float:
+        """When the group may next be asked: a day after the last check while refused."""
+        until = json.loads(self.kv_get("retailer:host:sportland.ee") or "{}").get("until", 0)
+        if self.sportland_refused():
+            refusal = json.loads(self.kv_get("sportland:last_refusal") or "{}")
+            last = max(refusal.get("checked_at", 0), float(self.kv_get(SPORTLAND_ATTEMPT) or 0))
+            until = max(until, last + SPORTLAND_RETRY_S if last else 0)
+        return until
+
+    def _sportland_closed(self, host: str, now: float) -> float:
+        """Regional shops and outlets stay off. While refused, only the hosted
+        browser may ask, so ordinary clients never find an open turn."""
+        if pacing_host(host) != "sportland.ee":
+            return 0
+        if host != "sportland.ee":
+            return now + SPORTLAND_RETRY_S
+        return max(self.sportland_next_attempt(), now + 300) if self.sportland_refused() else 0
+
     def retailer_host_cooldown(self, host: str, until: float = 0) -> float:
         key = f"retailer:host:{pacing_host(host)}"
         if not until:
-            return json.loads(self.kv_get(key) or "{}").get("until", 0)
+            return max(json.loads(self.kv_get(key) or "{}").get("until", 0),
+                       self._sportland_closed(host, time.time()))
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             state = json.loads(self.kv_get(key) or "{}")
