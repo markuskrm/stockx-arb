@@ -260,6 +260,9 @@ class InventoryConfig(BaseModel):
     # A stocked size this close to the profit floor is watched closely.
     near_profit_eur: float = Field(default=15, ge=0)
     near_refresh_minutes: int = Field(default=10, ge=1)
+    # Kust-priced Sportland products whose size nobody has checked. The
+    # dashboard always shows them. Discord only when the owner turns this on.
+    sportland_leads_discord: bool = False
     bid_refresh_minutes: int = Field(default=30, ge=1)
     hot_bid_minutes: int = Field(default=5, ge=1)
     retry_minutes: int = Field(default=15, ge=1)

@@ -715,6 +715,25 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                     self._send(render(result), 'text/html; charset=utf-8')
                 else:
                     self._send(json.dumps(result).encode(), 'application/json')
+            elif self.path == '/sportland/leads':
+                from .sportland_leads_page import PAGE as LEADS_PAGE
+                self._send(LEADS_PAGE.encode('utf-8'), 'text/html; charset=utf-8')
+            elif urlsplit(self.path).path in ('/api/sportland/leads', '/api/sportland/sizes', '/api/sportland/check'):
+                from . import sportland_leads
+                url = urlsplit(self.path)
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                try:
+                    with closing(_connect_ro(cfg.db_file)) as reader:
+                        if url.path.endswith('/leads'):
+                            saved = reader.execute('SELECT v FROM kv WHERE k=?', (sportland_leads.LEADS,)).fetchone()
+                            result = json.loads(saved[0]) if saved else dict(leads=[])
+                        elif url.path.endswith('/sizes'):
+                            result = dict(products=sportland_leads.find(reader, query.get('code')))
+                        else:
+                            result = sportland_leads.check_result(reader, int(query.get('id', '')))
+                    self._send(json.dumps(result).encode(), 'application/json')
+                except (ValueError, sqlite3.Error) as error:
+                    self._send(json.dumps({'error': str(error)}).encode(), 'application/json', 400)
             elif urlsplit(self.path).path == '/api/inventory':
                 try:
                     body = json.dumps(collect_inventory(cfg, parse_qs(urlsplit(self.path).query))).encode()
@@ -760,6 +779,20 @@ def create_server(cfg: AppConfig, host: str = "127.0.0.1", port: int = 8787,
                     action = self.path.removeprefix("/api/ops/")
                     job_id = self.headers.get("Idempotency-Key", "")
                     result = runtime.maintenance.start(action, job_id)
+                elif self.path == "/api/sportland/check":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get("Content-Type") != "application/json" or not 1 <= length <= 2048:
+                        raise ValueError("Invalid size check")
+                    data = json.loads(self.rfile.read(length))
+                    if not isinstance(data, dict):
+                        raise ValueError("Invalid size check")
+                    from . import sportland_leads
+                    from .db import Database
+                    writer = Database.open_worker(cfg.db_file)
+                    try:
+                        result = sportland_leads.request_check(writer, data)
+                    finally:
+                        writer.close()
                 elif self.path == "/api/runtime/import":
                     if self.headers.get("Content-Type") != "application/octet-stream":
                         raise ValueError("Upload a SQLite backup as application/octet-stream")

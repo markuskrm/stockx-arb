@@ -12,7 +12,13 @@ Each browser batch covers up to four listings, with at least 15 seconds between 
 
 On 18 December 2026 at 15:17 UTC every Sportland hostname the scanner used (sportland.ee, .lv, .lt, .fi and the three outlet shops) began answering 403 from Cloudflare, robots.txt included. Other clients were still served. The Railway DNS log shows why this scanner was singled out: it opened 210 to 280 connections an hour to sportland.ee until 15 December, and about 740 an hour across seven hostnames from 16 December, when regional sourcing, reverse lookups and outlet checks went live. Each hostname was paced on its own, so the platform behind them received seven request streams. The scanner also downloaded the full sitemap, over 10 MB, every 15 minutes.
 
-All Sportland hostnames now share one request turn and one quiet period, under the sportland.ee key. Paced clients leave at least 10 seconds between requests to the group, at most 360 an hour in total. The sitemap is read at most every six hours, whatever the volume configuration says. A 401 or 403 from any hostname pauses all of them, and each further refusal waits longer before the next single check: 1, 2, 4, then 6 hours. The count is in the scanner database under sportland:refusal_streak and returns to zero on the first successful response.
+All Sportland hostnames share one request turn and one quiet period, under the sportland.ee key. The sitemap is read at most every six hours, whatever the volume configuration says.
+
+While Sportland refuses the scanner, the whole group gets one attempt every 24 hours, counted from the start of the previous attempt. Only the hosted browser makes it: robots.txt, then one product page if robots.txt was answered. A crash, a timeout or an unreadable page uses up the attempt. The scraper, stock checks, branch checks and lookups see a closed shop until the browser gets a normal page. With ARB_HOSTED_PICKUP=0 nobody asks, so Sportland stays paused.
+
+After a normal answer only sportland.ee is open, with at least 36 seconds between requests, at most 100 an hour. The paced HTTP checks do this work and the browser stays off, because rendering a page takes many requests. The first refusal closes the group again for 24 hours. sportland.lv, .lt, .fi and the outlets stay closed in every state, and reverse lookups skip the group. Nothing raises the rate by itself. After at least three days of normal answers, raise SPORTLAND_GROUP_DELAY_S in arb/db.py by hand.
+
+The state is in the scanner database: sportland:refusal_streak (zero when open), sportland:last_refusal, sportland:attempt and sportland:resumed_at.
 
 The refusal is Sportland's decision. Do not route around it with another address, network, client identity or third-party collector. Access returns when Sportland lifts it or agrees a rate.
 
@@ -35,6 +41,14 @@ The hosted inventory process reads Kust's public Sportland shop and its linked c
 The shop page is checked every 15 minutes. Category sweeps start every four hours when the previous pass is finished. A saved cursor survives restarts. Kust can group products, omit listings or lag behind the shop. Read times describe when the scanner saw each listing. They do not establish when the merchant last updated a price. The dashboard hides observations after eight hours. "New" shows featured arrivals for 48 hours and every newly discovered listing for 48 hours after the initial complete pass. During each shop refresh the worker also samples an individual offer for a matching merchant, EUR price and explicit price update label. The sample does not indicate the freshness of other products.
 
 The sportland_kust table is separate from retail_products and inventory_sizes. A unique full-title match can prioritize a URL in sportland_sweep for verification. A Kust observation cannot establish an exact color, size or branch, refresh inventory, change a stock-loss state, spend market credits or trigger a Discord alert. Direct checks and the normal marketplace and notification rules still apply. The logs show aggregate progress under Sportland Kust report.
+
+## Leads from Kust prices
+
+/sportland/leads lists Sportland products that would pay at the price Kust reports. Each is labelled "Sportland lead, size not checked". A lead needs a Kust price under eight hours old, status in stock, a style code matched on StockX at 0.9 or better, and a title that belongs to one Kust listing and one Sportland product. Products already gone from Sportland's catalog 48 hours before its last successful read are ignored when titles are compared. A listing Kust added after its first complete pass is dropped, since it may be a colour the scanner has never seen. Only sizes Sportland has listed itself are priced, using StockX bids under 60 minutes old and stored GOAT bids under six hours old. The worker refreshes StockX bids for up to 60 products every ten minutes and stops at 75% of the daily request budget. It never spends GOAT credits.
+
+Leads live in the kv table under sportland:leads:v1. They are not written to retail_products, inventory_sizes or opportunities, and the alert worker does not read them. inventory.sportland_leads_discord in the configuration sends each lead once per price to Discord. It is off by default.
+
+The form on the same page prices one size seen in a shop or in a browser. It offers only sizes Sportland has listed and shows when each was last seen. The dashboard queues the request in sportland_size_checks, and the inventory process answers with new StockX and GOAT bids. A check uses about one GOAT credit. The limit is 30 checks an hour.
 
 ## Shared branch checks
 

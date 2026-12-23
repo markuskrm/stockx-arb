@@ -776,6 +776,10 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
             if os.environ.get("ARB_SPORTLAND_KUST", "1") == "1":
                 from .sportland_kust import run as run_sportland_kust
                 extra.append(run_sportland_kust(cfg))
+                from .sportland_leads import run as run_sportland_leads, run_checks
+                extra.append(run_sportland_leads(market_cfg, db, provider, notifier))
+                extra.append(run_checks(market_cfg, db, provider,
+                    GoatMarket(goat.client, db, market_cfg.goat) if goat else None))
         if (cfg.inventory.style_watch and not dry_run and not retailer_filter
                 and cfg.execution_country == "EE" and not cfg.operator_profile_id):
             from .style_watch import run_style_watch

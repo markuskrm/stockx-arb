@@ -93,7 +93,7 @@ th{font-size:13px;background:#e8eff2}td:first-child,th:first-child{text-align:le
 tr:hover{background:#f7fbfa}strong{color:#076b51}em{font-style:normal;color:#85480f}
 del{color:#647582}td small{font-size:12px;margin-top:3px}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #37a8af}
 @media(max-width:650px){main{margin:18px auto}td,th{padding:8px}nav a{font-size:14px;padding:6px 9px}}
-</style><main><header><a href="/inventory">← Pickup inventory</a>
+</style><main><header><a href="/inventory">← Pickup inventory</a> <a href="/sportland/leads">Leads and size check</a>
 <a rel="noreferrer" href="https://kust.ee/en/shop/sportland">Source · Kust</a></header>
 <h1>Sportland Estonia</h1>
 <p>Product prices and availability reported by Kust. Shop updates can lag. Sizes and pickup locations still need confirmation from Sportland.</p>"""

@@ -246,6 +246,9 @@ inventory:
   hot_bid_minutes: 5
   retry_minutes: 15
   idle_seconds: 5
+  # Sportland products that would pay at Kust's price, size not checked. They are
+  # always on the dashboard at /sportland/leads. true also sends them to Discord.
+  sportland_leads_discord: false
 
 retailers:
   # ---- Tier 1: Estonia (most frequent scans) ----
