@@ -18,7 +18,7 @@ from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
 from .product_codes import code_for
 from .inventory_store import InventoryStore, digest, inventory_summary, now, page_missing
-from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
+from .inventory_schedule import background_stock_wait, cached_market_wait, near_profit, sync_pricing_policy
 from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
 from .retailers import create_scraper
@@ -206,6 +206,7 @@ class ObservedGoat(GoatMarket):
         self.observed_error = None
         self.needs_chart = False
         self.inventory_signal = False
+        self.new_listing = False
         self.chart_missing = False
 
     async def resolve(self, product, codes):
@@ -492,6 +493,7 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                 if isinstance(product_goat, ObservedGoat):
                     product_goat.needs_chart = requires_size_chart(product, cfg)
                     product_goat.inventory_signal = changed
+                    product_goat.new_listing = item['signal'] == 'new'
                 market_room = market_calls < cfg.stockx.market_calls_per_scan and not stock_pending
                 if pickup:
                     # Preserve unknown historical rows in inventory, never pass
@@ -557,6 +559,8 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
                     # An already-due cache retains the usual queue interval;
                     # missing/error data never acquires a cold-book deadline.
                     wait = max(wait, market_wait)
+                if near_profit(product, cfg, store.db):
+                    wait = min(wait, cfg.inventory.near_refresh_minutes * 60)
             if not dry_run and (profitable or item['profitable']):
                 wait = followup_seconds(cfg, store.db, item, confirmed_opps, stats.alerts_sent, error, wait)
             if not branch:

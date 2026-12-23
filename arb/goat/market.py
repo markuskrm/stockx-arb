@@ -542,7 +542,10 @@ class GoatMarket:
                 age = min(age, 1)
             rows = self.db.get_goat_snapshot(key, age)
             if max_age_minutes > 0 and not changed and rows is None:
-                no_bid = self.db.get_goat_snapshot(key, self.cfg.refresh_minutes_nobid)
+                empty_for = self.cfg.refresh_minutes_nobid
+                if not getattr(self, 'new_listing', False):
+                    empty_for = self.db.empty_book_minutes(key, empty_for)
+                no_bid = self.db.get_goat_snapshot(key, empty_for)
                 if no_bid == []:
                     rows = no_bid
             if rows is None or any(q.usd_to_eur is None for q in rows):

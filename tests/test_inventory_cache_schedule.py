@@ -43,7 +43,7 @@ def cold():
 def test_cold_work_uses_earliest_real_expiry(cold):
     cfg, db, p, _ = cold
     assert 86390 < cached_market_wait(p, cfg, db) <= 86400
-    assert background_stock_wait(p, cfg, db) == 21600
+    assert background_stock_wait(p, cfg, db) == 86400
     at = (datetime.now(timezone.utc)-timedelta(hours=23)).isoformat()
     db.conn.execute('UPDATE goat_snapshots SET fetched_at=?', (at,)); db.conn.commit()
     assert 3590 < cached_market_wait(p, cfg, db) <= 3600
@@ -118,7 +118,7 @@ def test_stock_refresh_schedules_cold_but_catalog_changes_wake_it(cold):
     assert asyncio.run(refresh_stock('ballzy', cfg, store, scraper)) == 1
     state = store.state(p.retailer, p.url)
     remaining = (datetime.fromisoformat(state['next_stock_at'])-datetime.now(timezone.utc)).total_seconds()
-    assert 21590 < remaining <= 21600
+    assert 86390 < remaining <= 86400
     store.catalog(p.model_copy(update={'price': p.price-10}))
     state = store.state(p.retailer, p.url)
     assert state['next_bid_at'] == state['next_stock_at'] == ''
@@ -137,7 +137,7 @@ def test_success_waits_for_market_expiry_and_stale_stock_gate_remains_one_hour(c
     state = store.state(p.retailer, p.url)
     assert (datetime.fromisoformat(state['next_bid_at'])-datetime.now(timezone.utc)).total_seconds() > 86380
     # A new assessment with old stock still requests source work, even though
-    # the cold background stock schedule is six hours. No paid reads allowed.
+    # the cold background stock schedule is one day. No paid reads allowed.
     old = (datetime.now(timezone.utc)-timedelta(minutes=61)).isoformat()
     db.conn.execute("UPDATE inventory_state SET next_bid_at='',stock_checked_at=?", (old,)); db.conn.commit()
     evaluator = AsyncMock(return_value=([], False))

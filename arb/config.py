@@ -253,7 +253,13 @@ class InventoryConfig(BaseModel):
     market_batch: int = Field(default=100, ge=1, le=2000)
     stock_refresh_minutes: int = Field(default=60, ge=1)
     cold_stock_refresh_minutes: int = Field(default=360, ge=1)
-    unmatched_refresh_minutes: int = Field(default=360, ge=1)
+    # Nothing to sell to: no match on either venue, a removed page, or every
+    # size far below break-even. Catalog changes still wake these at once.
+    unmatched_refresh_minutes: int = Field(default=1440, ge=1)
+    idle_stock_refresh_minutes: int = Field(default=1440, ge=1)
+    # A stocked size this close to the profit floor is watched closely.
+    near_profit_eur: float = Field(default=15, ge=0)
+    near_refresh_minutes: int = Field(default=10, ge=1)
     bid_refresh_minutes: int = Field(default=30, ge=1)
     hot_bid_minutes: int = Field(default=5, ge=1)
     retry_minutes: int = Field(default=15, ge=1)

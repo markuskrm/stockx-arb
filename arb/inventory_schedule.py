@@ -10,7 +10,10 @@ from .matching import style_ids_match
 from .product_codes import code_for, stockx_matches
 
 
-def cached_market_wait(product, cfg, db):
+IDLE_LOSS = .4     # every size at least this share of the price below break-even
+
+
+def cached_market_wait(product, cfg, db, *, skip_goat=False):
     """Seconds until the earliest known venue expires, or None if incomplete.
 
     This is only a queue hint. Execution still needs current stock and fresh
@@ -38,13 +41,15 @@ def cached_market_wait(product, cfg, db):
         if sx is None:
             return None
         variants = None
-        if sx[0] is None:
+        if sx[0] is not None and sx[1] < cfg.filters.alert_min_confidence:
+            # Cached for good and never able to alert, so StockX sets no deadline.
+            deadlines.append(at + cfg.stockx.negative_cache_days * 86400)
+        elif sx[0] is None:
             row = db.conn.execute('SELECT resolved_at FROM stockx_products WHERE cache_key=?',
                                   (sku,)).fetchone()
             expiry(row[0], cfg.stockx.negative_cache_days * 1440)
         else:
-            if (sx[1] < cfg.filters.alert_min_confidence or
-                    not stockx_matches(sku, sx[0])):
+            if not stockx_matches(sku, sx[0]):
                 return None
             variants = db.get_variants(sx[0].product_id)
             if not variants:
@@ -58,10 +63,10 @@ def cached_market_wait(product, cfg, db):
                 if db.get_market_snapshot(variant.variant_id, 365 * 1440) is None:
                     return None
                 expiry(row[0], ttl)
-        if cfg.goat.enabled and cfg.alias.enabled:
+        if cfg.goat.enabled and cfg.alias.enabled and not skip_goat:
             key = 'sku:' + sku
             gp = db.get_goat_product(key, cfg.goat.negative_cache_days)
-            if gp is None and sx[0] is not None:
+            if gp is None and sx[0] is not None and sx[1] >= cfg.filters.alert_min_confidence:
                 key = sx[0].product_id
                 gp = db.get_goat_product(key, cfg.goat.negative_cache_days)
                 if gp is not None and gp[0] is None and re.search(r'[/,]', sx[0].style_id or ''):
@@ -100,12 +105,39 @@ def cached_market_wait(product, cfg, db):
         return None
 
 
+def _best_cached(product, cfg, db):
+    """Best last-known profit on any size of this product, whatever its age. A
+    queue hint like the ones above, never a reason to alert."""
+    from .funnel import cached_candidates
+    _, found = cached_candidates(product, db, cfg, 365 * 1440)
+    return max((c[0] for c in found), default=None)
+
+
+def near_profit(product, cfg, db):
+    """A size that is not sold out was last seen within reach of the profit floor."""
+    best = _best_cached(product, cfg, db)
+    return best is not None and best >= cfg.filters.min_profit_eur - cfg.inventory.near_profit_eur
+
+
 def background_stock_wait(product, cfg, db):
     """Cold background cadence is separate from the paid-read freshness gate."""
+    from .goat.operations import out_of_credits
     normal = cfg.inventory.stock_refresh_minutes * 60
-    market_wait = cached_market_wait(product, cfg, db)
+    if near_profit(product, cfg, db):
+        return min(normal, cfg.inventory.near_refresh_minutes * 60)
+    # An hourly page check cannot help while GOAT cannot be asked anything.
+    # When credits return, the bid check itself asks for fresh stock first.
+    market_wait = cached_market_wait(product, cfg, db,
+                                     skip_goat=out_of_credits(db.kv_get('packet:last_error')))
     if market_wait is None:
         return normal
+    if market_wait > normal:
+        # Count sold-out sizes too: a good bid on one makes a restock worth finding.
+        restocked = product.model_copy(update={'sizes': [
+            s.model_copy(update={'in_stock': True}) for s in product.sizes]})
+        best = _best_cached(restocked, cfg, db)
+        if best is None or best < -IDLE_LOSS * product.landed_cost:
+            return max(normal, cfg.inventory.idle_stock_refresh_minutes * 60)
     return max(normal, min(cfg.inventory.cold_stock_refresh_minutes * 60, market_wait))
 
 

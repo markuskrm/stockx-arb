@@ -16,6 +16,29 @@ PILOT_KEY = 'packet:pilot'
 _JOB = ContextVar('packet_job', default='Other')
 LIVE_BUFFER = 8
 LOW_BALANCE_BATCH = 5
+# Below this balance, research jobs stop so live checks get what is left.
+SOURCING_RESERVE = 1000
+SOURCING_JOBS = {'Sourcing board', 'Reverse sourcing'}
+
+
+def out_of_credits(last_error):
+    """The provider's own refusal. The next successful price read clears it."""
+    try:
+        return json.loads(last_error or '{}').get('reason') == 'out_of_credits'
+    except (ValueError, AttributeError):
+        return False
+
+
+def runway(remaining, daily, last_error, now):
+    """Projected end of the balance at the average of the last three full days."""
+    spent = [r['credits'] for r in daily if r['day'] < now.isoformat()[:10] and r['credits']][-3:]
+    empty = out_of_credits(last_error)
+    result = {'out_of_credits': empty, 'per_day': round(sum(spent) / len(spent)) if spent else None}
+    if spent and not empty and remaining:
+        seen = datetime.fromisoformat(remaining['observed_at'])
+        days = float(remaining['credits']) * len(spent) / sum(spent)
+        result.update(days=round(days, 1), runs_out_at=(seen + timedelta(days=days)).isoformat())
+    return result
 
 
 def allow_live_rotation(conn, balance, cost, endpoint, reserve):
@@ -189,6 +212,10 @@ class PacketOperations:
                 background = purpose not in ('confirmation', 'fx')
                 if reserve and background:
                     balance = recent_balance(self.db)
+                    if (balance is not None and balance - cost < SOURCING_RESERVE
+                            and _JOB.get() in SOURCING_JOBS):
+                        raise OperatingBudgetDeferred(
+                            'Low Packet balance is kept for live bid checks; sourcing paused', catalog_only=True)
                     if (balance is not None and balance - cost < reserve
                             and not allow_live_rotation(conn, balance, cost, endpoint, reserve)):
                         raise OperatingBudgetDeferred(
@@ -404,6 +431,7 @@ def usage_summary(conn):
             'by_endpoint_and_purpose': groups, 'daily': daily, 'remaining': remaining,
             'pilot': pilot_view, 'provider_pause_until': kv('packet:provider_pause_until'),
             'last_error': kv('packet:last_error'),
+            'runway': runway(remaining, daily, kv('packet:last_error'), now),
             'last_price_success_at': kv('packet:last_price_success_at'),
             'cache_reuses_today': sum(r[0] for r in conn.execute(
                 'SELECT count FROM packet_reuse WHERE day=?', (now.isoformat()[:10],)))}

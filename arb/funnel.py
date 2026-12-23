@@ -44,7 +44,7 @@ def _age_min(stamp, at):
         return None
 
 
-def _candidates(product, db, cfg):
+def cached_candidates(product, db, cfg, max_age=QUOTE_MAX_AGE_MIN):
     """(profit, venue, size, bid, currency, quoted_at, alert key, stock state) per stocked size."""
     from .scanner import _is_sizeless, _match_retail_size, _unmapped_alias_size
     code = code_for(product)
@@ -61,7 +61,7 @@ def _candidates(product, db, cfg):
             cached = db.get_goat_product(sx.product_id, cfg.goat.negative_cache_days)
         if cached and cached[0] and style_ids_match(code, cached[0].sku, cached[0].name):
             goat = cached[0]
-    quotes = (db.get_goat_snapshot(packet_snapshot_key(goat.product_id), QUOTE_MAX_AGE_MIN) or []) if goat else []
+    quotes = (db.get_goat_snapshot(packet_snapshot_key(goat.product_id), max_age) or []) if goat else []
     by_variant, used = {}, set()
     for variant in variants if quotes else []:
         quote = quote_for_variant(variant, quotes, goat.gender, goat.size_map)
@@ -81,7 +81,7 @@ def _candidates(product, db, cfg):
         label, stock = ('', product.in_stock) if size is None else (size.label, size.in_stock)
         variant, certainty = (variants[0], 1) if sizeless else _match_retail_size(size, variants)
         if variant is not None and certainty == 1:
-            market = db.get_market_snapshot(variant.variant_id, QUOTE_MAX_AGE_MIN)
+            market = db.get_market_snapshot(variant.variant_id, max_age)
             sell_now = (scenarios(priced.landed_cost, market, cfg.profit, cfg.vat)[0]
                         if market and market.currency == 'EUR' else None)
             if sell_now is not None:
@@ -163,7 +163,7 @@ def build(conn, cfg, at=None):
             except (ValueError, TypeError):
                 continue        # the scanner cannot price this row either
             counts['in_stock'] += 1
-            matched, found = _candidates(product, db, cfg)
+            matched, found = cached_candidates(product, db, cfg)
             counts['matched'] += matched
             if not found:
                 continue

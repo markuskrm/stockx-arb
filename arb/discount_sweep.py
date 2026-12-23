@@ -42,7 +42,8 @@ async def fill_missing(cfg, db, goat, shop, fraction):
         if gp:
             key = packet_snapshot_key(gp.product_id)
             if (db.get_goat_snapshot(key, age) is not None
-                    or db.get_goat_snapshot(key, cfg.goat.refresh_minutes_nobid) == []):
+                    or db.get_goat_snapshot(key, db.empty_book_minutes(
+                        key, cfg.goat.refresh_minutes_nobid)) == []):
                 continue
         else:
             cached = db.get_goat_product("sku:" + sku, cfg.goat.negative_cache_days)

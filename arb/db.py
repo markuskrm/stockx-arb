@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS goat_snapshots (
     quotes_json     TEXT,                   -- parsed: [GoatSizeQuote]
     raw_json        TEXT                    -- Packet's body, for debugging the parser
 );
+-- Daily reads in a row that found no bid at all. Any bid removes the row.
+CREATE TABLE IF NOT EXISTS goat_empty_books (
+    goat_product_id TEXT PRIMARY KEY,
+    streak          INTEGER NOT NULL,
+    counted_at      TEXT NOT NULL
+);
 -- Packet bills weighted credits per request (Alias prices 1, FX rate 0.5),
 -- so this records credits spent, not just timestamps.
 CREATE TABLE IF NOT EXISTS goat_api_requests (
@@ -814,8 +820,33 @@ class Database:
         return [GoatSizeQuote.model_validate(q)
                 for q in json.loads(row["quotes_json"] or "[]")]
 
+    def _count_empty_book(self, goat_product_id: str) -> None:
+        """Count at most one empty read a day, so extra reads after a price
+        drop or restock cannot push the next check further away."""
+        now = datetime.now(timezone.utc)
+        row = self.conn.execute("SELECT streak, counted_at FROM goat_empty_books "
+                                "WHERE goat_product_id=?", (goat_product_id,)).fetchone()
+        if row is None:     # empty reads from before this table count as one
+            row = self.conn.execute("SELECT 1, fetched_at FROM goat_snapshots WHERE goat_product_id=? "
+                                    "AND quotes_json='[]'", (goat_product_id,)).fetchone()
+        streak, counted = tuple(row) if row else (0, None)
+        if counted is None or now - datetime.fromisoformat(counted) >= timedelta(hours=20):
+            streak, counted = streak + 1, now.isoformat()
+        self.conn.execute("INSERT OR REPLACE INTO goat_empty_books VALUES (?,?,?)",
+                          (goat_product_id, streak, counted))
+
+    def empty_book_minutes(self, goat_product_id: str, base: int) -> int:
+        """How long an empty GOAT book is trusted: 1, then 3, then 7 times `base`."""
+        row = self.conn.execute("SELECT streak FROM goat_empty_books WHERE goat_product_id=?",
+                                (goat_product_id,)).fetchone()
+        return base * (1, 3, 7)[min(row[0] if row else 1, 3) - 1]
+
     def put_goat_snapshot(self, goat_product_id: str,
                           quotes: list[GoatSizeQuote], raw: object) -> None:
+        if quotes:
+            self.conn.execute("DELETE FROM goat_empty_books WHERE goat_product_id=?", (goat_product_id,))
+        else:
+            self._count_empty_book(goat_product_id)
         self.conn.execute(
             "INSERT OR REPLACE INTO goat_snapshots VALUES (?,?,?,?)",
             (goat_product_id, _now(),

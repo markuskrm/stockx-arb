@@ -385,6 +385,7 @@ class InventoryStore:
         priority = ("" if fair else """profitable DESC,
             EXISTS(SELECT 1 FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
                 AND z.url=inventory_state.url AND z.reason!='new') DESC,
+            coalesce(stock_error IS NULL AND julianday(next_stock_at)-julianday(stock_checked_at)<0.0125, 0) DESC,
             EXISTS(SELECT 1 FROM retail_watch w WHERE w.retailer=inventory_state.retailer
                 AND w.url=inventory_state.url AND w.best_profit>0
                 AND w.checked_at>=strftime('%Y-%m-%dT%H:%M:%S','now','-72 hours')) DESC,

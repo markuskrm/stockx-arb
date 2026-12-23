@@ -67,6 +67,8 @@ async function refresh(){const current=++request;const query=new URLSearchParams
  +(pilot.phase==='pilot'?` · ${pilot.credits_used||0} / ${pilot.credit_limit} pilot credits · ${pilot.cohort_size} product codes`:'')
  +(u.operating?.mode==='daily_operating'?` · daily budget ${Number(u.operating.credits_used).toLocaleString()} / ${Number(u.operating.credits_per_24h).toLocaleString()} (rolling 24h, renews automatically) · catalog ${Number(u.operating.catalog_credits_used).toLocaleString()} / ${Number(u.operating.catalog_credits_per_24h).toLocaleString()}`:'')
  +(u.last_price_success_at?` · last ${d.execution_country||'EE'} market response ${stamp(u.last_price_success_at)}`:' · no live bid response recorded yet');
+ const run=u.runway||{};if(run.out_of_credits)document.getElementById('packet').textContent+=' · OUT OF CREDITS, GOAT prices are not updating';
+ else if(run.runs_out_at)document.getElementById('packet').textContent+=` · runs out about ${new Date(run.runs_out_at).toLocaleDateString()} at ${Number(run.per_day).toLocaleString()} credits a day`;
  document.getElementById('summary').innerHTML=d.summary.map(s=>`<div class="shop">${esc(shopName(s.retailer))}<strong>${s.in_stock.toLocaleString()} listed in stock</strong>
  <small>${s.products.toLocaleString()} product codes · ${s.stock_checked.toLocaleString()} with a stock-page check<br>
  ${s.initial_bid_checks_left.toLocaleString()} initial bid checks pending</small></div>`).join('');

@@ -736,6 +736,8 @@ def _goat_quote_ttl(goat, gp, product, cfg, variants=None):
     historical = goat.db.get_goat_snapshot(packet_snapshot_key(gp.product_id), 365*24*60)
     if historical is None:
         return cfg.goat.refresh_minutes_cold
+    if not historical and not getattr(goat, 'new_listing', False):
+        return goat.db.empty_book_minutes(packet_snapshot_key(gp.product_id), cfg.goat.refresh_minutes_nobid)
     best = float('-inf')
     for size in product.sizes:
         if size.in_stock is not True:
@@ -890,6 +892,9 @@ def _market_ttl_minutes(db: Database, product_id: str, cfg: AppConfig) -> int:
         return (cfg.stockx.refresh_minutes_nobid
                 or cfg.stockx.refresh_minutes_cold)
     gap = cfg.filters.min_profit_eur - watch["best_profit"]
+    if (cfg.inventory.enabled and gap <= cfg.inventory.near_profit_eur and db.api_requests_last_24h()
+            < cfg.stockx.daily_request_budget * cfg.stockx.watch_budget_ceiling_pct):
+        return min(cfg.inventory.near_refresh_minutes, cfg.stockx.refresh_minutes_hot)
     if gap <= 0:
         return cfg.stockx.refresh_minutes_hot        # currently profitable
     if gap <= cfg.stockx.near_miss_eur:
