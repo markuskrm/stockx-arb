@@ -50,7 +50,28 @@ CREATE TABLE IF NOT EXISTS inventory_followups (
  retailer TEXT NOT NULL,url TEXT NOT NULL,signature TEXT NOT NULL,unchanged INTEGER NOT NULL,
  checked_at TEXT NOT NULL,PRIMARY KEY(retailer,url)
 );
+CREATE TABLE IF NOT EXISTS inventory_missing (
+ retailer TEXT NOT NULL,url TEXT NOT NULL,first_missing TEXT NOT NULL,
+ last_missing TEXT NOT NULL,retired_at TEXT,PRIMARY KEY(retailer,url)
+);
 """
+
+# A product page that no longer exists. Its stock is UNKNOWN, never a sellout.
+MISSING_PAGE = ('HTTP 404', 'HTTP 410', 'Product URL returned search results')
+RETIRE_AFTER_S = 24 * 3600         # two missing answers at least this far apart
+CATALOG_QUIET_S = 48 * 3600        # and no recent sighting in the shop's catalog
+
+NOT_RETIRED = """ AND NOT EXISTS (SELECT 1 FROM inventory_missing m
+    WHERE m.retailer={0}.retailer AND m.url={0}.url AND m.retired_at IS NOT NULL)"""
+# No alert can be confirmed on a missing page, so do not spend a bid check on
+# it. A later catalog sighting reopens the listing, retired or not.
+PAGE_PRESENT = """ AND NOT EXISTS (SELECT 1 FROM inventory_missing m
+    WHERE m.retailer={0}.retailer AND m.url={0}.url AND (m.retired_at IS NOT NULL
+        OR m.last_missing>coalesce({0}.catalog_seen_at,'')))"""
+
+
+def page_missing(error):
+    return str(error or '').startswith(MISSING_PAGE)
 
 
 def now():
@@ -116,6 +137,37 @@ class InventoryStore:
                 SELECT retailer,url,upper(replace(coalesce(style_code,url),'_','-'))
                 FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))""",
                 (json.dumps(list(retailers)),))
+
+    def track_missing(self, retailers):
+        """Adopt pages already recorded as missing before this table existed.
+
+        Their first failure time was never stored, so the clock starts now.
+        Listings still in the catalog wait for their next real page check.
+        """
+        at = now()
+        errors = ' OR '.join('stock_error LIKE ?' for _ in MISSING_PAGE)
+        with self.db.conn:
+            return self.db.conn.execute("""INSERT OR IGNORE INTO inventory_missing
+                SELECT retailer,url,?,?,NULL FROM inventory_state
+                WHERE retailer IN (SELECT value FROM json_each(?))
+                AND coalesce(catalog_seen_at,'')<? AND (""" + errors + ")",
+                (at, at, json.dumps(list(retailers)), later(-CATALOG_QUIET_S),
+                 *(prefix + '%' for prefix in MISSING_PAGE))).rowcount
+
+    def _record_missing(self, retailer, url):
+        """Call inside a transaction, after a page answered that it is gone."""
+        at = now()
+        self.db.conn.execute("""INSERT INTO inventory_missing VALUES (?,?,?,?,NULL)
+            ON CONFLICT(retailer,url) DO UPDATE SET last_missing=excluded.last_missing""",
+            (retailer, url, at, at))
+        retired = self.db.conn.execute("""UPDATE inventory_missing SET retired_at=?
+            WHERE retailer=? AND url=? AND retired_at IS NULL AND first_missing<=?
+            AND EXISTS (SELECT 1 FROM inventory_state i WHERE i.retailer=inventory_missing.retailer
+                AND i.url=inventory_missing.url AND coalesce(i.catalog_seen_at,'')<?)""",
+            (at, retailer, url, later(-RETIRE_AFTER_S), later(-CATALOG_QUIET_S))).rowcount
+        if retired:
+            self.db.conn.execute('UPDATE inventory_state SET profitable=0 WHERE retailer=? AND url=?',
+                                 (retailer, url))
 
     def update_market_keys(self, shops):
         """Repair queue lookups once. Leave stock evidence and retry protections intact."""
@@ -233,6 +285,11 @@ class InventoryStore:
                 revision=revision+?,next_stock_at=CASE WHEN ? THEN '' ELSE next_stock_at END,
                 next_bid_at=CASE WHEN ? THEN '' ELSE next_bid_at END WHERE retailer=? AND url=?""",
                 (now(), digest(p), product_key(p), int(changed), changed, changed, p.retailer, p.url))
+            # Listed again after retirement: check its page and bids at once.
+            if self.db.conn.execute("""DELETE FROM inventory_missing WHERE retailer=? AND url=?
+                    AND retired_at IS NOT NULL""", (p.retailer, p.url)).rowcount:
+                self.db.conn.execute("""UPDATE inventory_state SET next_stock_at='',next_bid_at=''
+                    WHERE retailer=? AND url=?""", (p.retailer, p.url))
             if changed:
                 self._event(p, 'catalog', old)
             if (p.sizes or not p.in_stock) and (changed or not state['stock_checked_at'] or not identity
@@ -260,6 +317,9 @@ class InventoryStore:
             retry = self.db.conn.execute(
                 'DELETE FROM inventory_rechecks WHERE retailer=? AND url=?',
                 (p.retailer, p.url)).rowcount
+            retry += self.db.conn.execute(
+                'DELETE FROM inventory_missing WHERE retailer=? AND url=?',
+                (p.retailer, p.url)).rowcount
             self.db.conn.execute("""UPDATE inventory_state SET stock_checked_at=?,stock_hash=?,stock_error=NULL,
                 next_stock_at=?,revision=revision+?,product_key=?,
                 next_bid_at=CASE WHEN ? OR (? AND bid_error IS NULL)
@@ -278,6 +338,8 @@ class InventoryStore:
             self.db.conn.execute('DELETE FROM inventory_rechecks WHERE retailer=? AND url=?', (retailer, url))
             self.db.conn.execute('UPDATE inventory_state SET stock_error=?,next_stock_at=? '
                 'WHERE retailer=? AND url=?', (str(error)[:300], later(retry_seconds), retailer, url))
+            if page_missing(error):
+                self._record_missing(retailer, url)
 
     def request_stock(self, item):
         """Queue source work; never bypass a failed page's retry deadline."""
@@ -303,14 +365,15 @@ class InventoryStore:
         # recovery prefer pages seen in the live catalog over retired URLs.
         retry = []
         at = now()
+        active = NOT_RETIRED.format('inventory_state')
         if limit >= 2 and fair:
             retry = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=?
-                AND next_stock_at<=? AND stock_error IS NOT NULL
+                AND next_stock_at<=? AND stock_error IS NOT NULL""" + active + """
                 ORDER BY next_stock_at,url LIMIT ?""", (retailer, at, limit // 2)).fetchall()
         elif limit >= 2:
             retry = self.db.conn.execute("""SELECT i.* FROM inventory_rechecks q
                 JOIN inventory_state i USING(retailer,url)
-                WHERE q.retailer=? AND i.next_stock_at<=? AND q.requested_at>=?
+                WHERE q.retailer=? AND i.next_stock_at<=? AND q.requested_at>=?""" + NOT_RETIRED.format('i') + """
                 ORDER BY q.requested_at,i.url LIMIT ?""", (retailer, at, later(-72*3600), limit // 2)).fetchall()
             slots = max(0, limit // 3 - len(retry))
             if slots:
@@ -328,7 +391,7 @@ class InventoryStore:
             (goat_status='stock_pending') DESC,
             EXISTS(SELECT 1 FROM goat_products g WHERE g.stockx_product_id='sku:'||product_key AND g.found=1) DESC,
             EXISTS(SELECT 1 FROM stockx_products x WHERE x.cache_key=product_key AND x.found=1 AND x.confidence=1) DESC,""")
-        rows = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?
+        rows = self.db.conn.execute("""SELECT * FROM inventory_state WHERE retailer=? AND next_stock_at<=?""" + active + """
             ORDER BY (stock_error IS NOT NULL),""" + priority + "coalesce(stock_checked_at,''),next_stock_at,url LIMIT ?",
             (retailer, at, limit)).fetchall()
         if not retry or not rows:
@@ -365,7 +428,7 @@ class InventoryStore:
             (SELECT reason FROM inventory_signals z WHERE z.retailer=inventory_state.retailer
               AND z.url=inventory_state.url) AS signal
             FROM inventory_state WHERE retailer=? AND next_bid_at<=?""" + ready +
-            " ORDER BY " + order + " LIMIT ?", params).fetchall()
+            PAGE_PRESENT.format('inventory_state') + " ORDER BY " + order + " LIMIT ?", params).fetchall()
 
     def due_listing(self, retailer, url, wait_for_stock):
         """Only queue identities are reusable. Read current facts and signal together."""

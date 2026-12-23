@@ -17,7 +17,7 @@ from .goat.market import GoatMarket
 from .goat.operations import packet_job
 from .matching import normalize_style_code, style_ids_match
 from .product_codes import code_for
-from .inventory_store import InventoryStore, digest, inventory_summary, now
+from .inventory_store import InventoryStore, digest, inventory_summary, now, page_missing
 from .inventory_schedule import background_stock_wait, cached_market_wait, sync_pricing_policy
 from .bid_cadence import followup_seconds
 from .retail import apply_policy, same_identity, valid_price
@@ -166,7 +166,15 @@ class ConfirmingScraper:
                 and valid_price(result, self.cfg)):
             self.store.detail(result, self.cfg.inventory.stock_refresh_minutes * 60)
         elif result is None or not result.price_verified:
-            self.store.retry_confirmation(product.retailer, product.url, now())
+            errors = getattr(self.scraper, 'detail_errors', None)
+            reason = errors.get(product.url) if isinstance(errors, dict) else None
+            if page_missing(reason):
+                # The answer a stock check would record. Asking again within
+                # minutes only repeats the request.
+                self.store.stock_failed(product.retailer, product.url, reason,
+                    max(self.cfg.inventory.retry_minutes, self.cfg.inventory.unmatched_refresh_minutes) * 60)
+            else:
+                self.store.retry_confirmation(product.retailer, product.url, now())
         return result
 
     async def close(self):
@@ -613,6 +621,7 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
     store.seed(names)
     if not dry_run:
         store.update_market_keys(names)
+        store.track_missing(names)
     sync_pricing_policy(cfg, store)
     secrets = Secrets()
     market_cfg = cfg.model_copy(deep=True)
@@ -703,8 +712,12 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
             reader.row_factory = sqlite3.Row
             return inventory_summary(reader)
 
+    def funnel_from_disk():
+        from .funnel import read
+        return read(source, cfg)
+
     async def health():
-        next_prune = 0
+        next_prune = next_funnel = 0
         while True:
             try:
                 summary = (await asyncio.to_thread(summary_from_disk) if source
@@ -715,6 +728,13 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                 if time.monotonic() >= next_prune:
                     store.prune(cfg.retention.scan_log_days)
                     next_prune = time.monotonic() + 600
+                if source and not dry_run and time.monotonic() >= next_funnel:
+                    next_funnel = time.monotonic() + 900
+                    try:
+                        db.kv_set('inventory:funnel', json.dumps(await asyncio.to_thread(funnel_from_disk)))
+                    except (ValueError, TypeError, KeyError) as error:
+                        # A report must never stop stock or bid work.
+                        log.warning('Listing funnel unavailable (%s)', type(error).__name__)
             except sqlite3.OperationalError as error:
                 if not retry_contention(error, "health"):
                     raise

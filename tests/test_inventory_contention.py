@@ -31,7 +31,7 @@ def test_transient_contention_retries_worker_without_closing_the_shared_db(monke
     async def scenario():
         db = Database(":memory:")
         store = SimpleNamespace(db=db, seed=lambda names:None, update_market_keys=lambda names:None,
-                                prune=lambda days:None)
+                                track_missing=lambda names:None, prune=lambda days:None)
         cfg = AppConfig(retailers={"ballzy":RetailerConfig()})
         cfg.inventory.idle_seconds = 0.01
         client = AsyncMock()

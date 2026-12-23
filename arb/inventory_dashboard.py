@@ -25,6 +25,8 @@ code{font:13px Consolas,monospace}.available{color:#187649}.unknown{color:#9a5d1
 <p class="muted">New products, stock changes and bids are checked separately. Check times show the age of each observation.</p>
 <div id="summary" class="summary"></div>
 <div id="packet" class="shop" role="status" aria-live="polite"></div>
+<details id="funnel" class="shop" hidden><summary>Why listings do not become alerts</summary><p id="funnel-note" class="muted"></p>
+<div class="scroll"><table><thead id="funnel-head"></thead><tbody id="funnel-rows"></tbody></table></div><ul id="funnel-items"></ul></details>
 <form id="filters" class="controls"><label>Product or code<input id="search" type="search" placeholder="Name or product code"></label>
 <label>Country<select id="country"><option value="EE">Estonia</option><option value="LV">Latvia</option><option value="LT">Lithuania</option><option value="FI">Finland</option><option value="">All pilot countries</option></select></label>
 <label>Shop<select id="shop"><option value="">All shops</option><option value="sportland">Sportland</option><option value="ballzy">Ballzy</option>
@@ -39,11 +41,21 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const link=v=>{try{const u=new URL(v);return ['http:','https:'].includes(u.protocol)?esc(u.href):null}catch{return null}};
 const stamp=v=>v?new Date(v).toLocaleString():'Not checked yet';
 const shopName=v=>({sportland:'Sportland',ballzy:'Ballzy',teamsport:'Teamsport',reede:'Reede',sportland_lv:'Sportland Latvia',sportland_lt:'Sportland Lithuania',sportland_fi:'Sportland Finland',beamhill_fi:'Beamhill Finland',ballzy_lv:'Ballzy Latvia',ballzy_lt:'Ballzy Lithuania',ballzy_fi:'Ballzy Finland'}[v]||v);
+function showFunnel(f){const box=document.getElementById('funnel');box.hidden=!f;if(!f)return;const names=Object.keys(f.shops);
+ const rows=[['listed','Listed'],['retired','Retired'],['missing','Page missing'],['page_present','Page present'],['stock_fresh',`Stock confirmed in ${f.stock_minutes} min`],['in_stock','In stock'],
+  ['matched','Matched to a market'],['stockx_bid','StockX bid on a stocked size'],['goat_bid','GOAT bid on a stocked size'],['near',`Within €${f.near_eur} of profit`],['profitable','Profitable (cached bid)'],['alerted','Alerted'],
+  ['bid_checks_1h','Bid checks, last hour'],['missing_bid_checks_1h','Bid checks on missing pages']];
+ document.getElementById('funnel-note').textContent='Updated '+stamp(f.at)+'. Cached bids up to 24 hours old. This is not a purchase signal.'+(f.goat_paused?' GOAT prices are unavailable. Check the Packet balance.':'');
+ document.getElementById('funnel-head').innerHTML='<tr><th>Step</th>'+names.map(n=>`<th>${esc(shopName(n))}</th>`).join('')+'</tr>';
+ document.getElementById('funnel-rows').innerHTML=rows.map(([k,l])=>`<tr><td>${esc(l)}</td>`+names.map(n=>`<td>${Number(f.shops[n][k]).toLocaleString()}</td>`).join('')+'</tr>').join('');
+ document.getElementById('funnel-items').innerHTML=f.profitable.map(p=>{const href=link(p.url),name=esc(p.name)+' '+esc(p.code);
+  return `<li>${href?`<a href="${href}" target="_blank" rel="noopener noreferrer">${name}</a>`:name} · ${esc(p.size||'one size')} · €${Number(p.price).toFixed(2)} · ${esc(p.venue)} €${Number(p.profit).toFixed(2)} profit · ${esc(p.reason)}</li>`}).join('')}
 let offset=0,nextOffset=null,request=0;
 async function refresh(){const current=++request;const query=new URLSearchParams({q:document.getElementById('search').value,
  retailer:document.getElementById('shop').value,country:document.getElementById('country').value,offset:String(offset),limit:'50'});
  try{const response=await fetch('/api/inventory?'+query);if(!response.ok)throw new Error('Stock list unavailable. Check the monitor and retry.');
  const d=await response.json();if(current!==request)return;document.getElementById('error').textContent='';
+ showFunnel(d.funnel);
  const selectedShop=document.getElementById('shop').value;
  document.getElementById('shop').innerHTML='<option value="">All shops</option>'+(d.retailers||[]).map(s=>`<option value="${esc(s.id)}">${esc(s.label)}</option>`).join('');
  document.getElementById('shop').value=selectedShop;

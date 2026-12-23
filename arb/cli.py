@@ -753,6 +753,16 @@ async def _cmd_sold(args) -> int:
     return 0
 
 
+async def _cmd_funnel(args) -> int:
+    import json
+
+    from .funnel import read, render
+    cfg = load_config(args.config)
+    report = read(cfg.db_file, cfg)
+    print(json.dumps(report, indent=1) if args.json else render(report))
+    return 0
+
+
 async def _cmd_dashboard(args) -> int:
     import asyncio as _asyncio
 
@@ -879,6 +889,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_status = sub.add_parser("status", help="DB / budget overview")
     p_status.set_defaults(func=_cmd_status)
+
+    p_funnel = sub.add_parser(
+        "funnel", help="where listings drop out before an alert (cached data, read-only)")
+    p_funnel.add_argument("--json", action="store_true")
+    p_funnel.set_defaults(func=_cmd_funnel)
 
     p_report = sub.add_parser(
         "report", help="what you can buy and flip right now (re-checks live bids)")

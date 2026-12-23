@@ -268,6 +268,8 @@ class PoliteFetcher:
     async def _get(self, url: str, host: str) -> Optional[httpx.Response]:
         """Fetch a page politely. None on any refusal — caller skips, never retries
         harder."""
+        # A timeout or pause must not repeat this page's previous answer.
+        self.last_status.pop(url, None)
         if host in self._given_up:
             return None
         if host == 'sportland.ee' and self.db is not None:
@@ -310,6 +312,11 @@ class PoliteFetcher:
             return None
         if resp.status_code != 200:
             log.info("%s returned HTTP %s", url, resp.status_code)
+            if resp.status_code in (404, 410):
+                # The shop answered: this one page is gone. A crawl that hits
+                # it is still partial, but the host itself is not failing.
+                self.failures.append(f"{host}: HTTP {resp.status_code}")
+                return None
             self._note_failure(host, f"HTTP {resp.status_code}")
             return None
         self._note_success(host)

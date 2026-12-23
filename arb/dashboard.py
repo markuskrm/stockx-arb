@@ -112,7 +112,9 @@ def collect_inventory(cfg, params):
             GROUP BY product_key HAVING count(DISTINCT retailer)>1 ORDER BY shops DESC,product_key LIMIT 100""",
             (json.dumps(scope),))]
         from .goat.operations import usage_summary
+        funnel = conn.execute("SELECT v FROM kv WHERE k='inventory:funnel'").fetchone()
         return {'countries': COUNTRIES,
+                'funnel': json.loads(funnel[0]) if funnel else None,
                 'execution_country': cfg.execution_country,
                 'market_checks_enabled': bool(pricing_retailers(cfg, scope)),
                 'retailers': [{'id': n, 'label': STORES[n].label, 'country': country_for(n)} for n in scope],
