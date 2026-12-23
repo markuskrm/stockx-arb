@@ -290,3 +290,58 @@ def test_reverse_lookups_leave_the_sportland_group_alone(shop, monkeypatch):
     monkeypatch.setattr('arb.reverse_search.lookup', lookup)
     asyncio.run(search(cfg, db, 'HQ2010-005', [p], ['42']))
     assert asked and not SPORT & set(asked)
+
+
+def test_the_live_loop_starts_with_every_worker_on(monkeypatch):
+    """23 Dec 2026: a name shadowed further down stopped the live scanner at start."""
+    import arb.inventory as inventory
+    from types import SimpleNamespace
+
+    async def scenario():
+        db = Database(':memory:')
+        cfg = AppConfig(retailers={'sportland': RetailerConfig()})
+        cfg.goat.enabled = cfg.sourcing.enabled = True
+        cfg.inventory.style_watch = ['IM0634-105']
+        cfg.execution_country, cfg.operator_profile_id = 'EE', None
+        goat = SimpleNamespace(client=object(), close=AsyncMock())
+        started, ready = {}, asyncio.Event()
+
+        def worker(name):
+            async def run(*args, **kwargs):
+                started[name] = args
+                if len(started) == 5:
+                    ready.set()
+                await asyncio.Event().wait()
+            return run
+
+        async def block(*args, **kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setenv('ARB_HOSTED_PICKUP', '1')
+        monkeypatch.setenv('ARB_SPORTLAND_KUST', '1')
+        monkeypatch.setattr('arb.config.Secrets',
+                            lambda: SimpleNamespace(packet_configured=True, packet_api_key='x'))
+        monkeypatch.setattr('arb.cli._build_stockx', lambda *a: (AsyncMock(), object(), object()))
+        monkeypatch.setattr('arb.goat.client.PacketClient', lambda *a: object())
+        monkeypatch.setattr(inventory, 'ObservedGoat', lambda *a: goat)
+        for name in ('sync_catalog', 'refresh_stock', 'price_inventory'):
+            monkeypatch.setattr(inventory, name, block)
+        monkeypatch.setattr('arb.sportland_kust.run', worker('kust'))
+        monkeypatch.setattr('arb.sportland_leads.run', worker('leads'))
+        monkeypatch.setattr('arb.sportland_leads.run_checks', worker('checks'))
+        monkeypatch.setattr('arb.style_watch.run_style_watch', worker('watch'))
+        monkeypatch.setattr('arb.sourcing_worker.run_sourcing', worker('sourcing'))
+        task = asyncio.create_task(inventory.run_inventory_loop(cfg, db, AsyncMock()))
+        waiter = asyncio.create_task(ready.wait())
+        try:
+            await asyncio.wait({task, waiter}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                task.result()
+            assert set(started) == {'kust', 'leads', 'checks', 'watch', 'sourcing'}
+            assert isinstance(started['checks'][3], inventory.GoatMarket)
+        finally:
+            for t in (task, waiter):
+                t.cancel()
+            await asyncio.gather(task, waiter, return_exceptions=True)
+            db.close()
+    asyncio.run(scenario())

@@ -788,7 +788,6 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
         if (cfg.sourcing.enabled and not dry_run and not retailer_filter
                 and cfg.execution_country == "EE" and not cfg.operator_profile_id):
             from .sourcing_worker import run_sourcing
-            from .goat.market import GoatMarket
             market = GoatMarket(goat.client, db, market_cfg.goat) if goat else None
             extra.append(run_sourcing(market_cfg, db, resolver, provider, market,
                                       alerts_enabled=notifier is not None))
