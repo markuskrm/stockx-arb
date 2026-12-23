@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS inventory_missing (
 MISSING_PAGE = ('HTTP 404', 'HTTP 410', 'Product URL returned search results')
 RETIRE_AFTER_S = 24 * 3600         # two missing answers at least this far apart
 CATALOG_QUIET_S = 48 * 3600        # and no recent sighting in the shop's catalog
+SEED_AGE_S = 14 * 86400            # older rows wait until the shop lists them again
 
 NOT_RETIRED = """ AND NOT EXISTS (SELECT 1 FROM inventory_missing m
     WHERE m.retailer={0}.retailer AND m.url={0}.url AND m.retired_at IS NOT NULL)"""
@@ -131,12 +132,17 @@ class InventoryStore:
         db.conn.executescript(SCHEMA)
 
     def seed(self, retailers):
-        """Existing observations enter the first-pass queue, not fresh-stock claims."""
+        """Existing observations enter the first-pass queue, not fresh-stock claims.
+
+        A shop that joins later may hold thousands of rows from an old crawl.
+        Only the ones seen lately are worth a page check. The rest return when
+        the shop lists them again.
+        """
         with self.db.conn:
             self.db.conn.execute("""INSERT OR IGNORE INTO inventory_state(retailer,url,product_key)
                 SELECT retailer,url,upper(replace(coalesce(style_code,url),'_','-'))
-                FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))""",
-                (json.dumps(list(retailers)),))
+                FROM retail_products WHERE retailer IN (SELECT value FROM json_each(?))
+                AND last_seen>=?""", (json.dumps(list(retailers)), later(-SEED_AGE_S)))
 
     def track_missing(self, retailers):
         """Adopt pages already recorded as missing before this table existed.

@@ -40,7 +40,7 @@ code{font:13px Consolas,monospace}.available{color:#187649}.unknown{color:#9a5d1
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const link=v=>{try{const u=new URL(v);return ['http:','https:'].includes(u.protocol)?esc(u.href):null}catch{return null}};
 const stamp=v=>v?new Date(v).toLocaleString():'Not checked yet';
-const shopName=v=>({sportland:'Sportland',ballzy:'Ballzy',teamsport:'Teamsport',reede:'Reede',sportland_lv:'Sportland Latvia',sportland_lt:'Sportland Lithuania',sportland_fi:'Sportland Finland',beamhill_fi:'Beamhill Finland',ballzy_lv:'Ballzy Latvia',ballzy_lt:'Ballzy Lithuania',ballzy_fi:'Ballzy Finland'}[v]||v);
+const shopName=v=>({sportland:'Sportland',ballzy:'Ballzy',teamsport:'Teamsport',reede:'Reede',rademar:'Rademar',overkill:'Overkill',sportland_lv:'Sportland Latvia',sportland_lt:'Sportland Lithuania',sportland_fi:'Sportland Finland',beamhill_fi:'Beamhill Finland',ballzy_lv:'Ballzy Latvia',ballzy_lt:'Ballzy Lithuania',ballzy_fi:'Ballzy Finland'}[v]||v);
 function showFunnel(f){const box=document.getElementById('funnel');box.hidden=!f;if(!f)return;const names=Object.keys(f.shops);
  const rows=[['listed','Listed'],['retired','Retired'],['missing','Page missing'],['page_present','Page present'],['stock_fresh',`Stock confirmed in ${f.stock_minutes} min`],['in_stock','In stock'],
   ['matched','Matched to a market'],['stockx_bid','StockX bid on a stocked size'],['goat_bid','GOAT bid on a stocked size'],['near',`Within €${f.near_eur} of profit`],['profitable','Profitable (cached bid)'],['alerted','Alerted'],

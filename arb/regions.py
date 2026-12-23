@@ -22,6 +22,9 @@ STORES = {
     'ballzy': StoreRegion('EE', 'ballzy.eu', 'Ballzy Estonia', 'ballzy-online', 'delivery'),
     'teamsport': StoreRegion('EE', 'www.teamsport.ee', 'Teamsport Estonia', 'teamsport-ee', 'pickup_service'),
     'reede': StoreRegion('EE', 'reede.ee', 'Reede Estonia', 'reede-ee', 'pickup_service'),
+    'rademar': StoreRegion('EE', 'api.rademar.ee', 'Rademar Estonia', 'rademar-ee', 'delivery'),
+    # Ships from Berlin. The country is the buyer's: orders arrive in Estonia.
+    'overkill': StoreRegion('EE', 'www.overkillshop.com', 'Overkill Berlin (ships to Estonia)', 'overkill-online', 'delivery'),
     'sportland_lv': StoreRegion('LV', 'sportland.lv', 'Sportland Latvia', 'sportland-lv', 'pickup_service', 'https://sportland.lv/faq'),
     'sportland_lt': StoreRegion('LT', 'sportland.lt', 'Sportland Lithuania', 'sportland-lt', 'pickup_service', 'https://sportland.lt/sportland-pick-up'),
     'sportland_fi': StoreRegion('FI', 'sportland.fi', 'Sportland Finland', 'sportland-fi', 'delivery', 'https://sportland.fi/faq'),

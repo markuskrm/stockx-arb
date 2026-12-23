@@ -310,11 +310,19 @@ retailers:
     max_pages: 80
 
   rademar:
+    # Off means sourcing only (36 products per scan). Turning it on puts the
+    # shop in the live queue. The delay is the real limit: catalog, stock and
+    # confirmation share it, about 360 requests an hour. That is close to what
+    # sourcing used. Stock checks revisit known products, so the catalog only
+    # needs to find new ones.
     enabled: false
-    scan_interval_minutes: 15
-    request_delay_seconds: 2.5
-    sitemap_slice_per_scan: 500   # ~= their whole filtered catalog
-    slug_filters: [nike, jordan, adidas, new-balance, newbalance, puma, reebok]
+    scan_interval_minutes: 30
+    request_delay_seconds: 10.0
+    sitemap_slice_per_scan: 36
+    extra_cost_eur: 2.9           # SmartPosti, https://www.rademar.ee/tarne
+    buy_note: "Rademar delivery €2.90 is already in the profit figure"
+    slug_filters: [nike, jordan, adidas, new-balance, newbalance, puma, reebok,
+                   asics, hoka, saucony, salomon, timberland, crocs]
 
   sportland:
     enabled: true
@@ -477,13 +485,13 @@ retailers:
     # Berlin boutique; hype-heavy stock. Ships to Estonia: DHL EUR13, 2-5 days
     # (verified on their shipping page 2026-07-27) â€” charged as landed cost.
     enabled: false
-    scan_interval_minutes: 120
-    request_delay_seconds: 4.0
+    scan_interval_minutes: 60
+    request_delay_seconds: 15.0    # they dropped connections at 4 s in November
     extra_cost_eur: 13.0
     buy_note: "Berlin â€” DHL to EE ~EUR13, 2-5 days (already in the profit figure)"
     categories:
       - /collections/sale
-    sitemap_slice_per_scan: 120
+    sitemap_slice_per_scan: 12    # products from the sale page; the sitemap is not read
     slug_filters: [nike, jordan, adidas, new-balance, asics, salomon, puma,
                    converse, vans, hoka, saucony, reebok, dunk, samba, yeezy]
 

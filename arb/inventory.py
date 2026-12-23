@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 from .regions import STORES
 SUPPORTED = frozenset(STORES)
 HOSTS = {name: store.host for name, store in STORES.items()}
+NO_ANSWER_S = 300
 
 
 class ScraperPool:
@@ -697,6 +698,11 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
                     failures = getattr(getattr(entry[1], 'fetcher', None), '_given_up', None) if entry else None
                     if isinstance(failures, set) and failures:
                         await pool.discard(name)
+                        if not checked and name != 'sportland':
+                            # Several requests in a row went unanswered. The same
+                            # pages are still due, so do not ask again at once.
+                            await asyncio.sleep(NO_ANSWER_S)
+                            continue
                     if recovering:
                         await asyncio.sleep(max(30, cfg.inventory.idle_seconds))
                         continue

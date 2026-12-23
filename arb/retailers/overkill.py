@@ -28,7 +28,10 @@ from ..models import Product, RetailSize
 from .base import RetailerScraper
 
 BASE = "https://www.overkillshop.com"
-_SLUG_RE = r"https://www\.overkillshop\.com/products/([a-z0-9\-]{3,120})$"
+# They began dropping our connections in November at 4 s apart, with eight
+# sitemap files and 120 products a scan. Read the sale page and a few products.
+MIN_DELAY_S = 15
+MAX_PER_SCAN = 12
 _JSONLD_RE = re.compile(r'<script[^>]*ld\+json[^>]*>(.*?)</script>', re.S | re.I)
 _LINK_RE = re.compile(r'href="[^"]*/products/([a-z0-9\-]{3,120})"')
 # "Manufacturer-#: DQ4121 001" or "Manufacturer-#: IE7002"
@@ -54,6 +57,10 @@ def _eu_size_from_sku(offer_sku: str, parent_sku: str) -> Optional[str]:
 
 class OverkillScraper(RetailerScraper):
     name = "overkill"
+
+    def __init__(self, cfg, db=None):
+        super().__init__(cfg.model_copy(update={
+            "request_delay_seconds": max(MIN_DELAY_S, cfg.request_delay_seconds)}), db)
 
     async def scan(self) -> list[Product]:
         return [p async for p in self.iter_catalog()]
@@ -86,31 +93,22 @@ class OverkillScraper(RetailerScraper):
                 break
 
     async def iter_catalog(self):
-        fresh = await self._sale_handles()
-
-        index = await self.fetcher.get(f"{BASE}/sitemap.xml") or ""
-        # they paginate into 40+ files AND repeat every one under /de/ — take
-        # only the canonical English set, newest first (highest id ranges)
-        sitemaps = [html_mod.unescape(u) for u in
-                    re.findall(r"<loc>([^<]*sitemap_products[^<]*)</loc>", index)
-                    if "/de/" not in u]
-        sitemaps.reverse()
-        backlog = await self.cached_sitemap_slugs(sitemaps, _SLUG_RE,
-                                                  max_sitemaps=8)
-        backlog = [s for s in backlog if self.slug_wanted(s)]
-        rotation = self.rotation_slice(backlog, self.cfg.sitemap_slice_per_scan)
-
-        seen = set()
-        for handle in fresh + rotation:
-            if handle in seen:
-                continue
-            seen.add(handle)
+        """The sale page and a rotating handful of its products, never the sitemap."""
+        handles = [h for h in await self._sale_handles() if self.slug_wanted(h)]
+        limit = min(MAX_PER_SCAN, self.cfg.sitemap_slice_per_scan)
+        for handle in self.rotation_slice(handles, limit, ":sale"):
             p = await self._fetch_product(handle)
             if p is not None:
                 yield p
+            if self.fetcher.failures:
+                break
 
     async def enrich(self, product: Product) -> Optional[Product]:
-        return await self._fetch_product(product.url.rsplit("/", 1)[-1])
+        self.detail_errors.pop(product.url, None)
+        fresh = await self._fetch_product(product.url.rsplit("/", 1)[-1])
+        if fresh is None:
+            self.note_missing_page(product.url)
+        return fresh
 
     async def _fetch_product(self, handle: str) -> Optional[Product]:
         html = await self.fetcher.get(f"{BASE}/products/{handle}")

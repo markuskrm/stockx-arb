@@ -103,8 +103,14 @@ class RademarScraper(RetailerScraper):
         """Re-fetch the product and require real quantity > 0 for each size —
         the in_stock flag alone can lag the per-shop counts."""
         slug = product.url.rsplit("/", 1)[-1]
+        self.detail_errors.pop(product.url, None)
         fresh = await self._fetch_product(slug)
         if fresh is None:
+            # The request goes to the API; the listing is known by its page.
+            asked = f"{API}/api/products/{slug}?variations=true&lang=et"
+            self.note_missing_page(asked)
+            if asked in self.detail_errors:
+                self.detail_errors[product.url] = self.detail_errors.pop(asked)
             return None
         return await self.confirm_quantities(fresh)
 

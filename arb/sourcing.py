@@ -34,6 +34,7 @@ def _retail(conn, cfg, styles, counts, now, *, shop=None):
     if cfg.sourcing.regional:
         names.update(SHOPS)
     names.update(cfg.sourcing.discovery_retailers)
+    live_shops = live_bid_retailers(cfg)      # their stock is confirmed by the live queue
     if shop is not None:
         names.intersection_update({shop})
     state = conn.execute("SELECT 1 FROM sqlite_master WHERE name='inventory_state'").fetchone()
@@ -57,7 +58,8 @@ def _retail(conn, cfg, styles, counts, now, *, shop=None):
             at = row["stock_checked_at"]
             verified = (not row["stock_error"] and recent(at, now, cfg.inventory.stock_refresh_minutes)
                         and digest(p) == row["stock_hash"])
-            if (p.retailer in cfg.sourcing.discovery_retailers or p.retailer in SHOPS) and row["product_json"]:
+            if ((p.retailer in cfg.sourcing.discovery_retailers and p.retailer not in live_shops)
+                    or p.retailer in SHOPS) and row["product_json"]:
                 at = row["last_seen"]
                 verified = (json.loads(row["product_json"]).get("price_verified") is True
                             and recent(at, now, cfg.inventory.stock_refresh_minutes))

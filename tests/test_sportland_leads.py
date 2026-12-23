@@ -299,7 +299,7 @@ def test_the_live_loop_starts_with_every_worker_on(monkeypatch):
 
     async def scenario():
         db = Database(':memory:')
-        cfg = AppConfig(retailers={'sportland': RetailerConfig()})
+        cfg = AppConfig(retailers={n: RetailerConfig() for n in ('sportland', 'rademar', 'overkill')})
         cfg.goat.enabled = cfg.sourcing.enabled = True
         cfg.inventory.style_watch = ['IM0634-105']
         cfg.execution_country, cfg.operator_profile_id = 'EE', None
