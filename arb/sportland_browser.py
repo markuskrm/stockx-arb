@@ -4,6 +4,7 @@ Only the existing inventory process can apply observations, price or alert.
 The browser has no database handle, webhook, token or marketplace credentials.
 """
 import json
+import logging
 import math
 import os
 import re
@@ -28,6 +29,7 @@ from . import sportland_catalog as catalog
 from .sportland_catalog import URL
 from .retail import valid_price
 
+log = logging.getLogger(__name__)
 HOST = 'sportland.ee'
 SHOP = 'sportland'
 OWNER = 'sportland:browser:owner'
@@ -87,6 +89,29 @@ def targets(db):
     return [dict(url=r['url'], sku=r['sku']) for r in valid[:PER_BATCH]]
 
 
+def recovery_target(db):
+    """Use a current lead only to pick a URL. Never take its sizes or prices."""
+    from .sportland_leads import LEADS, ROUND_S
+    try:
+        report = json.loads(db.kv_get(LEADS) or '{}')
+        age = time.time() - datetime.fromisoformat(report['at']).timestamp()
+        if not 0 <= age <= 3 * ROUND_S:
+            return None
+        for lead in report['leads']:
+            url = lead['url']
+            if not URL.fullmatch(url):
+                continue
+            row = db.conn.execute("""SELECT json_extract(r.product_json,'$.retailer_sku') sku
+                FROM retail_products r JOIN inventory_state i USING(retailer,url)
+                WHERE r.retailer='sportland' AND r.url=? AND r.style_code=?
+                AND json_valid(r.product_json) AND i.next_stock_at<=?""",
+                (url, lead['code'], now())).fetchone()
+            if row and row['sku'] and confirmed_sku(row['sku'], {'sku': row['sku']}):
+                return dict(url=url, sku=row['sku'])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def lease(db, cfg):
     rc = cfg.retailers.get(SHOP)
     if (not rc or not rc.enabled or rc.mode != 'live' or cfg.execution_country != 'EE'
@@ -115,10 +140,15 @@ def lease(db, cfg):
         if any(fresh(r['at']) for r in inbox):
             return {'wait': 30}
         db.kv_set(INBOX, '[]')
-    items = catalog.blend(db, targets(db))
-    page = catalog.due_page(db)
-    if refused and items:
-        items, page = items[:1], None       # one page answers whether we are welcome
+    if refused:
+        target = recovery_target(db)
+        items = [target] if target else catalog.blend(db, targets(db))[:1]
+        # A normal listing page can also establish recovery when no product
+        # is due. Never spend the single daily check on the large sitemap.
+        page = None if items else catalog.PAGES[1]
+    else:
+        items = catalog.blend(db, targets(db))
+        page = catalog.due_page(db)
     if not items and not page:
         return {'wait': 180}
     with db.conn:
@@ -222,6 +252,11 @@ def submit(db, data):
             welcome = bool(rows) or data.get('answered') is True
             if welcome and db.sportland_refused():
                 _set(db, SPORTLAND_RESUMED, stamp)
+                # The previous cooldown may have ended hours ago, or the
+                # renderer may have taken most of the recovery window.
+                host['until'] = stamp
+                _set(db, 'retailer:host:'+HOST, host)
+                log.info('Sportland accepted the daily check. Resuming paced Estonia stock checks.')
             missing = (set(data.get('missing', [])) & expected.keys()) - {r['url'] for r in rows}
             for url in missing:
                 # A missing listing is unknown. Defer it without retiring stock or its recheck.

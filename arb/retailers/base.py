@@ -115,7 +115,7 @@ class PoliteFetcher:
         # Repeated scans must not reset the server's requested quiet period.
         floor = _retry_after_seconds(resp.headers.get("Retry-After")) or 0
         seconds = max(3600 if resp.status_code in (401, 403) else 1800, floor)
-        if resp.status_code in (401, 403) and pacing_host(host) == 'sportland.ee':
+        if resp.status_code in (401, 403, 429) and pacing_host(host) == 'sportland.ee':
             seconds = max(seconds, sportland_refusal_pause(self._refusal_streak(host, refused=True)))
         until = self._cooldown(host, seconds)
         self._note_failure(host, f"HTTP {resp.status_code}; cooldown {seconds:.0f}s")

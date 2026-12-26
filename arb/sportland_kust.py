@@ -186,6 +186,11 @@ def name_index(db):
 
 def save(db, page, index, state, category=None):
     seen = now()
+    # Consecutive commits can share a clock tick. Keep subsequent arrivals
+    # on the new side of the initial catalog boundary even on coarse clocks.
+    if state.get('baseline'):
+        seen = max(seen, state['baseline'])
+    state['last_observed'] = seen
     added = lower = queued = 0
     with db.conn:
         for path,r in page.rows.items():
@@ -246,7 +251,10 @@ def batch(state, page, job, stamp):
             raise ValueError("No merchant categories")
         if stamp>=state.get("next_round",0) and not state.get("todo"):
             cats = sorted(page.categories, key=lambda x: (x!="246",x!="0",x!="257",x))
-            state.update(round=now(),todo=[[c,1] for c in cats],pages=0,skipped=0,
+            started = now()
+            if state.get('round') and started <= state['round']:
+                started = (datetime.fromisoformat(state['round']) + timedelta(microseconds=1)).isoformat()
+            state.update(round=started,todo=[[c,1] for c in cats],pages=0,skipped=0,
                          complete=None,expected=sum(page.categories.values()),
                          next_round=stamp+ROUND_INTERVAL,errors=0)
         state["home"] = stamp+HOME_INTERVAL
@@ -271,7 +279,11 @@ def finish_page(state):
     if not state["todo"] and not state.get("complete"):
         state["complete"] = now()
         if not state["skipped"]:
-            state.setdefault("baseline",state["complete"])
+            if not state.get("baseline"):
+                last = state.get('last_observed')
+                if last and state['complete'] <= last:
+                    state['complete'] = (datetime.fromisoformat(last) + timedelta(microseconds=1)).isoformat()
+                state["baseline"] = state["complete"]
             state["baseline_version"] = 2
             state["last_good_round"] = state["round"]
 

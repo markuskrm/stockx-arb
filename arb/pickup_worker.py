@@ -211,6 +211,8 @@ async def check_page(page, job):
             permitted = {listing}
             try:
                 result['hints'] = await discover(page,listing)
+                if not job['items'] and result['hints'] and listing != SITEMAP:
+                    result['answered'] = True
             except Exception:
                 result['hints'] = []
             log.info('Catalog %s: %d public links',urlsplit(listing).path,len(result['hints']))

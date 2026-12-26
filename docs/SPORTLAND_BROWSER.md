@@ -18,7 +18,9 @@ While Sportland refuses the scanner, the whole group gets one attempt every 24 h
 
 After a normal answer only sportland.ee is open, with at least 36 seconds between requests, at most 100 an hour. The paced HTTP checks do this work and the browser stays off, because rendering a page takes many requests. The first refusal closes the group again for 24 hours. sportland.lv, .lt, .fi and the outlets stay closed in every state, and reverse lookups skip the group. Nothing raises the rate by itself. After at least three days of normal answers, raise SPORTLAND_GROUP_DELAY_S in arb/db.py by hand.
 
-The state is in the scanner database: sportland:refusal_streak (zero when open), sportland:last_refusal, sportland:attempt and sportland:resumed_at.
+The daily check prioritizes an existing Sportland product linked to a recent dashboard lead. It uses only the URL and the shop's stored product code. If no eligible product is due, it checks a small public listing page for product links. The first successful response starts a 90-second window for small stock batches before the regular catalog resumes. A refusal or rate limit pauses the group again.
+
+The scanner database stores sportland:refusal_streak (zero when open), sportland:last_refusal, sportland:attempt and sportland:resumed_at.
 
 The refusal is Sportland's decision. Do not route around it with another address, network, client identity or third-party collector. Access returns when Sportland lifts it or agrees a rate.
 

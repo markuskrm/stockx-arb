@@ -123,6 +123,20 @@ def test_a_refusal_closes_every_hostname_to_ordinary_clients():
     asyncio.run(scenario())
 
 
+def test_sportland_rate_limit_defers_to_the_next_daily_check():
+    async def scenario():
+        db = Database(':memory:')
+        fetcher = mocked(PoliteFetcher(0, db), lambda request: httpx.Response(429))
+        try:
+            assert await fetcher.get('https://sportland.ee/product/x') is None
+            assert db.sportland_refused()
+            assert db.sportland_next_attempt() > time.time() + 86390
+        finally:
+            await fetcher.close()
+            db.close()
+    asyncio.run(scenario())
+
+
 def test_other_shops_keep_their_own_refusal_rules():
     async def scenario():
         db = Database(':memory:')

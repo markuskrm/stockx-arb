@@ -122,6 +122,51 @@ def refused_at(db, stamp):
     db.kv_set('retailer:host:'+bridge.HOST,json.dumps(dict(until=min(stamp+21600,time.time()-1))))
 
 
+def test_daily_check_prefers_current_lead_but_requires_direct_evidence(shop):
+    from arb.sportland_leads import LEADS
+    from arb.inventory import sportland_recovery_wait
+    db,cfg,store,p = shop
+    refused_at(db,time.time()-90000)
+    other = p.model_copy(update=dict(url='https://sportland.ee/product/another_hq2010_005'))
+    store.catalog(other)
+    lead = dict(url=other.url, code=p.style_code, price=1, sizes=[dict(label='42',in_stock=True)])
+    db.kv_set(LEADS,json.dumps(dict(at=now(),leads=[lead])))
+    job = bridge.lease(db,cfg)
+    assert job['items'] == [dict(url=other.url, sku=other.retailer_sku)]
+    assert not job['page']
+    bridge.submit(db,dict(id=job['id'],rows=[],status=403,pause=3600))
+    assert db.sportland_refused() and bridge.lease(db,cfg)['wait'] > 86300
+    assert not store.state('sportland',other.url)['stock_checked_at']
+    assert not db.conn.execute('SELECT 1 FROM opportunities').fetchone()
+    refused_at(db,time.time()-90000)
+    db.kv_set('sportland:attempt','0')
+    job = bridge.lease(db,cfg)
+    bridge.submit(db,dict(id=job['id'],rows=[observation(other)]))
+    assert 85 < sportland_recovery_wait(store,'sportland') <= 90
+    assert not db.sportland_refused()
+    verified, _ = bridge.receive(store,cfg)
+    assert verified.price == 79 and verified.price_verified
+
+
+def test_stale_or_mismatched_lead_cannot_select_daily_target(shop):
+    from arb.sportland_leads import LEADS
+    db,cfg,store,p = shop
+    for stamp,code in [('2020-01-01T00:00:00+00:00',p.style_code), (now(),'OTHER')]:
+        db.kv_set(LEADS,json.dumps(dict(at=stamp,leads=[dict(url=p.url,code=code)])))
+        assert bridge.recovery_target(db) is None
+
+
+def test_no_due_stock_recovers_through_small_listing_not_sitemap(shop):
+    db,cfg,store,p = shop
+    refused_at(db,time.time()-90000)
+    store.stock_failed('sportland',p.url,'unavailable',7200)
+    job = bridge.lease(db,cfg)
+    assert not job['items'] and job['page'] in catalog.PAGES[1:]
+    bridge.submit(db,dict(id=job['id'],rows=[],hints=[]))
+    assert db.sportland_refused()
+    assert bridge.lease(db,cfg)['wait'] > 86300
+
+
 def test_refused_group_makes_one_attempt_every_24_hours(shop,monkeypatch):
     db,cfg,store,p = shop
     refused_at(db,time.time()-23*3600)
@@ -503,7 +548,8 @@ def test_bad_branch_evidence_excluded(shop, bad):
     assert not store.state(p.retailer, p.url)['stock_checked_at']
 
 
-def test_branch_evidence_can_be_superseded_before_delivery(shop):
+def test_branch_evidence_can_be_superseded_before_delivery(shop, monkeypatch):
+    from datetime import datetime, timezone
     from arb import sportland_pickup as shared
     db, cfg, store, p = shop
     shared.enable(db)
@@ -514,12 +560,16 @@ def test_branch_evidence_can_be_superseded_before_delivery(shop):
     assert not shared.current(db, row)
     assert shared.take(store, cfg) is None
     branch_fetch(shop, [branch_item()])
+    # Make the catalog observation strictly later even on a coarse clock.
+    later = datetime.fromtimestamp(time.time() + 36, timezone.utc).isoformat()
+    monkeypatch.setattr('arb.inventory_store.now', lambda: later)
     store.catalog(p)
     assert shared.take(store, cfg) is None
     assert not store.state(p.retailer, p.url)['stock_checked_at']
 
 
-def test_branch_sale_price_is_specific_to_the_size(shop):
+def test_branch_sale_price_is_specific_to_the_size(shop, monkeypatch):
+    from datetime import datetime, timezone
     from arb import sportland_pickup as shared
     db, cfg, store, p = shop
     shared.enable(db)
@@ -531,6 +581,12 @@ def test_branch_sale_price_is_specific_to_the_size(shop):
     assert confirmed.price == 68.95 and confirmed.list_price == 79 and confirmed.on_sale
     assert evidence['prices'] == {'42': 68.95}
     # A mixed grid keeps exact EUR prices but cannot assume a blanket sale.
+    # Simulate the next request turn. Equal timestamps cannot supersede
+    # positive evidence, and two mock calls can share a Windows clock tick.
+    later = evidence['at'] + 36
+    monkeypatch.setattr(time, 'time', lambda: later)
+    monkeypatch.setattr('arb.retailers.sportland_store.utcnow',
+                        lambda: datetime.fromtimestamp(later, timezone.utc))
     item['variants'][1]['product']['stock_status'] = 'IN_STOCK'
     branch_fetch(shop, [item])
     mixed, evidence = shared.take(store, cfg)
