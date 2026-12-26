@@ -115,6 +115,8 @@ def facts(p):
     # must not become stock changes solely because one caller supplied an int.
     sizes = [s.model_dump() for s in p.sizes]
     for size in sizes:
+        if size.get('uk_size') is None:
+            size.pop('uk_size', None)  # Keep unaffected pre-upgrade stock hashes stable.
         if size['price'] is not None:
             size['price'] = float(size['price'])
     return {'code': p.style_code, 'price': float(p.price), 'currency': p.currency,
@@ -267,6 +269,7 @@ class InventoryStore:
                     known = previous.get((size.system.upper(), size.label))
                     if known:
                         size.us_size, size.ean = known.us_size, known.ean
+                        size.uk_size = known.uk_size
                 current = {(s.system.upper(), s.label) for s in merged.sizes}
                 merged.sizes.extend(s.model_copy(update={'in_stock': False, 'price': None})
                     for key, s in previous.items() if key not in current)

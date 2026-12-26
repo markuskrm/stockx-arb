@@ -184,6 +184,31 @@ def region_mismatch(stockx_title: Optional[str],
     return marker
 
 
+def ballzy_adidas_variant(size, variants):
+    """Require one US variant whose published UK and EU labels agree.
+
+    Ballzy displays e.g. Adidas EU 46 2/3 as 46.5. Accept that display
+    convention only together with the matching UK value on the same row.
+    """
+    if (size.system.upper() != 'EU' or size.us_size
+            or not re.fullmatch(r'\d{1,2}(?:\.[05])?', size.uk_size)):
+        return None, 0.0
+    eu = size.label.strip().replace(' 1/2', '.5')
+    if not re.fullmatch(r'\d{2}(?:\.5| [12]/3)?', eu):
+        return None, 0.0
+    hits = []
+    for v in variants:
+        uk = v.conversions.get('uk', '').upper().removeprefix('UK').strip()
+        chart = v.conversions.get('eu', '').upper().removeprefix('EU').strip()
+        if (not v.size or (v.size_system or '').upper() != 'US'
+                or not re.fullmatch(r'\d{1,2}(?:\.[05])?', uk)
+                or float(uk) != float(size.uk_size)):
+            continue
+        if chart == eu or (eu.endswith('.5') and chart == eu[:-2] + ' 2/3'):
+            hits.append(v)
+    return (hits[0], 1.0) if len(hits) == 1 else (None, 0.0)
+
+
 def size_match_confidence(retail_us: Optional[str], retail_eu: Optional[str],
                           variant_us: Optional[str],
                           variant_eu: Optional[str]) -> float:

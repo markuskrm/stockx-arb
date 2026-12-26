@@ -280,6 +280,8 @@ def quote_for_variant(variant: StockXVariant, quotes: Iterable[GoatSizeQuote],
 def quote_for_retail_size(size: RetailSize, quotes: Iterable[GoatSizeQuote],
                           product: GoatProduct) -> Optional[GoatSizeQuote]:
     """Exact retailer-published US size on the same SKU, without an EU guess."""
+    if size.uk_size:
+        return None  # Only the matched StockX chart can resolve a UK suffix.
     system = (size.system or "").upper().replace(" ", "")
     from .sizes import label_key
     want = label_key(size.label, numeric=system == 'LETTER')

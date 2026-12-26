@@ -18,6 +18,7 @@ from .db import Database
 from .goat.market import drop_implausible, quote_for_variant, quote_for_retail_size
 from .product_codes import brand_consistent, code_for
 from .matching import (
+    ballzy_adidas_variant,
     region_mismatch,
     size_match_confidence,
     style_code_candidates_from_sku,
@@ -940,6 +941,8 @@ def _match_retail_size(size, variants):
     retailer-provided US conversion rather than a guess.
     """
     system = (size.system or "").strip().upper()
+    if size.uk_size:
+        return ballzy_adidas_variant(size, variants)
     retail_us = size.us_size
     retail_eu = size.label if system == "EU" else None
     if system in {"US", "LETTER"}:
@@ -1162,6 +1165,7 @@ def _product_from_row(row: dict) -> Product:
     """
     from .models import RetailSize
     from .regions import country_for
+    from .retailers.ballzy import normalize_suffixes
     sizes = [RetailSize(**s) for s in json.loads(row.get("sizes_json") or "[]")]
     if row.get("product_json"):
         product = Product.model_validate_json(row["product_json"])
@@ -1169,12 +1173,12 @@ def _product_from_row(row: dict) -> Product:
         product.price = float(row["price"])
         product.currency = row.get("currency") or "EUR"
         product.in_stock = bool(row.get("in_stock", 1))
-        product.sizes = sizes
+        product.sizes = normalize_suffixes(product, sizes, legacy=True)
         product.on_sale = bool(row.get("on_sale", 0))
         product.list_price = row.get("list_price")
         product.price_verified = False
         return product
-    return Product(
+    product = Product(
         country_code=country_for(row['retailer']),
         retailer=row["retailer"], url=row["url"], name=row["name"] or "",
         brand=row.get("brand"), style_code=row.get("style_code"),
@@ -1183,6 +1187,8 @@ def _product_from_row(row: dict) -> Product:
         on_sale=bool(row.get("on_sale", 0)), list_price=row.get("list_price"),
         price_verified=False,
     )
+    normalize_suffixes(product, sizes, legacy=True)
+    return product
 
 
 async def run_watch_refresh(cfg: AppConfig, db: Database,

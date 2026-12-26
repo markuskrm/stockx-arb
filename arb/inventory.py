@@ -612,6 +612,34 @@ async def _price_inventory(cfg, store, resolver, provider, goat, notifier, names
             await asyncio.sleep(cfg.inventory.idle_seconds)
 
 
+def recheck_ballzy_adidas(cfg, store):
+    """Wake promising legacy rows once. Only normal live checks can alert."""
+    marker = 'inventory:ballzy_uk:v1'
+    db = store.db
+    if db.kv_get(marker):
+        return
+    urls = []
+    for row in db.conn.execute("""SELECT r.url FROM retail_products r
+            JOIN inventory_state i USING(retailer,url)
+            WHERE r.retailer='ballzy' AND lower(trim(r.brand)) LIKE 'adidas%'
+              AND r.in_stock=1 AND i.stock_error IS NULL AND i.bid_error IS NULL
+              AND EXISTS(SELECT 1 FROM stockx_products x
+                         WHERE x.cache_key=i.product_key AND x.found=1)"""):
+        try:
+            p = apply_policy(store.product('ballzy', row['url']), cfg)
+            if any(s.uk_size and s.in_stock is True for s in p.sizes) and near_profit(p, cfg, db):
+                urls.append((p.url,))
+        except (ValueError, TypeError):
+            continue
+    with db.conn:
+        db.conn.executemany("""UPDATE inventory_state SET next_stock_at=''
+            WHERE retailer='ballzy' AND url=? AND stock_error IS NULL AND bid_error IS NULL""", urls)
+        db.conn.executemany("""INSERT OR IGNORE INTO inventory_rechecks VALUES ('ballzy',?,?)""",
+                            [(url, now()) for url, in urls])
+        db.conn.execute('INSERT OR REPLACE INTO kv VALUES (?,?)', (marker, str(len(urls))))
+    log.info('Ballzy Adidas: queued %d stock confirmations after size correction', len(urls))
+
+
 async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=False):
     """No long crawl can prevent stock refreshes or bid checks from progressing."""
     from .cli import _build_stockx
@@ -627,6 +655,8 @@ async def run_inventory_loop(cfg, db, notifier, retailer_filter=None, dry_run=Fa
     if not dry_run:
         store.update_market_keys(names)
         store.track_missing(names)
+        if cfg.inventory.enabled and 'ballzy' in names and cfg.retailers['ballzy'].mode == 'live':
+            recheck_ballzy_adidas(cfg, store)
     sync_pricing_policy(cfg, store)
     secrets = Secrets()
     market_cfg = cfg.model_copy(deep=True)

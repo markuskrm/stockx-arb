@@ -9,8 +9,8 @@ Verified 2026-07-27:
   name, brands_value, color_value, url_key[], size_value[] (EU labels of
   available sizes), regular_price, discount_percentage.
 - Product pages carry JSON-LD (authoritative price) and per-size variants:
-  EU label <-> variant sku whose suffix is the US size, + stock_status.
-  That suffix is the retailer's own EU->US mapping, so no size guessing.
+  EU label, variant SKU suffix and stock_status. Adidas footwear uses UK
+  suffixes and needs the exact product's size chart before pricing.
 - Pagination via ?page=N, 60 products per page.
 """
 from __future__ import annotations
@@ -36,6 +36,18 @@ _JSONLD_RE = re.compile(
     r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S | re.I)
 _EU_LABEL_RE = re.compile(r"^\d{2}(\.5)?$|^\d{2} 1/2$|^\d{2} 1/3$|^\d{2} 2/3$")
 _US_SUFFIX_RE = re.compile(r"^\d{1,2}(\.\d)?$")
+
+
+def normalize_suffixes(product, sizes, *, legacy=False):
+    """Old rows predate uk_size. New rows can carry an explicit US conversion."""
+    if (product is not None and product.retailer == 'ballzy'
+            and re.match(r'^adidas\b', (product.brand or '').strip(), re.I)):
+        for size in sizes:
+            if legacy and 'uk_size' in size.model_fields_set:
+                continue
+            if size.system.upper() == 'EU' and size.us_size and not size.uk_size:
+                size.uk_size, size.us_size = size.us_size, None
+    return sizes
 
 
 def _decode_flight(html: str) -> str:
@@ -187,7 +199,7 @@ class BallzyScraper(RetailerScraper):
     @staticmethod
     def _parse_variant_sizes(flight: str, expected_sku=None, product=None) -> list[RetailSize]:
         """Per-size rows from the ConfigurableProduct variants block:
-        EU label from attributes, US size from the simple-product SKU suffix,
+        EU label from attributes, secondary size from the simple-product SKU suffix,
         stock from stock_status."""
         sizes: list[RetailSize] = []
         decoder = json.JSONDecoder()
@@ -232,7 +244,7 @@ class BallzyScraper(RetailerScraper):
                 ))
             if sizes:
                 break
-        return sizes
+        return normalize_suffixes(product, sizes)
 
 
 def _to_float(value) -> Optional[float]:

@@ -18,7 +18,7 @@ class RetailSize(BaseModel):
     label: str                      # exactly as the retailer shows it, e.g. "42.5"
     system: str = "EU"              # EU / US / UK / letter (apparel)
     us_size: Optional[str] = None   # US size when derivable WITHOUT guessing
-                                    # (e.g. Ballzy encodes it in the variant SKU)
+    uk_size: Optional[str] = None   # Ballzy Adidas SKU suffix, never a US quote
     ean: Optional[str] = None       # GTIN/EAN when the retailer exposes it —
                                     # enables exact StockX variant match by barcode
     in_stock: Optional[bool] = True # True/False = retailer-verified; None =
